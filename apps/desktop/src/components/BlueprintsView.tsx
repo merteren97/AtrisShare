@@ -7,6 +7,7 @@ import {
   Clock,
   Edit3,
   Film,
+  FolderOpen,
   Layers,
   Loader2,
   Plus,
@@ -21,6 +22,7 @@ import {
   deleteBlueprint,
   generateBlueprintWithAi,
   listBlueprints,
+  pickVideoFilesNative,
   updateBlueprint
 } from "../lib/api.ts";
 import type {
@@ -57,13 +59,13 @@ function formatTargetDuration(sec: number, dict: Dictionary): string {
   return `${Math.round(sec)} ${dict.blueprints.durationSec}`;
 }
 
-function makeEmptyBlock(type: BlueprintBlockType, title: string): BlueprintBlock {
+function makeEmptyBlock(type: BlueprintBlockType, label: string): BlueprintBlock {
   return {
     id: `blk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     type,
-    title,
+    label,
     durationSec: type === "cold_open" ? 25 : type === "intro" ? 8 : type === "outro" ? 15 : null,
-    instructions: "",
+    notes: "",
     assetPath: null
   };
 }
@@ -135,7 +137,13 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     setKind(bp.kind);
     setTargetDurationSec(bp.targetDurationSec);
     setSplitMode(bp.splitMode);
-    setStructure(bp.structure.map((b) => ({ ...b })));
+    setStructure(
+      bp.structure.map((b) => ({
+        ...b,
+        label: b.label || b.title || "",
+        notes: b.notes || b.instructions || ""
+      }))
+    );
     setAudioSfxNotes(bp.audioSfxNotes);
     setRulesText(bp.rulesText);
     setIsDefault(bp.isDefault);
@@ -151,12 +159,27 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     }
     setSaving(true);
     try {
+      const normalizedStructure = structure.map((b, i) => {
+        const label = (b.label || b.title || "").trim() || dict.blueprints.blockTypes[b.type] || `Block ${i + 1}`;
+        const notes = (b.notes || b.instructions || "").trim() || label;
+        return {
+          id: b.id || `blk-${i + 1}`,
+          type: b.type,
+          label,
+          durationSec:
+            b.durationSec !== null && b.durationSec !== undefined && Number.isFinite(Number(b.durationSec))
+              ? Math.max(0, Number(b.durationSec))
+              : 0,
+          notes,
+          assetPath: b.assetPath?.trim() ? b.assetPath.trim() : null
+        };
+      });
       const payload = {
         name: trimmed,
         kind,
         targetDurationSec: Math.max(5, Number(targetDurationSec) || 30),
         splitMode,
-        structure,
+        structure: normalizedStructure,
         audioSfxNotes,
         rulesText,
         isDefault
@@ -229,6 +252,17 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
 
   const addBlock = () => {
     setStructure((prev) => [...prev, makeEmptyBlock("custom", dict.blueprints.blockTypes.custom)]);
+  };
+
+  const handlePickBlockAsset = async (index: number) => {
+    try {
+      const paths = await pickVideoFilesNative();
+      if (paths && paths.length > 0 && paths[0]) {
+        updateBlock(index, { assetPath: paths[0] });
+      }
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
   };
 
   const visibleBlueprints = blueprints.filter((bp) => {
@@ -460,7 +494,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                     {bp.structure.map((block, bIdx) => (
                       <div key={block.id || `${bp.id}-${bIdx}`} className="flex items-center gap-1.5">
                         <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)]">
-                          <span>{block.title || dict.blueprints.blockTypes[block.type]}</span>
+                          <span>{block.label || block.title || dict.blueprints.blockTypes[block.type]}</span>
                           {block.durationSec ? (
                             <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
                               {block.durationSec}s
@@ -646,8 +680,8 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
 
                           <input
                             type="text"
-                            value={block.title}
-                            onChange={(e) => updateBlock(index, { title: e.target.value })}
+                            value={block.label ?? block.title ?? ""}
+                            onChange={(e) => updateBlock(index, { label: e.target.value })}
                             placeholder={dict.blueprints.editor.blockTitle}
                             className="min-w-[140px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                           />
@@ -698,20 +732,31 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                           <input
                             type="text"
-                            value={block.instructions ?? ""}
-                            onChange={(e) => updateBlock(index, { instructions: e.target.value })}
+                            value={block.notes ?? block.instructions ?? ""}
+                            onChange={(e) => updateBlock(index, { notes: e.target.value })}
                             placeholder={dict.blueprints.editor.blockInstructions}
                             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
                           />
-                          <input
-                            type="text"
-                            value={block.assetPath ?? ""}
-                            onChange={(e) =>
-                              updateBlock(index, { assetPath: e.target.value || null })
-                            }
-                            placeholder={dict.blueprints.editor.blockAssetPath}
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                          />
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={block.assetPath ?? ""}
+                              onChange={(e) =>
+                                updateBlock(index, { assetPath: e.target.value || null })
+                              }
+                              placeholder={dict.blueprints.editor.blockAssetPath}
+                              className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => void handlePickBlockAsset(index)}
+                              title={dict.blueprints.editor.pickAsset}
+                              className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                              {dict.blueprints.editor.pickAsset}
+                            </button>
+                          </div>
                         </div>
                       </div>
                     ))}

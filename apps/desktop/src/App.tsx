@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import { AnimatePresence, LayoutGroup, MotionConfig, motion } from "framer-motion";
 import {
   AlertCircle,
   ArrowLeft,
@@ -1060,6 +1060,7 @@ export function App() {
     blueprintId?: string | null;
     sourceMediaId?: string | null;
     note?: string | null;
+    autoRender?: boolean;
   }) => {
     if (!activeProject) return;
     setBusyAction("ai");
@@ -1305,63 +1306,69 @@ export function App() {
 
   const topbarCenter =
     stage === "drafts" ? (
-      <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-        {(["all", "drafts", "ready"] as DraftFilter[]).map((f) => {
-          const active = draftFilter === f;
-          const count =
-            f === "all"
-              ? channelProjects.length
-              : f === "ready"
-                ? channelProjects.filter((p) => p.exportCount > 0).length
-                : channelProjects.filter((p) => p.exportCount === 0).length;
-          return (
-            <button
-              key={f}
-              type="button"
-              onClick={() => setDraftFilter(f)}
-              className={`relative rounded-full px-3 py-1 text-[11.5px] font-semibold tabular-nums transition-colors ${
-                active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {active && (
-                <motion.span
-                  layoutId="draft-filter-pill"
-                  className="absolute inset-0 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] shadow-sm"
-                  transition={{ type: "spring", stiffness: 460, damping: 36 }}
-                />
-              )}
-              <span className="relative z-10">
-                {dict.drafts.filters[f]} · {count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      <LayoutGroup id="topbar-draft-filters">
+        <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+          {(["all", "drafts", "ready"] as DraftFilter[]).map((f) => {
+            const active = draftFilter === f;
+            const count =
+              f === "all"
+                ? channelProjects.length
+                : f === "ready"
+                  ? channelProjects.filter((p) => p.exportCount > 0).length
+                  : channelProjects.filter((p) => p.exportCount === 0).length;
+            return (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setDraftFilter(f)}
+                className={`relative rounded-full px-3 py-1 text-[11.5px] font-semibold tabular-nums transition-colors active:scale-[0.98] ${
+                  active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="draft-filter-pill"
+                    style={{ borderRadius: 9999 }}
+                    className="absolute inset-0 border border-[var(--accent)]/40 bg-[var(--accent-soft)] shadow-sm"
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  />
+                )}
+                <span className="relative z-10">
+                  {dict.drafts.filters[f]} · {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </LayoutGroup>
     ) : stage === "studio" ? (
-      <nav className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 [scrollbar-width:none]">
-        {([1, 2, 3, 4] as StudioStep[]).map((s) => {
-          const active = studioStep === s;
-          return (
-            <button
-              key={s}
-              type="button"
-              onClick={() => setStudioStep(s)}
-              className={`relative whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-semibold transition-colors lg:px-3 lg:text-[11.5px] ${
-                active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {active && (
-                <motion.span
-                  layoutId="studio-step-pill"
-                  className="absolute inset-0 rounded-full btn-crimson"
-                  transition={{ type: "spring", stiffness: 460, damping: 36 }}
-                />
-              )}
-              <span className="relative z-10">{dict.studio.steps[s]}</span>
-            </button>
-          );
-        })}
-      </nav>
+      <LayoutGroup id="topbar-studio-steps">
+        <nav className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 [scrollbar-width:none]">
+          {([1, 2, 3, 4] as StudioStep[]).map((s) => {
+            const active = studioStep === s;
+            return (
+              <button
+                key={s}
+                type="button"
+                onClick={() => setStudioStep(s)}
+                className={`relative whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-semibold transition-colors active:scale-[0.98] lg:px-3 lg:text-[11.5px] ${
+                  active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {active && (
+                  <motion.span
+                    layoutId="studio-step-pill"
+                    style={{ borderRadius: 9999 }}
+                    className="absolute inset-0 btn-crimson"
+                    transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  />
+                )}
+                <span className="relative z-10">{dict.studio.steps[s]}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </LayoutGroup>
     ) : undefined;
 
   const topbarRightExtra =

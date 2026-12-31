@@ -34,8 +34,10 @@ export type BlueprintBlockType =
 export interface BlueprintBlock {
   id: string;
   type: BlueprintBlockType;
-  title: string;
+  label: string;
   durationSec?: number | null;
+  notes?: string;
+  title?: string;
   instructions?: string;
   assetPath?: string | null;
 }

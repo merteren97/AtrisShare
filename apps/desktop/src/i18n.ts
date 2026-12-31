@@ -317,6 +317,7 @@ export interface Dictionary {
       blockDuration: string;
       blockInstructions: string;
       blockAssetPath: string;
+      pickAsset: string;
       moveUp: string;
       moveDown: string;
       removeBlock: string;
@@ -435,6 +436,7 @@ export interface Dictionary {
       rawCtaLong: string;
       rawCtaShorts: string;
       rawCtaHint: string;
+      autoRenderLabel: string;
       producedShortsTitle: string;
       producedShortsCta: string;
       producedShortsEmptyBp: string;
@@ -953,6 +955,7 @@ const tr: Dictionary = {
       blockDuration: "Süre (sn)",
       blockInstructions: "AI Yönergesi / Notlar",
       blockAssetPath: "Dosya Yolu (Opsiyonel Intro/Outro)",
+      pickAsset: "Dosya Seç",
       moveUp: "Yukarı taşı",
       moveDown: "Aşağı taşı",
       removeBlock: "Bloğu kaldır",
@@ -1071,6 +1074,7 @@ const tr: Dictionary = {
       rawCtaLong: "AI ile Video Oluştur",
       rawCtaShorts: "AI ile Shorts Oluştur",
       rawCtaHint: "Kurgu kesitleri ve YouTube başlık/kapak paketi arka planda birlikte hazırlanır.",
+      autoRenderLabel: "Kurgu sonrası MP4'ü otomatik birleştir",
       producedShortsTitle: "Bu Videodan Shorts Üret (9:16)",
       producedShortsCta: "AI ile Shorts Üret",
       producedShortsEmptyBp: "Shorts Blueprint seç veya varsayılanla devam et",
@@ -1589,6 +1593,7 @@ const en: Dictionary = {
       blockDuration: "Duration (s)",
       blockInstructions: "AI Instructions / Notes",
       blockAssetPath: "Asset Path (Optional Intro/Outro)",
+      pickAsset: "Browse",
       moveUp: "Move up",
       moveDown: "Move down",
       removeBlock: "Remove block",
@@ -1707,6 +1712,7 @@ const en: Dictionary = {
       rawCtaLong: "Create Video with AI",
       rawCtaShorts: "Create Shorts with AI",
       rawCtaHint: "Timeline cuts and YouTube title/cover package are prepared together in the background.",
+      autoRenderLabel: "Auto-merge MP4 after editing",
       producedShortsTitle: "Create Shorts from This Video (9:16)",
       producedShortsCta: "Create Shorts with AI",
       producedShortsEmptyBp: "Pick a Shorts Blueprint or continue with default",

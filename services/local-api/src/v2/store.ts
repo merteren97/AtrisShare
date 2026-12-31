@@ -3,42 +3,43 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type {
-  AiProvider,
-  AspectRatio,
-  AudioProfile,
-  BlueprintBlock,
-  BlueprintKind,
-  BlueprintSplitMode,
-  ChannelPlaylistPrivacy,
-  ChannelStatus,
-  ImportMode,
-  JobKind,
-  JobStatus,
-  Language,
-  MediaRole,
-  ProjectFormat,
-  QueueLimits,
-  QueueReason,
-  ResourceClass,
-  RevisionPreset,
-  RevisionTargetType,
-  ThemeMode,
-  UpdateMode,
-  V2Blueprint,
-  V2ChannelPlaylist,
-  V2ChannelVideo,
-  V2Export,
-  V2Job,
-  V2Media,
-  V2ProjectDetail,
-  V2ProjectSummary,
-  V2Revision,
-  V2Segment,
-  V2Settings,
-  V2YouTubeChannel,
-  YouTubePackage,
-  YouTubePermissions
+import {
+  normalizeBlueprintBlock,
+  type AiProvider,
+  type AspectRatio,
+  type AudioProfile,
+  type BlueprintBlock,
+  type BlueprintKind,
+  type BlueprintSplitMode,
+  type ChannelPlaylistPrivacy,
+  type ChannelStatus,
+  type ImportMode,
+  type JobKind,
+  type JobStatus,
+  type Language,
+  type MediaRole,
+  type ProjectFormat,
+  type QueueLimits,
+  type QueueReason,
+  type ResourceClass,
+  type RevisionPreset,
+  type RevisionTargetType,
+  type ThemeMode,
+  type UpdateMode,
+  type V2Blueprint,
+  type V2ChannelPlaylist,
+  type V2ChannelVideo,
+  type V2Export,
+  type V2Job,
+  type V2Media,
+  type V2ProjectDetail,
+  type V2ProjectSummary,
+  type V2Revision,
+  type V2Segment,
+  type V2Settings,
+  type V2YouTubeChannel,
+  type YouTubePackage,
+  type YouTubePermissions
 } from "./types.js";
 
 type Row = Record<string, string | number | null>;
@@ -336,6 +337,7 @@ export class V2Store {
     this.ensureColumn("v2_media", "parent_media_id", "TEXT");
     this.ensureColumn("v2_media", "blueprint_id", "TEXT");
     this.ensureColumn("v2_segments", "parent_media_id", "TEXT");
+    this.ensureColumn("v2_segments", "asset_path", "TEXT");
 
     const jobCols = this.tableColumns("v2_jobs");
     const projectIdCol = jobCols.find(c => c.name === "project_id");
@@ -551,7 +553,9 @@ export class V2Store {
     let structure: BlueprintBlock[] = [];
     try {
       const parsed = JSON.parse(String(r.structure_json));
-      if (Array.isArray(parsed)) structure = parsed as BlueprintBlock[];
+      if (Array.isArray(parsed)) {
+        structure = parsed.map((item, idx) => normalizeBlueprintBlock(item, idx) as BlueprintBlock);
+      }
     } catch {
       structure = [];
     }
@@ -657,7 +661,7 @@ export class V2Store {
       input.kind,
       Math.max(5, Number(input.targetDurationSec) || 30),
       input.splitMode,
-      JSON.stringify(input.structure),
+      JSON.stringify(input.structure.map((item, idx) => normalizeBlueprintBlock(item, idx))),
       input.rulesText ?? "",
       input.audioSfxNotes ?? "",
       isDefault ? 1 : 0,
@@ -706,7 +710,7 @@ export class V2Store {
       next.kind,
       next.targetDurationSec,
       next.splitMode,
-      JSON.stringify(next.structure),
+      JSON.stringify(next.structure.map((item, idx) => normalizeBlueprintBlock(item, idx))),
       next.rulesText,
       next.audioSfxNotes,
       next.isDefault ? 1 : 0,
@@ -1098,6 +1102,7 @@ export class V2Store {
       projectId: String(r.project_id),
       mediaId: String(r.media_id),
       parentMediaId: r.parent_media_id ? String(r.parent_media_id) : null,
+      assetPath: r.asset_path ? String(r.asset_path) : null,
       label: String(r.label),
       startSec: Number(r.start_sec),
       endSec: Number(r.end_sec),
@@ -1112,6 +1117,7 @@ export class V2Store {
     id?: string | undefined;
     mediaId: string;
     parentMediaId?: string | null | undefined;
+    assetPath?: string | null | undefined;
     label: string;
     startSec: number;
     endSec: number;
@@ -1122,14 +1128,14 @@ export class V2Store {
   }>): V2Segment[] {
     this.db.prepare("DELETE FROM v2_segments WHERE project_id = ?").run(projectId);
     const insert = this.db.prepare(`
-      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, asset_path, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!;
       const id = seg.id ?? randomUUID();
       insert.run(
-        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.label, seg.startSec, seg.endSec,
+        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.assetPath ?? null, seg.label, seg.startSec, seg.endSec,
         seg.aspectRatio, seg.hookScore, seg.included ? 1 : 0, i
       );
     }

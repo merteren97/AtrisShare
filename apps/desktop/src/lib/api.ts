@@ -7,6 +7,7 @@ import type {
   AppSettings,
   AspectRatio,
   BlueprintBlock,
+  BlueprintBlockType,
   BlueprintKind,
   BlueprintSplitMode,
   ChannelAnalyticsResponse,
@@ -763,6 +764,7 @@ export async function generateAiEdit(
     blueprintId?: string | null;
     sourceMediaId?: string | null;
     note?: string | null;
+    autoRender?: boolean;
   }
 ): Promise<{ job: JobItem }> {
   const res = await apiRequest<RawJob | { job: RawJob }>(
@@ -776,7 +778,8 @@ export async function generateAiEdit(
         language: payload.language,
         ...(payload.blueprintId ? { blueprintId: payload.blueprintId } : {}),
         ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {}),
-        ...(payload.note?.trim() ? { note: payload.note.trim() } : {})
+        ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
+        ...(payload.autoRender !== undefined ? { autoRender: payload.autoRender } : {})
       })
     }
   );
@@ -997,18 +1000,78 @@ type RawBlueprint = Partial<V2Blueprint> & {
   updated_at?: string;
 };
 
+function normalizeBlueprintBlock(
+  raw: Partial<BlueprintBlock> & Record<string, unknown>,
+  index: number
+): BlueprintBlock {
+  const type: BlueprintBlockType =
+    raw.type === "cold_open" ||
+    raw.type === "intro" ||
+    raw.type === "chapter" ||
+    raw.type === "effects_audio" ||
+    raw.type === "outro" ||
+    raw.type === "custom"
+      ? raw.type
+      : "chapter";
+  const label =
+    (typeof raw.label === "string" && raw.label.trim()) ||
+    (typeof raw.title === "string" && raw.title.trim()) ||
+    "";
+  const notes =
+    (typeof raw.notes === "string" && raw.notes.trim()) ||
+    (typeof raw.instructions === "string" && raw.instructions.trim()) ||
+    "";
+  const rawDuration = raw.durationSec ?? raw.durationHintSec ?? null;
+  const durationSec =
+    rawDuration === null || rawDuration === undefined || rawDuration === ""
+      ? null
+      : Number.isFinite(Number(rawDuration))
+        ? Math.max(0, Number(rawDuration))
+        : null;
+  const assetPath =
+    typeof raw.assetPath === "string" && raw.assetPath.trim()
+      ? raw.assetPath.trim()
+      : null;
+  return {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : `blk-${index + 1}`,
+    type,
+    label,
+    durationSec,
+    notes,
+    assetPath
+  };
+}
+
+function serializeBlueprintBlock(block: BlueprintBlock, index: number) {
+  const label = (block.label || block.title || "").trim() || `Block ${index + 1}`;
+  const notes = (block.notes || block.instructions || "").trim() || label;
+  const durationSec =
+    block.durationSec !== null && block.durationSec !== undefined && Number.isFinite(Number(block.durationSec))
+      ? Math.max(0, Number(block.durationSec))
+      : 0;
+  return {
+    id: block.id?.trim() || `blk-${index + 1}`,
+    type: block.type,
+    label,
+    durationSec,
+    notes,
+    assetPath: block.assetPath?.trim() ? block.assetPath.trim() : null
+  };
+}
+
 function normalizeBlueprint(raw: RawBlueprint): V2Blueprint {
-  let structure: BlueprintBlock[] = [];
+  let rawStructure: Array<Partial<BlueprintBlock> & Record<string, unknown>> = [];
   if (Array.isArray(raw.structure)) {
-    structure = raw.structure;
+    rawStructure = raw.structure as Array<Partial<BlueprintBlock> & Record<string, unknown>>;
   } else if (typeof raw.structure_json === "string") {
     try {
       const parsed = JSON.parse(raw.structure_json);
-      if (Array.isArray(parsed)) structure = parsed;
+      if (Array.isArray(parsed)) rawStructure = parsed;
     } catch {
-      structure = [];
+      rawStructure = [];
     }
   }
+  const structure = rawStructure.map((b, i) => normalizeBlueprintBlock(b, i));
   const kind: BlueprintKind = raw.kind === "short" ? "short" : "video";
   const splitMode: BlueprintSplitMode =
     raw.splitMode === "single" || raw.splitMode === "scenes" || raw.splitMode === "chapters"
@@ -1057,7 +1120,10 @@ export async function createBlueprint(
     `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/blueprints`,
     {
       method: "POST",
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        ...payload,
+        structure: payload.structure.map((b, i) => serializeBlueprintBlock(b, i))
+      })
     }
   );
   const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
@@ -1081,7 +1147,12 @@ export async function updateBlueprint(
     `/api/v2/blueprints/${encodeURIComponent(blueprintId)}`,
     {
       method: "PATCH",
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        ...payload,
+        ...(payload.structure
+          ? { structure: payload.structure.map((b, i) => serializeBlueprintBlock(b, i)) }
+          : {})
+      })
     }
   );
   const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);

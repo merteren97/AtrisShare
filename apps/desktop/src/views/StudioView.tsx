@@ -144,6 +144,7 @@ interface StudioViewProps {
     blueprintId?: string | null;
     sourceMediaId?: string | null;
     note?: string | null;
+    autoRender?: boolean;
   }) => Promise<void>;
   onGeneratePackagePart: (payload: { target: PackageAiTarget; brief?: string }) => Promise<void>;
   onRender: (payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }) => Promise<void>;
@@ -196,6 +197,7 @@ export function StudioView({
   const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
   const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
   const [aiNote, setAiNote] = useState<string>("");
+  const [autoRender, setAutoRender] = useState<boolean>(true);
   const [blueprints, setBlueprints] = useState<V2Blueprint[]>([]);
   const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("");
   const [shortsBlueprintId, setShortsBlueprintId] = useState<string>("");
@@ -396,7 +398,7 @@ export function StudioView({
     : activeMedia?.role ?? "raw";
   const isRawSelected = !selectedSegmentId && selectedRole === "raw";
   const isProducedSelected = !selectedSegmentId && selectedRole === "produced";
-  const isShortSelected = Boolean(selectedSegmentId) || selectedRole === "short";
+  const isShortSelected = selectedRole === "short";
 
   const videoBlueprints = blueprints.filter((bp) => bp.kind === "video");
   const shortBlueprints = blueprints.filter((bp) => bp.kind === "short");
@@ -687,6 +689,8 @@ export function StudioView({
     return dict.studio.step3.privacyPublic;
   };
 
+  const videoMediaItems = project.media.filter((m) => m.role !== "short");
+  const shortMediaItems = project.media.filter((m) => m.role === "short");
   const shortSegments = segmentsDraft.filter((s) => s.aspectRatio === "9:16");
   const isAiRunning = jobs.some(
     (j) => (j.type === "ai_generate" || j.type === "ai-generate") && (j.status === "queued" || j.status === "running")
@@ -709,7 +713,9 @@ export function StudioView({
 
   // Active revision target & history for selected Video or Short
   const revisionTargetType: RevisionTargetType | null = activeSegment
-    ? "short"
+    ? activeSegment.aspectRatio === "9:16"
+      ? "short"
+      : "video"
     : activeMedia
       ? "video"
       : null;
@@ -934,7 +940,7 @@ export function StudioView({
 
               <div className="flex-1 overflow-y-auto p-2.5">
                 {shelfTab === "videos" ? (
-                  project.media.length === 0 ? (
+                  videoMediaItems.length === 0 ? (
                     <p className="p-4 text-center text-[12px] text-[var(--text-muted)]">
                       {dict.studio.step2.emptyShelf}
                     </p>
@@ -946,7 +952,7 @@ export function StudioView({
                           : "flex flex-col gap-2"
                       }
                     >
-                      {project.media.map((m) => {
+                      {videoMediaItems.map((m) => {
                         const selected = activeMedia?.id === m.id && !selectedSegmentId;
                         const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
                         const role = m.role ?? "raw";
@@ -1032,7 +1038,7 @@ export function StudioView({
                       })}
                     </div>
                   )
-                ) : shortSegments.length === 0 && segmentsDraft.length === 0 ? (
+                ) : shortMediaItems.length === 0 && shortSegments.length === 0 ? (
                   <p className="p-4 text-center text-[12px] text-[var(--text-muted)]">
                     {dict.studio.step2.emptyShelf}
                   </p>
@@ -1044,7 +1050,72 @@ export function StudioView({
                         : "flex flex-col gap-2"
                     }
                   >
-                    {(shortSegments.length > 0 ? shortSegments : segmentsDraft).map((seg) => {
+                    {shortMediaItems.map((m) => {
+                      const selected = activeMedia?.id === m.id && !selectedSegmentId;
+                      const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
+                      return (
+                        <div
+                          key={m.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            setSelectedMediaId(m.id);
+                            setSelectedSegmentId(null);
+                            setFrameRatio("9:16");
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedMediaId(m.id);
+                              setSelectedSegmentId(null);
+                              setFrameRatio("9:16");
+                            }
+                          }}
+                          className={`group flex cursor-pointer items-center gap-2.5 rounded-xl border p-2 text-left transition-all ${
+                            selected
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="poster-fallback relative flex h-12 w-[72px] shrink-0 items-center justify-center overflow-hidden rounded-lg">
+                            {thumbUrl ? (
+                              <img src={thumbUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                            ) : (
+                              <Film className="h-4 w-4 text-white/35" />
+                            )}
+                            <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 font-mono text-[9.5px] tabular-nums text-white backdrop-blur-sm">
+                              {formatDuration(m.durationSec)}
+                            </span>
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-1">
+                              <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                                {m.originalName || m.filename}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRequestDeleteMedia(m);
+                                }}
+                                title={dict.studio.step2.deleteMedia}
+                                aria-label={dict.studio.step2.deleteMedia}
+                                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-all hover:bg-red-500/15 hover:text-red-500 group-hover:opacity-100"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                              <span className="tabular-nums">{formatBytes(m.sizeBytes)}</span>
+                              <span className="rounded-full border border-rose-500/35 bg-rose-500/12 px-1.5 py-0 text-[9.5px] font-semibold text-rose-600 dark:text-rose-400">
+                                {dict.studio.step2.roleShort}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {shortSegments.map((seg) => {
                       const selected = selectedSegmentId === seg.id;
                       const segMedia = project.media.find((m) => m.id === seg.mediaId);
                       const thumbUrl = segMedia?.hasThumbnail
@@ -1372,6 +1443,17 @@ export function StudioView({
                     />
                   </div>
 
+                  {/* Auto-Render Toggle */}
+                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[11.5px] font-medium text-[var(--text-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={autoRender}
+                      onChange={(e) => setAutoRender(e.target.checked)}
+                      className="accent-check h-3.5 w-3.5 rounded"
+                    />
+                    <span className="truncate">{dict.studio.step2.autoRenderLabel}</span>
+                  </label>
+
                   {project.media.length === 0 && (
                     <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                       {dict.studio.step2.needMediaWarning}
@@ -1390,7 +1472,8 @@ export function StudioView({
                           pace: aiPace,
                           blueprintId: selectedBlueprintId || null,
                           sourceMediaId: activeMedia?.id ?? null,
-                          note: aiNote.trim() || null
+                          note: aiNote.trim() || null,
+                          autoRender
                         });
                       }}
                       className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
@@ -1809,6 +1892,8 @@ export function StudioView({
                             onClick={() => {
                               setSelectedSegmentId(seg.id);
                               setSelectedMediaId(seg.mediaId);
+                              setFrameRatio(seg.aspectRatio === "9:16" ? "9:16" : "16:9");
+                              handleSeek(seg.startSec);
                             }}
                             style={
                               thumbUrl

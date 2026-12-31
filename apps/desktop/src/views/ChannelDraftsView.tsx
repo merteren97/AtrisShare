@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from "react";
-import { motion } from "framer-motion";
+import { LayoutGroup, motion } from "framer-motion";
 import {
   ArrowRight,
   BarChart3,
@@ -97,37 +97,40 @@ export function ChannelDraftsView({
       {/* Header Segmented Switcher: Taslaklar | Blueprints | Kanal & Analitik */}
       <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 px-4 py-2.5 sm:px-6 md:px-8">
         <div className="mx-auto flex w-full max-w-[1280px] items-center justify-between gap-3">
-          <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-            {(
-              [
-                ["drafts", dict.drafts.tabs.drafts, FolderKanban],
-                ["blueprints", dict.drafts.tabs.blueprints, Layers],
-                ["analytics", dict.drafts.tabs.analytics, BarChart3]
-              ] as const
-            ).map(([id, label, Icon]) => {
-              const active = tab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => setTab(id)}
-                  className={`relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
-                    active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="channel-view-tab-pill"
-                      className="btn-crimson absolute inset-0 rounded-full"
-                      transition={{ type: "spring", stiffness: 460, damping: 36 }}
-                    />
-                  )}
-                  <Icon className="relative z-10 h-3.5 w-3.5" />
-                  <span className="relative z-10">{label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <LayoutGroup id="channel-workspace-tabs">
+            <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+              {(
+                [
+                  ["drafts", dict.drafts.tabs.drafts, FolderKanban],
+                  ["blueprints", dict.drafts.tabs.blueprints, Layers],
+                  ["analytics", dict.drafts.tabs.analytics, BarChart3]
+                ] as const
+              ).map(([id, label, Icon]) => {
+                const active = tab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors active:scale-[0.98] ${
+                      active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="channel-view-tab-pill"
+                        style={{ borderRadius: 9999 }}
+                        className="btn-crimson absolute inset-0"
+                        transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                      />
+                    )}
+                    <Icon className="relative z-10 h-3.5 w-3.5" />
+                    <span className="relative z-10">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </LayoutGroup>
 
           {activeChannel && (
             <span className="hidden truncate text-[12px] font-medium text-[var(--text-muted)] sm:inline">

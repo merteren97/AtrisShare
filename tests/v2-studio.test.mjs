@@ -288,7 +288,8 @@ describe("AtrisShare v2 backend API", () => {
       format: "shorts",
       targetClips: 3,
       pacing: "fast",
-      language: "tr"
+      language: "tr",
+      autoRender: false
     });
     assert.equal(genRes.status, 202);
     const initialJob = await genRes.json();
@@ -576,8 +577,8 @@ describe("AtrisShare v2 backend API", () => {
     await request(origin, token, "POST", `/api/v2/projects/${p2.id}/media/import-paths`, { paths: [src2] });
 
     // Start two AI jobs on the same project -> second should queue with project_conflict
-    const j1 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2 })).json();
-    const j2 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2 })).json();
+    const j1 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2, autoRender: false })).json();
+    const j2 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2, autoRender: false })).json();
     assert.equal(j1.status, "running");
     assert.equal(j1.resourceClass, "heavy");
     assert.equal(j1.conflictKey, `project:${p1.id}:ai`);
@@ -585,7 +586,7 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(j2.queueReason, "project_conflict");
 
     // Start an AI job on p2 -> queued with resource_limit (maxHeavy=1)
-    const j3 = await (await request(origin, token, "POST", `/api/v2/projects/${p2.id}/ai/generate`, { targetClips: 2 })).json();
+    const j3 = await (await request(origin, token, "POST", `/api/v2/projects/${p2.id}/ai/generate`, { targetClips: 2, autoRender: false })).json();
     assert.equal(j3.status, "queued");
     assert.equal(j3.queueReason, "resource_limit");
 
@@ -1501,7 +1502,7 @@ describe("AtrisShare v2 backend API", () => {
       hasAudio: true
     });
 
-    const aiJob = ai.startAiGeneration(proj.id, { format: "shorts", targetClips: 2, pacing: "fast", language: "tr" });
+    const aiJob = ai.startAiGeneration(proj.id, { format: "shorts", targetClips: 2, pacing: "fast", language: "tr", autoRender: false });
     for (let i = 0; i < 40; i++) {
       const cur = store.getJob(aiJob.id);
       if (cur && (cur.status === "completed" || cur.status === "failed")) break;
@@ -1715,7 +1716,8 @@ describe("AtrisShare v2 backend API", () => {
       pacing: "balanced",
       language: "tr",
       blueprintId: videoBp.id,
-      sourceMediaId: prodMedia.id
+      sourceMediaId: prodMedia.id,
+      autoRender: false
     });
     for (let i = 0; i < 40; i++) {
       const cur = store.getJob(aiJob.id);
@@ -1837,7 +1839,8 @@ describe("AtrisShare v2 backend API", () => {
       targetClips: 2,
       pacing: "fast",
       language: "tr",
-      note: noteText
+      note: noteText,
+      autoRender: false
     });
     assert.equal(genRes.status, 202);
     const initialJob = await genRes.json();
@@ -1855,5 +1858,129 @@ describe("AtrisShare v2 backend API", () => {
     }
     assert.equal(doneJob?.status, "completed");
     assert.equal(JSON.parse(doneJob.resultJson).note, noteText);
+  });
+
+  it("normalizes BlueprintBlock aliases, propagates intro assetPath, and auto-renders produced video via FFmpeg", async () => {
+    const { dir, origin, token } = await boot();
+
+    const ch = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Pipeline Kanalı",
+      handle: "pipeline"
+    })).json();
+
+    // Generate or create real MP4 files if FFmpeg is installed
+    const introPath = join(dir, "intro.mp4");
+    const mainPath = join(dir, "main.mp4");
+    const ffmpegBin = resolveMediaToolBinary("ffmpeg", dir).path ?? "ffmpeg";
+    const ffIntro = spawnSync(ffmpegBin, [
+      "-y",
+      "-f", "lavfi", "-i", "color=c=red:s=640x360:r=24:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-shortest",
+      introPath
+    ], { windowsHide: true, stdio: "ignore" });
+    const ffMain = spawnSync(ffmpegBin, [
+      "-y",
+      "-f", "lavfi", "-i", "testsrc=size=320x180:rate=15:duration=2",
+      "-f", "lavfi", "-i", "sine=frequency=660:duration=2",
+      "-c:v", "libx264", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-shortest",
+      mainPath
+    ], { windowsHide: true, stdio: "ignore" });
+    const hasRealMedia = ffIntro.status === 0 && ffMain.status === 0;
+    if (!hasRealMedia) {
+      await writeFile(introPath, Buffer.from("DUMMY_INTRO_FILE"));
+      await writeFile(mainPath, Buffer.from("DUMMY_MAIN_FILE"));
+    }
+
+    // 1. BlueprintBlock alias normalization: title -> label, instructions -> notes, durationHintSec -> durationSec
+    const bpRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints`, {
+      name: "Alias & Intro Test",
+      kind: "video",
+      targetDurationSec: 30,
+      splitMode: "chapters",
+      structure: [
+        { id: "blk-intro", type: "intro", title: "Marka Intro", durationHintSec: 1, instructions: "Özel intro dosyasını ekle", assetPath: introPath },
+        { id: "blk-main", type: "chapter", label: "Ana Bölüm", durationSec: 2, notes: "Ana kayıttan kesit" }
+      ],
+      rulesText: "Net geçişler",
+      audioSfxNotes: "Temiz ses",
+      isDefault: false
+    });
+    assert.equal(bpRes.status, 201);
+    const bp = await bpRes.json();
+    assert.equal(bp.structure[0].label, "Marka Intro");
+    assert.equal(bp.structure[0].notes, "Özel intro dosyasını ekle");
+    assert.equal(bp.structure[0].durationSec, 1);
+    assert.equal(bp.structure[0].assetPath, introPath);
+    assert.equal(bp.structure[1].label, "Ana Bölüm");
+    assert.equal(bp.structure[1].notes, "Ana kayıttan kesit");
+
+    // 2. Import main video and run AI generation with blueprintId + autoRender: true
+    const proj = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Auto Render Test",
+      format: "long",
+      channelId: ch.id
+    })).json();
+    const impRes = await request(origin, token, "POST", `/api/v2/projects/${proj.id}/media/import-paths`, {
+      paths: [mainPath],
+      mode: "copy"
+    });
+    assert.equal(impRes.status, 201);
+
+    const genRes = await request(origin, token, "POST", `/api/v2/projects/${proj.id}/ai/generate`, {
+      format: "long",
+      targetClips: 2,
+      pacing: "balanced",
+      language: "tr",
+      blueprintId: bp.id,
+      autoRender: hasRealMedia
+    });
+    assert.equal(genRes.status, 202);
+    const aiJob = await genRes.json();
+
+    let doneAi = null;
+    for (let i = 0; i < 60; i++) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === aiJob.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneAi = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 80));
+    }
+    assert.equal(doneAi?.status, "completed");
+
+    // Verify intro segment received assetPath with startSec: 0, endSec: 1
+    const afterAi = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}`)).json();
+    assert.equal(afterAi.segments.length, 2);
+    assert.equal(afterAi.segments[0].assetPath, introPath);
+    assert.equal(afterAi.segments[0].startSec, 0);
+    assert.equal(afterAi.segments[0].endSec, 1);
+
+    // 3. When FFmpeg is available, verify auto-enqueued render job completes and registers a produced MP4
+    if (hasRealMedia) {
+      const aiResult = JSON.parse(doneAi.resultJson);
+      assert.ok(aiResult.autoRenderJobId, "autoRender: true should enqueue a render job");
+
+      let doneRender = null;
+      for (let i = 0; i < 150; i++) {
+        const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}/jobs`)).json();
+        const found = jobs.find(j => j.id === aiResult.autoRenderJobId);
+        if (found && (found.status === "completed" || found.status === "failed")) {
+          doneRender = found;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.equal(doneRender?.status, "completed", `auto-render failed: ${doneRender?.error ?? "timeout"}`);
+
+      const finalProj = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}`)).json();
+      const produced = finalProj.media.filter(m => m.role === "produced");
+      assert.ok(produced.length >= 1, "should register a real produced video in v2_media");
+      assert.ok(produced[0].bytes > 1000);
+      assert.ok(finalProj.exports.some(e => e.status === "ready"));
+    }
   });
 });

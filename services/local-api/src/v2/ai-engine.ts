@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, existsSync } from "node:fs";
 import { mkdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -859,6 +859,13 @@ function parseGoalDurationSec(goal: string, fallbackSec: number): number {
   return fallbackSec;
 }
 
+function resolveValidBlockAssetPath(block: BlueprintBlock): string | null {
+  if (block.type !== "intro" && block.type !== "outro") return null;
+  const raw = typeof block.assetPath === "string" ? block.assetPath.trim() : "";
+  if (!raw) return null;
+  return existsSync(raw) ? raw : null;
+}
+
 function buildSegmentsFromMedia(
   media: V2Media[],
   targetClips: number,
@@ -871,6 +878,7 @@ function buildSegmentsFromMedia(
 ): Array<{
   mediaId: string;
   parentMediaId: string | null;
+  assetPath?: string | null;
   label: string;
   startSec: number;
   endSec: number;
@@ -886,6 +894,7 @@ function buildSegmentsFromMedia(
   const segments: Array<{
     mediaId: string;
     parentMediaId: string | null;
+    assetPath?: string | null;
     label: string;
     startSec: number;
     endSec: number;
@@ -906,18 +915,17 @@ function buildSegmentsFromMedia(
 
   if (blueprint && blueprint.structure.length > 0 && blueprint.splitMode !== "single") {
     const totalMediaDur = Math.max(4, sourcePool[0]!.durationSec || 60);
-    const totalBlockDur = Math.max(1, blueprint.structure.reduce((acc, b) => acc + Math.max(1, b.durationSec), 0));
-    const scale = totalBlockDur > totalMediaDur ? totalMediaDur / totalBlockDur : 1;
+    const nonAssetDur = blueprint.structure.reduce(
+      (acc, b) => acc + (resolveValidBlockAssetPath(b) ? 0 : Math.max(1, b.durationSec)),
+      0
+    );
+    const scale = nonAssetDur > totalMediaDur && nonAssetDur > 0 ? totalMediaDur / nonAssetDur : 1;
     let cursor = 0;
 
     for (let i = 0; i < blueprint.structure.length; i++) {
       const block = blueprint.structure[i]!;
       const item = sourcePool[i % sourcePool.length]!;
-      const dur = Math.max(4, item.durationSec || 60);
-      const rawLen = Math.max(1, block.durationSec * scale);
-      const startSec = round2(Math.min(cursor, Math.max(0, dur - 1)));
-      const endSec = round2(Math.min(dur, Math.max(startSec + 0.5, startSec + rawLen)));
-      cursor = endSec;
+      const assetPath = resolveValidBlockAssetPath(block);
       const hookScore = block.type === "cold_open"
         ? 96
         : block.type === "intro"
@@ -927,9 +935,32 @@ function buildSegmentsFromMedia(
             : block.type === "effects_audio"
               ? 80
               : 76;
+
+      if (assetPath) {
+        segments.push({
+          mediaId: item.id,
+          parentMediaId: sourceMediaId ?? null,
+          assetPath,
+          label: block.label,
+          startSec: 0,
+          endSec: round2(block.durationSec > 0 ? block.durationSec : 8),
+          aspectRatio,
+          hookScore,
+          included: true,
+          orderIndex: i
+        });
+        continue;
+      }
+
+      const dur = Math.max(4, item.durationSec || 60);
+      const rawLen = Math.max(1, block.durationSec * scale);
+      const startSec = round2(Math.min(cursor, Math.max(0, dur - 1)));
+      const endSec = round2(Math.min(dur, Math.max(startSec + 0.5, startSec + rawLen)));
+      cursor = endSec;
       segments.push({
         mediaId: item.id,
         parentMediaId: sourceMediaId ?? null,
+        assetPath: null,
         label: block.label,
         startSec,
         endSec,
@@ -1068,6 +1099,7 @@ export class AiEngine {
         blueprintId?: string | null;
         sourceMediaId?: string | null;
         note?: string | null;
+        autoRender?: boolean | undefined;
       };
       const projectId = job.projectId;
       const provider = payload.provider ?? this.store.getSettings().aiProvider;
@@ -1081,7 +1113,8 @@ export class AiEngine {
         provider,
         payload.blueprintId ?? null,
         payload.sourceMediaId ?? null,
-        payload.note ?? undefined
+        payload.note ?? undefined,
+        payload.autoRender
       );
     });
 
@@ -1632,6 +1665,7 @@ export class AiEngine {
     blueprintId?: string | null | undefined;
     sourceMediaId?: string | null | undefined;
     note?: string | undefined;
+    autoRender?: boolean | undefined;
   }): V2Job {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
@@ -1643,6 +1677,7 @@ export class AiEngine {
     const blueprintId = input.blueprintId ?? null;
     const sourceMediaId = input.sourceMediaId ?? null;
     const note = input.note?.trim() || undefined;
+    const autoRender = input.autoRender !== false;
     const firstSkill = INTERNAL_SKILLS[0]!;
     const payload = {
       format,
@@ -1652,7 +1687,8 @@ export class AiEngine {
       provider: settings.aiProvider,
       blueprintId,
       sourceMediaId,
-      note
+      note,
+      autoRender
     };
 
     return this.queue.enqueue(
@@ -1668,8 +1704,123 @@ export class AiEngine {
         message: null,
         payloadJson: JSON.stringify(payload)
       },
-      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider, blueprintId, sourceMediaId, note)
+      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider, blueprintId, sourceMediaId, note, autoRender)
     );
+  }
+
+  private async scanMediaHighlights(
+    mediaPath: string,
+    durationSec: number,
+    signal?: AbortSignal
+  ): Promise<Array<{ startSec: number; endSec: number; reason: string }>> {
+    try {
+      if (!existsSync(mediaPath)) return [];
+      const info = await stat(mediaPath);
+      if (!info.isFile() || info.size < 1024) return [];
+    } catch {
+      return [];
+    }
+
+    const args = [
+      "-hide_banner",
+      "-nostats",
+      "-i", mediaPath,
+      "-af", "silencedetect=noise=-30dB:d=0.6",
+      "-f", "null",
+      "-"
+    ];
+
+    const stderrText = await new Promise<string | null>(resolveText => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(this.workspace.getFfmpegBin(), args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+      } catch {
+        resolveText(null);
+        return;
+      }
+      this.activeChildren.add(child);
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      const maxBytes = 512 * 1024;
+      let settled = false;
+      const finish = (value: string | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.activeChildren.delete(child);
+        resolveText(value);
+      };
+      const onAbort = () => {
+        try { child.kill(); } catch { /* ignore */ }
+        finish(null);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        finish(null);
+      }, 20_000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        if (totalBytes >= maxBytes) return;
+        const remaining = maxBytes - totalBytes;
+        chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+        totalBytes += chunk.length;
+      });
+      child.on("error", () => finish(null));
+      child.on("close", code => {
+        if (code !== 0) {
+          finish(null);
+          return;
+        }
+        finish(Buffer.concat(chunks).toString("utf8"));
+      });
+    });
+
+    if (!stderrText) return [];
+
+    const silences: Array<{ start: number; end: number }> = [];
+    let pendingStart: number | null = null;
+    let maxSeen = Math.max(0, durationSec || 0);
+    for (const line of stderrText.split(/\r?\n/)) {
+      const startMatch = /silence_start:\s*([0-9.]+)/.exec(line);
+      if (startMatch?.[1]) {
+        const val = Number(startMatch[1]);
+        if (Number.isFinite(val) && val >= 0) {
+          pendingStart = val;
+          if (val > maxSeen) maxSeen = val;
+        }
+        continue;
+      }
+      const endMatch = /silence_end:\s*([0-9.]+)/.exec(line);
+      if (endMatch?.[1]) {
+        const val = Number(endMatch[1]);
+        if (Number.isFinite(val) && val >= 0) {
+          if (val > maxSeen) maxSeen = val;
+          silences.push({ start: pendingStart ?? 0, end: val });
+          pendingStart = null;
+        }
+      }
+    }
+    if (pendingStart !== null) {
+      silences.push({ start: pendingStart, end: Math.max(pendingStart, maxSeen) });
+    }
+
+    const totalEnd = maxSeen > 0 ? maxSeen : durationSec;
+    if (totalEnd <= 1) return [];
+
+    const windows: Array<{ startSec: number; endSec: number; reason: string }> = [];
+    let cursor = 0;
+    for (const s of silences) {
+      if (s.start - cursor >= 1.0) {
+        windows.push({ startSec: round2(cursor), endSec: round2(s.start), reason: "active_audio" });
+        if (windows.length >= 24) break;
+      }
+      cursor = Math.max(cursor, s.end);
+    }
+    if (windows.length < 24 && totalEnd - cursor >= 1.0) {
+      windows.push({ startSec: round2(cursor), endSec: round2(totalEnd), reason: "active_audio" });
+    }
+    return windows;
   }
 
   private async runAiJob(
@@ -1682,7 +1833,8 @@ export class AiEngine {
     provider: string,
     blueprintId: string | null = null,
     sourceMediaId: string | null = null,
-    note?: string
+    note?: string,
+    autoRender = true
   ): Promise<void> {
     try {
       const settings = this.store.getSettings();
@@ -1724,9 +1876,15 @@ export class AiEngine {
           })()
         : project.media;
 
+      const primaryMedia = sourcePool[0];
+      const highlightWindows = primaryMedia && !this.closed && !ctx.isCancelled()
+        ? await this.scanMediaHighlights(primaryMedia.filePath, primaryMedia.durationSec, ctx.signal)
+        : [];
+
       type GeneratedSegment = {
         mediaId: string;
         parentMediaId: string | null;
+        assetPath?: string | null;
         label: string;
         startSec: number;
         endSec: number;
@@ -1746,6 +1904,9 @@ export class AiEngine {
         const strategyText = strategy
           ? `Channel Strategy: optimalShortDurationSec=${strategy.optimalShortDurationSec}, recommendedPacing=${strategy.recommendedPacing}, topKeywords=[${strategy.topKeywords.slice(0, 8).join(", ")}]`
           : "Channel Strategy: none yet.";
+        const highlightsText = highlightWindows.length > 0
+          ? `Detected audio-active highlight windows:\n${highlightWindows.map(w => `- ${formatTimestamp(w.startSec)}-${formatTimestamp(w.endSec)} (${w.reason})`).join("\n")}`
+          : "";
 
         const prompt = [
           `You are a YouTube editor & SEO strategist. Return ONLY valid JSON matching:`,
@@ -1754,6 +1915,7 @@ export class AiEngine {
           `Project: "${project.title}", format="${effectiveFormat}", aspectRatio="${aspectRatio}", targetClips=${targetClips}, pacing="${pacing}".`,
           note ? `User Note: "${note}"` : "",
           `Media:\n${mediaLines}`,
+          highlightsText,
           bpText,
           strategyText
         ].filter(Boolean).join("\n\n");
@@ -1851,7 +2013,7 @@ export class AiEngine {
 
       if (this.closed || ctx.isCancelled()) return;
 
-      const generatedSegments = cliSegments ?? buildSegmentsFromMedia(
+      let generatedSegments = cliSegments ?? buildSegmentsFromMedia(
         project.media,
         targetClips,
         effectiveFormat,
@@ -1861,6 +2023,54 @@ export class AiEngine {
         blueprint,
         sourceMediaId
       );
+
+      if (blueprint && (cliSegments !== null || blueprint.splitMode === "single")) {
+        const introBlock = blueprint.structure.find(b => b.type === "intro" && resolveValidBlockAssetPath(b));
+        const outroBlock = blueprint.structure.find(b => b.type === "outro" && resolveValidBlockAssetPath(b));
+        const anchorMediaId = sourcePool[0]?.id ?? project.media[0]!.id;
+        if (introBlock) {
+          const introAsset = resolveValidBlockAssetPath(introBlock)!;
+          if (!generatedSegments.some(s => s.assetPath === introAsset)) {
+            generatedSegments = [
+              {
+                mediaId: anchorMediaId,
+                parentMediaId: sourceMediaId ?? null,
+                assetPath: introAsset,
+                label: introBlock.label,
+                startSec: 0,
+                endSec: round2(introBlock.durationSec > 0 ? introBlock.durationSec : 8),
+                aspectRatio,
+                hookScore: 88,
+                included: true,
+                orderIndex: 0
+              },
+              ...generatedSegments
+            ];
+          }
+        }
+        if (outroBlock) {
+          const outroAsset = resolveValidBlockAssetPath(outroBlock)!;
+          if (!generatedSegments.some(s => s.assetPath === outroAsset)) {
+            generatedSegments = [
+              ...generatedSegments,
+              {
+                mediaId: anchorMediaId,
+                parentMediaId: sourceMediaId ?? null,
+                assetPath: outroAsset,
+                label: outroBlock.label,
+                startSec: 0,
+                endSec: round2(outroBlock.durationSec > 0 ? outroBlock.durationSec : 8),
+                aspectRatio,
+                hookScore: 76,
+                included: true,
+                orderIndex: generatedSegments.length
+              }
+            ];
+          }
+        }
+        generatedSegments = generatedSegments.map((s, idx) => ({ ...s, orderIndex: idx }));
+      }
+
       const savedSegments = this.store.replaceSegments(projectId, generatedSegments);
       const basePackage = buildYouTubePackage(project.title, effectiveFormat, savedSegments.length, language, strategy);
       const youtubePackage: YouTubePackage = {
@@ -1883,6 +2093,19 @@ export class AiEngine {
       }
       this.store.updateProject(projectId, { format: effectiveFormat, aspectRatio, youtubePackage });
 
+      let autoRenderJobId: string | null = null;
+      if (autoRender !== false && savedSegments.length > 0 && Boolean(this.workspace.getMediaToolsStatus().ffmpeg)) {
+        try {
+          const renderLabel = effectiveFormat === "shorts"
+            ? `${project.title} (Short)`
+            : `${project.title} (${language === "tr" ? "Üretilen Video" : "Produced Video"})`;
+          const renderJob = this.startRenderExport(projectId, { aspectRatio, label: renderLabel });
+          autoRenderJobId = renderJob.id;
+        } catch {
+          autoRenderJobId = null;
+        }
+      }
+
       const finalStage = language === "tr" ? "Tamamlandı" : "Completed";
       ctx.complete({
         stage: finalStage,
@@ -1892,6 +2115,8 @@ export class AiEngine {
         resultJson: JSON.stringify({
           engine: engineLabel,
           segmentCount: savedSegments.length,
+          highlightCount: highlightWindows.length,
+          autoRenderJobId,
           format: effectiveFormat,
           aspectRatio,
           blueprintId: blueprint?.id ?? null,
@@ -2416,37 +2641,90 @@ export class AiEngine {
 
       // Check single-segment vs multi-segment concat
       const vfFilter = aspectRatio === "9:16"
-        ? "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos"
-        : "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2";
+        ? "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p"
+        : "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p";
 
+      const resolveSegPath = (seg: V2Segment): string | null => {
+        if (seg.assetPath && existsSync(seg.assetPath)) return seg.assetPath;
+        const m = mediaMap.get(seg.mediaId);
+        return m ? m.filePath : null;
+      };
+
+      const resolvedSegments = segments
+        .map(seg => ({ seg, filePath: resolveSegPath(seg) }))
+        .filter((x): x is { seg: V2Segment; filePath: string } => Boolean(x.filePath));
+
+      if (resolvedSegments.length === 0) {
+        throw new Error("segment_media_missing");
+      }
+
+      const firstEntry = resolvedSegments[0]!;
+      const uniqueFiles = new Set(resolvedSegments.map(x => x.filePath));
+      const hasAssetPath = resolvedSegments.some(x => Boolean(x.seg.assetPath && existsSync(x.seg.assetPath)));
       const audioProfile = this.store.getSettings().audioProfile;
-      const audioStreamCount = firstMedia.hasAudio
-        ? Math.max(1, await this.probeAudioStreamCount(firstMedia.filePath))
-        : 0;
-      const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, segments.length === 1);
 
       let args: string[];
-      if (segments.length === 1) {
+      if (resolvedSegments.length === 1) {
+        const audioStreamCount = await this.probeAudioStreamCount(firstEntry.filePath);
+        const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, true);
         args = [
           "-y",
-          "-ss", String(firstSeg.startSec),
-          "-to", String(firstSeg.endSec),
-          "-i", firstMedia.filePath,
+          "-ss", String(firstEntry.seg.startSec),
+          "-to", String(firstEntry.seg.endSec),
+          "-i", firstEntry.filePath,
           "-vf", vfFilter,
           ...audioArgs,
           "-c:v", "libx264",
           "-preset", "veryfast",
           "-crf", "23",
           "-c:a", "aac",
+          "-ac", "2",
+          "-movflags", "+faststart",
+          outputPath
+        ];
+      } else if (hasAssetPath || uniqueFiles.size > 1) {
+        // Normalize resolution, fps, pixel format, and 48kHz stereo audio per input for reliable multi-source concat
+        const inputArgs: string[] = [];
+        const filterParts: string[] = [];
+        const concatInputs: string[] = [];
+        for (let i = 0; i < resolvedSegments.length; i++) {
+          const { seg, filePath } = resolvedSegments[i]!;
+          const segDur = Math.max(0.5, round2(seg.endSec - seg.startSec));
+          inputArgs.push("-ss", String(seg.startSec), "-to", String(seg.endSec), "-i", filePath);
+          const audioCount = await this.probeAudioStreamCount(filePath);
+          filterParts.push(`[${i}:v]${vfFilter}[v${i}]`);
+          if (audioCount > 0) {
+            filterParts.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+          } else {
+            filterParts.push(`anullsrc=r=48000:cl=stereo:d=${segDur}[a${i}]`);
+          }
+          concatInputs.push(`[v${i}][a${i}]`);
+        }
+        filterParts.push(`${concatInputs.join("")}concat=n=${resolvedSegments.length}:v=1:a=1[vout][aout]`);
+        filterParts.push(`[aout]highpass=f=80,alimiter=limit=0.84[afinal]`);
+        args = [
+          "-y",
+          ...inputArgs,
+          "-filter_complex", filterParts.join(";"),
+          "-map", "[vout]",
+          "-map", "[afinal]",
+          "-c:v", "libx264",
+          "-preset", "veryfast",
+          "-crf", "23",
+          "-c:a", "aac",
+          "-ar", "48000",
+          "-ac", "2",
           "-movflags", "+faststart",
           outputPath
         ];
       } else {
+        const audioStreamCount = firstMedia.hasAudio
+          ? Math.max(1, await this.probeAudioStreamCount(firstEntry.filePath))
+          : 0;
+        const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, false);
         const lines: string[] = [];
-        for (const seg of segments) {
-          const media = mediaMap.get(seg.mediaId);
-          if (!media) continue;
-          const escaped = media.filePath.replace(/'/g, "'\\''");
+        for (const { seg, filePath } of resolvedSegments) {
+          const escaped = filePath.replace(/'/g, "'\\''");
           lines.push(`file '${escaped}'`);
           lines.push(`inpoint ${seg.startSec}`);
           lines.push(`outpoint ${seg.endSec}`);
@@ -2463,6 +2741,7 @@ export class AiEngine {
           "-preset", "veryfast",
           "-crf", "23",
           "-c:a", "aac",
+          "-ac", "2",
           "-movflags", "+faststart",
           outputPath
         ];

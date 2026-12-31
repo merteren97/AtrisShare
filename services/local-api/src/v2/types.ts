@@ -37,14 +37,60 @@ export type BlueprintSplitMode = z.infer<typeof blueprintSplitModeSchema>;
 export const blueprintBlockTypeSchema = z.enum(["cold_open", "intro", "chapter", "effects_audio", "outro", "custom"]);
 export type BlueprintBlockType = z.infer<typeof blueprintBlockTypeSchema>;
 
-export const blueprintBlockSchema = z.object({
+const BLOCK_TYPE_DEFAULT_LABELS: Record<BlueprintBlockType, string> = {
+  cold_open: "Cold Open",
+  intro: "Intro",
+  chapter: "Chapter",
+  effects_audio: "Effects & Audio",
+  outro: "Outro",
+  custom: "Block"
+};
+
+function asTrimmedText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function normalizeBlueprintBlock(raw: unknown, fallbackIndex = 0): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const rawType = asTrimmedText(obj.type).toLowerCase();
+  const type: BlueprintBlockType = (blueprintBlockTypeSchema.options as readonly string[]).includes(rawType)
+    ? (rawType as BlueprintBlockType)
+    : "chapter";
+  const label = asTrimmedText(obj.label) || asTrimmedText(obj.title) || `${BLOCK_TYPE_DEFAULT_LABELS[type]} ${fallbackIndex + 1}`.trim();
+  const notes = asTrimmedText(obj.notes) || asTrimmedText(obj.instructions) || label;
+  const rawDuration = obj.durationSec ?? obj.durationHintSec ?? 0;
+  const durationNum = Number(rawDuration);
+  const durationSec = Number.isFinite(durationNum) ? Math.max(0, Math.min(36000, durationNum)) : 0;
+  const id = asTrimmedText(obj.id) || `blk-${fallbackIndex + 1}`;
+  const rawAssetPath = asTrimmedText(obj.assetPath);
+  const assetPath = rawAssetPath.length > 0 ? rawAssetPath.slice(0, 1000) : null;
+  const normalized: Record<string, unknown> = {
+    id: id.slice(0, 100),
+    type,
+    label: label.slice(0, 120),
+    durationSec,
+    notes: notes.slice(0, 1000)
+  };
+  if (assetPath !== null) normalized.assetPath = assetPath;
+  else if (obj.assetPath === null) normalized.assetPath = null;
+  return normalized;
+}
+
+const canonicalBlueprintBlockSchema = z.object({
   id: z.string().trim().min(1).max(100),
   type: blueprintBlockTypeSchema,
   label: z.string().trim().min(1).max(120),
   durationSec: z.number().finite().min(0).max(36000),
-  notes: z.string().max(1000).default("")
+  notes: z.string().trim().min(1).max(1000),
+  assetPath: z.string().trim().min(1).max(1000).nullable().optional()
 }).strict();
-export type BlueprintBlock = z.infer<typeof blueprintBlockSchema>;
+
+export const blueprintBlockSchema = z.preprocess(
+  raw => normalizeBlueprintBlock(raw),
+  canonicalBlueprintBlockSchema
+);
+export type BlueprintBlock = z.infer<typeof canonicalBlueprintBlockSchema>;
 
 export interface V2Blueprint {
   id: string;
@@ -357,6 +403,7 @@ export interface V2Segment {
   projectId: string;
   mediaId: string;
   parentMediaId: string | null;
+  assetPath?: string | null;
   label: string;
   startSec: number;
   endSec: number;
@@ -370,6 +417,7 @@ export const segmentInputSchema = z.object({
   id: z.string().min(1).max(100).optional(),
   mediaId: z.string().min(1).max(100),
   parentMediaId: z.string().trim().min(1).max(120).nullable().optional(),
+  assetPath: z.string().trim().min(1).max(1000).nullable().optional(),
   label: z.string().trim().min(1).max(200),
   startSec: z.number().finite().min(0),
   endSec: z.number().finite().positive(),
@@ -525,7 +573,8 @@ export const aiGenerateSchema = z.object({
   language: languageSchema.optional(),
   blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
   sourceMediaId: z.string().trim().min(1).max(120).nullable().optional(),
-  note: z.string().trim().max(1000).optional()
+  note: z.string().trim().max(1000).optional(),
+  autoRender: z.boolean().optional()
 }).strict();
 
 export const renderRequestSchema = z.object({
