@@ -8,7 +8,8 @@ import {
   Link2,
   Plus,
   RefreshCw,
-  Unlink,
+  Sparkles,
+  Trash2,
   XCircle,
   Youtube
 } from "lucide-react";
@@ -31,7 +32,7 @@ interface ChannelHubViewProps {
   busyAction: string | null;
   onEnterChannel: (channelId: string | null) => void;
   onCheckChannel: (channelId: string) => void;
-  onDisconnectChannel: (channelId: string) => void;
+  onDeleteChannel: (channelId: string) => void;
   onOpenLocalChannelModal: () => void;
   onConnectYouTube: () => void;
   onOpenOAuthModal: () => void;
@@ -47,7 +48,7 @@ export function ChannelHubView({
   busyAction,
   onEnterChannel,
   onCheckChannel,
-  onDisconnectChannel,
+  onDeleteChannel,
   onOpenLocalChannelModal,
   onConnectYouTube,
   onOpenOAuthModal,
@@ -151,7 +152,96 @@ export function ChannelHubView({
           </div>
         </section>
 
-        {/* 3-Column Tactile Island Channel Cards */}
+        {/* First-Run 3-Step Onboarding Hero */}
+        {channels.length === 0 && unassignedCount === 0 ? (
+          <motion.section
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.24 }}
+            className="studio-island relative overflow-hidden p-6 sm:p-8"
+          >
+            <div className="pointer-events-none absolute -right-16 -top-16 h-60 w-60 rounded-full bg-[var(--accent)]/8 blur-3xl" />
+
+            <div className="relative max-w-2xl">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+                <Sparkles className="h-3 w-3" />
+                {dict.hub.onboardingBadge}
+              </span>
+              <h2 className="mt-3 text-[24px] font-semibold tracking-tight text-[var(--text-primary)]">
+                {dict.hub.onboardingTitle}
+              </h2>
+              <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+                {dict.hub.onboardingDesc}
+              </p>
+            </div>
+
+            <div className="relative mt-6 grid gap-3 md:grid-cols-3">
+              {[
+                {
+                  icon: FolderOpen,
+                  title: dict.hub.onboardingStep1Title,
+                  desc: dict.hub.onboardingStep1Desc
+                },
+                {
+                  icon: Link2,
+                  title: dict.hub.onboardingStep2Title,
+                  desc: dict.hub.onboardingStep2Desc
+                },
+                {
+                  icon: Sparkles,
+                  title: dict.hub.onboardingStep3Title,
+                  desc: dict.hub.onboardingStep3Desc
+                }
+              ].map((stepItem, i) => {
+                const StepIcon = stepItem.icon;
+                return (
+                  <div
+                    key={i}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-4"
+                  >
+                    <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent)]">
+                      <StepIcon className="h-4.5 w-4.5" />
+                    </div>
+                    <h3 className="mt-3 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      {stepItem.title}
+                    </h3>
+                    <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
+                      {stepItem.desc}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="relative mt-6 flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={onOpenOAuthModal}
+                className="btn-crimson flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+              >
+                <KeyRound className="h-4 w-4" />
+                {dict.hub.onboardingOAuthBtn}
+              </button>
+              <button
+                type="button"
+                onClick={onOpenLocalChannelModal}
+                className="flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2.5 text-[13px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              >
+                <Plus className="h-4 w-4" />
+                {dict.hub.onboardingLocalBtn}
+              </button>
+              <button
+                type="button"
+                onClick={onChangeWorkspace}
+                className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-[13px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              >
+                <FolderOpen className="h-4 w-4" />
+                {dict.hub.onboardingFolderBtn}
+              </button>
+            </div>
+          </motion.section>
+        ) : (
+        /* 3-Column Tactile Island Channel Cards */
         <section className="channels-grid">
           {channels.map((ch, idx) => {
             const isLocal = Boolean(ch.isLocal || ch.id.startsWith("local:"));
@@ -182,12 +272,12 @@ export function ChannelHubView({
                     </span>
                     <button
                       type="button"
-                      onClick={() => onDisconnectChannel(ch.id)}
+                      onClick={() => onDeleteChannel(ch.id)}
                       className="flex h-6.5 w-6.5 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition-all hover:bg-red-500/10 hover:text-red-500 group-hover:opacity-100"
-                      title={dict.hub.disconnectChannel}
-                      aria-label={dict.hub.disconnectChannel}
+                      title={dict.hub.deleteChannel}
+                      aria-label={dict.hub.deleteChannel}
                     >
-                      <Unlink className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
 
@@ -347,6 +437,7 @@ export function ChannelHubView({
             </motion.article>
           )}
         </section>
+        )}
 
         {/* Bottom Floating Workspace Folder Glass Bar */}
         <section className="studio-island flex flex-wrap items-center justify-between gap-3 px-4 py-3">

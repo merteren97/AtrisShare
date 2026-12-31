@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
 import { AiSelectorPopover } from "./AiSelectorPopover.tsx";
+import { UpdatePopover } from "./UpdatePopover.tsx";
 import {
   isTauri,
   windowClose,
@@ -20,6 +21,9 @@ import {
   windowToggleMaximize
 } from "../lib/api.ts";
 import type { AiProviderId, AiProvidersResponse, Language, UpdateStatus } from "../lib/types.ts";
+
+const INTERACTIVE_DRAG_IGNORE =
+  "button, a, input, select, textarea, [role='button'], [role='menuitem'], .app-no-drag";
 
 interface TopbarProps {
   dict: Dictionary;
@@ -31,6 +35,9 @@ interface TopbarProps {
   activeAiModel: string | null;
   aiProvidersLoading?: boolean;
   updateStatus?: UpdateStatus;
+  updatePopoverOpen?: boolean;
+  updatePopoverIsPreview?: boolean;
+  installingUpdate?: boolean;
   left?: ReactNode;
   center?: ReactNode;
   rightExtra?: ReactNode;
@@ -39,6 +46,8 @@ interface TopbarProps {
   onOpenQueue: () => void;
   onOpenSettings: () => void;
   onOpenUpdate?: () => void;
+  onInstallUpdate?: () => void;
+  onDismissUpdatePopover?: () => void;
   onOpenCommandPalette?: () => void;
   onToggleTheme: () => void;
   onToggleLanguage: () => void;
@@ -54,6 +63,9 @@ export function Topbar({
   activeAiModel,
   aiProvidersLoading,
   updateStatus,
+  updatePopoverOpen = false,
+  updatePopoverIsPreview = false,
+  installingUpdate = false,
   left,
   center,
   rightExtra,
@@ -62,28 +74,40 @@ export function Topbar({
   onOpenQueue,
   onOpenSettings,
   onOpenUpdate,
+  onInstallUpdate,
+  onDismissUpdatePopover,
   onOpenCommandPalette,
   onToggleTheme,
   onToggleLanguage
 }: TopbarProps) {
   const showWindowControls = isTauri();
+  const isUpdateReady = updateStatus?.state === "ready" && Boolean(updateStatus.nextVersion);
+  const showSettingsDot = isUpdateReady || updatePopoverIsPreview;
+  const popoverVersion =
+    isUpdateReady && updateStatus?.nextVersion
+      ? updateStatus.nextVersion
+      : updateStatus?.currentVersion || "1.0.1";
 
   return (
     <header
+      data-tauri-drag-region
       className="topbar-shell studio-island app-drag-region mx-3 mt-3 select-none"
       onMouseDown={(event) => {
-        if (event.button === 0 && (event.target as HTMLElement).closest(".app-no-drag") === null) {
+        if (
+          event.button === 0 &&
+          (event.target as HTMLElement).closest(INTERACTIVE_DRAG_IGNORE) === null
+        ) {
           void windowStartDragging();
         }
       }}
       onDoubleClick={(event) => {
-        if ((event.target as HTMLElement).closest(".app-no-drag") === null) {
+        if ((event.target as HTMLElement).closest(INTERACTIVE_DRAG_IGNORE) === null) {
           void windowToggleMaximize();
         }
       }}
     >
       {/* Left slot */}
-      <div className="app-no-drag flex min-w-0 items-center gap-2.5">
+      <div data-tauri-drag-region className="flex min-w-0 items-center gap-2.5">
         <div className="flex shrink-0 items-center gap-2">
           <img
             src={resolvedTheme === "dark" ? "/logo-dark.svg" : "/logo-light.svg"}
@@ -101,12 +125,12 @@ export function Topbar({
       </div>
 
       {/* Center slot */}
-      <div className="app-no-drag flex min-w-0 items-center justify-center overflow-hidden">
+      <div data-tauri-drag-region className="flex min-w-0 items-center justify-center overflow-hidden">
         {center}
       </div>
 
       {/* Right slot */}
-      <div className="app-no-drag flex items-center justify-end gap-1.5">
+      <div data-tauri-drag-region className="flex items-center justify-end gap-1.5">
         {rightExtra}
 
         {/* Subtle Ctrl+K Command Palette hint (hidden below xl to keep topbar overlap-free) */}
@@ -114,7 +138,7 @@ export function Topbar({
           <button
             type="button"
             onClick={onOpenCommandPalette}
-            className="hidden h-7.5 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] xl:flex"
+            className="app-no-drag hidden h-7.5 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] xl:flex"
             title={dict.commandPalette.title}
           >
             <Search className="h-3 w-3 shrink-0" />
@@ -123,21 +147,23 @@ export function Topbar({
         )}
 
         {/* Global AI Provider & Model Selector Pill */}
-        <AiSelectorPopover
-          dict={dict}
-          providersData={aiProviders}
-          activeProvider={activeAiProvider}
-          activeModel={activeAiModel}
-          loading={Boolean(aiProvidersLoading)}
-          onRefresh={onRefreshAiProviders}
-          onSelect={onSelectAiProvider}
-        />
+        <div className="app-no-drag">
+          <AiSelectorPopover
+            dict={dict}
+            providersData={aiProviders}
+            activeProvider={activeAiProvider}
+            activeModel={activeAiModel}
+            loading={Boolean(aiProvidersLoading)}
+            onRefresh={onRefreshAiProviders}
+            onSelect={onSelectAiProvider}
+          />
+        </div>
 
         {/* Live Queue Glass Pill */}
         <button
           type="button"
           onClick={onOpenQueue}
-          className={`flex h-7.5 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-semibold tabular-nums transition-all ${
+          className={`app-no-drag flex h-7.5 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-semibold tabular-nums transition-all ${
             activeJobCount > 0
               ? "btn-crimson border-transparent text-white"
               : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
@@ -161,11 +187,11 @@ export function Topbar({
         </button>
 
         {/* Subtle update-ready pill (only visible when an update is downloaded & ready) */}
-        {updateStatus?.state === "ready" && updateStatus.nextVersion && (
+        {isUpdateReady && updateStatus?.nextVersion && (
           <button
             type="button"
             onClick={onOpenUpdate ?? onOpenSettings}
-            className="flex h-7.5 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 text-[11px] font-semibold tabular-nums text-emerald-600 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/20 dark:text-emerald-400"
+            className="app-no-drag flex h-7.5 items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 text-[11px] font-semibold tabular-nums text-emerald-600 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/20 dark:text-emerald-400"
             title={dict.settings.updatePillTitle}
           >
             <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
@@ -173,22 +199,49 @@ export function Topbar({
           </button>
         )}
 
-        {/* Settings drawer button */}
-        <button
-          type="button"
-          onClick={onOpenSettings}
-          className="flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
-          title={dict.nav.settings}
-          aria-label={dict.nav.settings}
-        >
-          <Settings className="h-3.5 w-3.5" />
-        </button>
+        {/* Settings drawer button + anchored Update Notification Popover */}
+        <div className="app-no-drag relative">
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="relative flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            title={dict.nav.settings}
+            aria-label={dict.nav.settings}
+          >
+            <Settings className="h-3.5 w-3.5" />
+            {showSettingsDot && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute -right-0.5 -top-0.5 flex h-2.5 w-2.5"
+              >
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent)] opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full border border-[var(--bg-island)] bg-[var(--accent)]" />
+              </span>
+            )}
+          </button>
+
+          <UpdatePopover
+            dict={dict}
+            open={updatePopoverOpen}
+            version={popoverVersion}
+            isPreview={updatePopoverIsPreview}
+            installing={installingUpdate}
+            onInstall={() => {
+              if (updatePopoverIsPreview) {
+                onDismissUpdatePopover?.();
+              } else {
+                onInstallUpdate?.();
+              }
+            }}
+            onDismiss={() => onDismissUpdatePopover?.()}
+          />
+        </div>
 
         {/* TR / EN */}
         <button
           type="button"
           onClick={onToggleLanguage}
-          className="flex h-7.5 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-semibold tracking-wide text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          className="app-no-drag flex h-7.5 items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-semibold tracking-wide text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           title="TR / EN"
         >
           {language.toUpperCase()}
@@ -198,7 +251,7 @@ export function Topbar({
         <button
           type="button"
           onClick={onToggleTheme}
-          className="flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+          className="app-no-drag flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           title={resolvedTheme === "dark" ? dict.titlebar.themeLight : dict.titlebar.themeDark}
           aria-label={resolvedTheme === "dark" ? dict.titlebar.themeLight : dict.titlebar.themeDark}
         >
@@ -207,7 +260,7 @@ export function Topbar({
 
         {/* Tauri native window controls */}
         {showWindowControls && (
-          <div className="ml-1 flex items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1.5">
+          <div className="app-no-drag ml-1 flex items-center gap-0.5 border-l border-[var(--border-subtle)] pl-1.5">
             <button
               type="button"
               onClick={() => void windowMinimize()}

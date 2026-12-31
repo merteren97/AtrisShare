@@ -1,6 +1,7 @@
 export type ThemeMode = "dark" | "light" | "system";
 export type Language = "tr" | "en";
 export type ImportMode = "copy" | "move";
+export type UpdateMode = "notify" | "auto" | "manual";
 export type AudioProfile =
   | "auto"
   | "single"
@@ -72,6 +73,7 @@ export interface AppSettings {
   aiProvider: string;
   aiModel: string | null;
   audioProfile?: AudioProfile;
+  updateMode?: UpdateMode;
   mediaTools?: {
     ffmpegAvailable?: boolean;
     ffprobeAvailable?: boolean;

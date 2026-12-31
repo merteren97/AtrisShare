@@ -139,6 +139,8 @@ export function App() {
     error: null
   });
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updatePopoverOpen, setUpdatePopoverOpen] = useState(false);
+  const [updatePopoverIsPreview, setUpdatePopoverIsPreview] = useState(false);
 
   const [allProjects, setAllProjects] = useState<ProjectSummary[]>([]);
   const [channelProjects, setChannelProjects] = useState<ProjectSummary[]>([]);
@@ -376,7 +378,7 @@ export function App() {
     }
   }, [dict.settings.updateErrorBusy, dict.settings.updateErrorInstall, notify]);
 
-  // Load app version, subscribe to native update progress, and run silent check on Tauri startup
+  // Load app version & subscribe to native update progress
   useEffect(() => {
     let active = true;
     const unlisten = listenUpdateProgress(({ downloaded, total }) => {
@@ -393,15 +395,61 @@ export function App() {
       if (!active) return;
       setUpdateStatus((prev) => ({ ...prev, currentVersion: version }));
     });
-    if (isTauri() && !startupUpdateCheckedRef.current) {
-      startupUpdateCheckedRef.current = true;
-      void handleCheckUpdates(true);
-    }
     return () => {
       active = false;
       unlisten();
     };
-  }, [handleCheckUpdates]);
+  }, []);
+
+  // Run startup update check in Tauri honoring user's updateMode setting
+  useEffect(() => {
+    if (bootState !== "ready" || !isTauri() || startupUpdateCheckedRef.current) return;
+    startupUpdateCheckedRef.current = true;
+    const mode = settings?.updateMode ?? "notify";
+    if (mode === "manual") return;
+
+    void (async () => {
+      const result = await prepareNativeUpdate();
+      setUpdateStatus((prev) => {
+        switch (result.status) {
+          case "ready":
+            return {
+              ...prev,
+              state: "ready",
+              nextVersion: result.version,
+              error: null
+            };
+          case "up_to_date":
+            return {
+              ...prev,
+              state: "up_to_date",
+              nextVersion: null,
+              downloaded: 0,
+              total: null,
+              error: null
+            };
+          case "development":
+            return { ...prev, state: "development", nextVersion: null, error: null };
+          case "package_manager":
+            return { ...prev, state: "package_manager", nextVersion: null, error: null };
+          case "busy":
+            return prev;
+          case "error":
+            return { ...prev, state: "error", error: result.error };
+        }
+      });
+
+      if (result.status === "ready") {
+        if (mode === "auto") {
+          notify("info", `v${result.version} ${dict.settings.updateInstalling}`);
+          await handleInstallUpdate();
+        } else {
+          setUpdatePopoverIsPreview(false);
+          setUpdatePopoverOpen(true);
+        }
+      }
+    })();
+  }, [bootState, settings?.updateMode, dict.settings.updateInstalling, handleInstallUpdate, notify]);
 
   // Poll global smart queue (faster while drawer is open or jobs active)
   const activeJobCount = queue.running.length + queue.queued.length;
@@ -1025,6 +1073,9 @@ export function App() {
           activeAiModel={settings?.aiModel ?? null}
           aiProvidersLoading={aiProvidersLoading}
           updateStatus={updateStatus}
+          updatePopoverOpen={updatePopoverOpen}
+          updatePopoverIsPreview={updatePopoverIsPreview}
+          installingUpdate={installingUpdate}
           left={topbarLeft}
           center={topbarCenter}
           rightExtra={topbarRightExtra}
@@ -1033,11 +1084,17 @@ export function App() {
           onOpenQueue={() => setQueueDrawerOpen(true)}
           onOpenSettings={() => {
             setSettingsHighlightUpdates(false);
+            setUpdatePopoverOpen(false);
             setSettingsDrawerOpen(true);
           }}
           onOpenUpdate={() => {
-            setSettingsHighlightUpdates(true);
-            setSettingsDrawerOpen(true);
+            setUpdatePopoverIsPreview(false);
+            setUpdatePopoverOpen(true);
+          }}
+          onInstallUpdate={() => void handleInstallUpdate()}
+          onDismissUpdatePopover={() => {
+            setUpdatePopoverOpen(false);
+            setUpdatePopoverIsPreview(false);
           }}
           onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onToggleTheme={() =>
@@ -1103,7 +1160,7 @@ export function App() {
                         )
                         .finally(() => setBusyAction(null));
                     }}
-                    onDisconnectChannel={(id) => {
+                    onDeleteChannel={(id) => {
                       void disconnectYouTubeChannel(id)
                         .then((updated) => setHub(updated))
                         .catch((err) =>
@@ -1273,6 +1330,12 @@ export function App() {
           onOpenOAuthModal={() => setOauthModalOpen(true)}
           onCheckUpdates={() => void handleCheckUpdates(false)}
           onInstallUpdate={() => void handleInstallUpdate()}
+          onPreviewUpdatePopover={() => {
+            setSettingsDrawerOpen(false);
+            setSettingsHighlightUpdates(false);
+            setUpdatePopoverIsPreview(true);
+            setUpdatePopoverOpen(true);
+          }}
         />
 
         {/* Modals */}
@@ -1284,6 +1347,26 @@ export function App() {
             await saveYouTubeClientJson(clientJson);
             await refreshHub();
             notify("success", dict.oauth.saved);
+          }}
+          onSaveAndConnect={async (clientJson) => {
+            await saveYouTubeClientJson(clientJson);
+            await refreshHub();
+            notify("success", dict.oauth.saved);
+            setBusyAction("connect");
+            try {
+              const res = await connectYouTubeChannel();
+              if (res.authUrl) {
+                window.open(res.authUrl, "_blank", "noopener,noreferrer");
+                notify("info", dict.oauth.connectWindowOpened);
+              } else if (res.message) {
+                notify("info", res.message);
+              }
+              await refreshHub();
+            } catch (err) {
+              notify("error", err instanceof Error ? err.message : dict.errors.generic);
+            } finally {
+              setBusyAction(null);
+            }
           }}
         />
 

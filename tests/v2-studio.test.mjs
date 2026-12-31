@@ -1003,6 +1003,26 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(badRes.status, 400);
   });
 
+  it("persists updateMode setting with notify default and validates enum values", async () => {
+    const { origin, token } = await boot();
+
+    const initial = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+    assert.equal(initial.updateMode, "notify");
+
+    for (const mode of ["auto", "manual", "notify"]) {
+      const patchRes = await request(origin, token, "PATCH", "/api/v2/settings", { updateMode: mode });
+      assert.equal(patchRes.status, 200);
+      const updated = await patchRes.json();
+      assert.equal(updated.updateMode, mode);
+
+      const reloaded = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+      assert.equal(reloaded.updateMode, mode);
+    }
+
+    const badRes = await request(origin, token, "PATCH", "/api/v2/settings", { updateMode: "invalid_mode" });
+    assert.equal(badRes.status, 400);
+  });
+
   it("persists extended YouTubePackage compliance & related fields with backward compatibility", async () => {
     const { origin, token } = await boot();
 

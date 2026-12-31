@@ -106,9 +106,22 @@ export interface Dictionary {
     lastChecked: string;
     checkConnection: string;
     disconnectChannel: string;
+    deleteChannel: string;
     enterStudio: string;
     emptyTitle: string;
     emptyDesc: string;
+    onboardingBadge: string;
+    onboardingTitle: string;
+    onboardingDesc: string;
+    onboardingStep1Title: string;
+    onboardingStep1Desc: string;
+    onboardingStep2Title: string;
+    onboardingStep2Desc: string;
+    onboardingStep3Title: string;
+    onboardingStep3Desc: string;
+    onboardingOAuthBtn: string;
+    onboardingLocalBtn: string;
+    onboardingFolderBtn: string;
     generalDrafts: string;
     generalDraftsDesc: string;
     localModalTitle: string;
@@ -146,13 +159,37 @@ export interface Dictionary {
   oauth: {
     title: string;
     description: string;
+    step1Pill: string;
+    step2Pill: string;
+    step3Pill: string;
     step1: string;
+    step1Heading: string;
+    step1Hint: string;
+    openCloudLibrary: string;
+    enableApisLabel: string;
+    copyApi: string;
+    copiedApi: string;
     step2: string;
+    step2Heading: string;
+    step2Hint: string;
+    openCloudCredentials: string;
+    step2Bullet1: string;
+    step2Bullet2: string;
+    step2Bullet3: string;
     step3: string;
+    step3Heading: string;
+    dropJsonTitle: string;
+    dropJsonHint: string;
     uploadJson: string;
     pasteLabel: string;
     pastePlaceholder: string;
+    jsonValidBadge: string;
+    jsonInvalidBadge: string;
+    jsonMissingClientId: string;
+    backButton: string;
+    nextButton: string;
     saveButton: string;
+    saveAndConnectButton: string;
     saving: string;
     cancel: string;
     invalidJson: string;
@@ -409,6 +446,17 @@ export interface Dictionary {
     updateErrorBusy: string;
     updateErrorGeneric: string;
     updatePillTitle: string;
+    updateModeLabel: string;
+    updateModeNotify: string;
+    updateModeAuto: string;
+    updateModeManual: string;
+    updatePreviewButton: string;
+    updatePopoverTitle: string;
+    updatePopoverDesc: string;
+    updatePopoverPreviewBadge: string;
+    updatePopoverPreviewDesc: string;
+    updatePopoverInstallNow: string;
+    updatePopoverLater: string;
     saved: string;
   };
   errors: {
@@ -524,9 +572,22 @@ const tr: Dictionary = {
     lastChecked: "Son kontrol",
     checkConnection: "Kontrol Et",
     disconnectChannel: "Bağlantıyı Kes",
+    deleteChannel: "Kanalı Sil",
     enterStudio: "Stüdyoya Gir",
     emptyTitle: "İlk kanal alanınızı oluşturun veya YouTube bağlayın",
     emptyDesc: "OAuth kurulumu yapmadan da yerel kanal alanları açıp videolarınızı ve taslaklarınızı hemen düzenleyebilirsiniz.",
+    onboardingBadge: "İlk Kurulum",
+    onboardingTitle: "AtrisShare Stüdyosuna Hoş Geldiniz",
+    onboardingDesc: "Birkaç hızlı adımda çalışma alanınızı hazırlayın, YouTube kanalınızı bağlayın veya yerel bir alan açarak AI Shorts üretmeye başlayın.",
+    onboardingStep1Title: "1. Çalışma Klasörünü Seç",
+    onboardingStep1Desc: "Ham videolarınız ve kurgu çıktılarınız için yerel klasörünüzü belirleyin.",
+    onboardingStep2Title: "2. YouTube Kanalını Bağla",
+    onboardingStep2Desc: "OAuth ile kanalınızı bağlayın veya hemen yerel bir kanal alanı oluşturun.",
+    onboardingStep3Title: "3. Videonu Bırak & AI Shorts Üret",
+    onboardingStep3Desc: "Videoyu sürükleyin; AI otomatik kesit, başlık ve kapak hazırlasın.",
+    onboardingOAuthBtn: "OAuth Kurulum Sihirbazı",
+    onboardingLocalBtn: "Yerel Kanal Alanı Oluştur",
+    onboardingFolderBtn: "Klasörü Değiştir",
     generalDrafts: "Genel Taslaklar",
     generalDraftsDesc: "Henüz bir kanala atanmamış tüm videolar ve taslaklar",
     localModalTitle: "Yeni Kanal Alanı Oluştur",
@@ -562,18 +623,42 @@ const tr: Dictionary = {
     unassigned: "Genel Taslaklar"
   },
   oauth: {
-    title: "YouTube OAuth Kurulumu",
-    description: "AtrisShare açık kaynaklı ve yerel öncelikli bir uygulamadır. Kendi Google Cloud Desktop OAuth istemci JSON dosyanızı güvenli kasaya ekleyerek bağlanabilirsiniz.",
+    title: "YouTube OAuth Kurulum Sihirbazı",
+    description: "AtrisShare açık kaynaklı ve yerel önceliklidir. Kendi Google Cloud Desktop OAuth istemcinizi 3 adımda güvenle bağlayın.",
+    step1Pill: "1. Google Cloud",
+    step2Pill: "2. Masaüstü İstemcisi",
+    step3Pill: "3. JSON Yükle & Bağlan",
     step1: "1. Google Cloud Console'da YouTube Data API v3'ü etkinleştirin.",
+    step1Heading: "Google Cloud API'lerini Etkinleştirin",
+    step1Hint: "API Kitaplığını açın ve aşağıdaki iki servisi aratıp etkinleştirin. Kopyalamak için etiketlere tıklayın.",
+    openCloudLibrary: "Google Cloud API Kitaplığını Aç",
+    enableApisLabel: "Etkinleştirilecek API'ler",
+    copyApi: "Kopyala",
+    copiedApi: "Kopyalandı",
     step2: "2. Desktop App türünde bir OAuth 2.0 Client ID oluşturun ve JSON indirin.",
+    step2Heading: "OAuth 2.0 Masaüstü İstemcisi Oluşturun",
+    step2Hint: "Kimlik Bilgileri sayfasından bir masaüstü uygulaması istemcisi oluşturup JSON dosyasını bilgisayarınıza indirin.",
+    openCloudCredentials: "Kimlik Bilgileri Sayfasını Aç",
+    step2Bullet1: "Oluştur → OAuth istemci kimliği (OAuth Client ID) seçeneğini tıklayın.",
+    step2Bullet2: "Uygulama türü olarak Masaüstü uygulaması (Desktop app) seçin.",
+    step2Bullet3: "Oluşturulan istemci için JSON İndir butonuna tıklayın.",
     step3: "3. JSON dosyasını aşağıya yükleyin veya yapıştırın (yalnızca yerel DPAPI kasasında saklanır).",
+    step3Heading: "JSON Dosyasını Yükleyin & Bağlanın",
+    dropJsonTitle: "client_secret_*.json dosyasını sürükleyin",
+    dropJsonHint: "veya dosya seçmek için tıklayın (yalnızca yerel DPAPI kasasında saklanır)",
     uploadJson: "JSON Dosyası Seç",
-    pasteLabel: "Desktop Client JSON İçeriği",
+    pasteLabel: "veya JSON İçeriğini Yapıştırın",
     pastePlaceholder: "{\"installed\":{\"client_id\":\"...\",\"client_secret\":\"...\"}}",
+    jsonValidBadge: "Geçerli Desktop OAuth JSON",
+    jsonInvalidBadge: "Geçersiz JSON biçimi",
+    jsonMissingClientId: "installed.client_id alanı bulunamadı",
+    backButton: "Geri",
+    nextButton: "Devam Et",
     saveButton: "Güvenli Olarak Kaydet",
+    saveAndConnectButton: "Kaydet ve YouTube'a Bağlan →",
     saving: "Kaydediliyor...",
     cancel: "İptal",
-    invalidJson: "Geçerli bir Google Desktop OAuth JSON içeriği girin.",
+    invalidJson: "Geçerli bir Google Desktop OAuth JSON içeriği girin (installed.client_id gerekli).",
     saved: "OAuth istemcisi güvenli kasaya kaydedildi.",
     connectWindowOpened: "Tarayıcıda yetkilendirme penceresi açıldı."
   },
@@ -827,6 +912,17 @@ const tr: Dictionary = {
     updateErrorBusy: "Başka bir güncelleme işlemi devam ediyor.",
     updateErrorGeneric: "Güncelleme kontrol edilemedi.",
     updatePillTitle: "Yeni sürüm kurulum için hazır",
+    updateModeLabel: "Güncelleme Davranışı",
+    updateModeNotify: "Kurmadan Önce Bildir",
+    updateModeAuto: "Otomatik Kur",
+    updateModeManual: "Elle Kontrol",
+    updatePreviewButton: "Bildirimi Önizle",
+    updatePopoverTitle: "Güncelleme Hazır",
+    updatePopoverDesc: "Yeni sürüm arka planda indirildi. Uygulamayı yeniden başlatarak hemen geçiş yapabilirsiniz.",
+    updatePopoverPreviewBadge: "Önizleme Bildirimi",
+    updatePopoverPreviewDesc: "Bir güncelleme hazır olduğunda ayarlar simgesinin altında bu şekilde bildirim gösterilir.",
+    updatePopoverInstallNow: "Şimdi Yükle & Yeniden Başlat",
+    updatePopoverLater: "Daha Sonra",
     saved: "Ayarlar kaydedildi."
   },
   errors: {
@@ -942,9 +1038,22 @@ const en: Dictionary = {
     lastChecked: "Last checked",
     checkConnection: "Check",
     disconnectChannel: "Disconnect",
+    deleteChannel: "Delete Channel",
     enterStudio: "Enter Studio",
     emptyTitle: "Create your first channel space or connect YouTube",
     emptyDesc: "You can organize drafts under local channel spaces right now and link Google OAuth anytime.",
+    onboardingBadge: "First Run",
+    onboardingTitle: "Welcome to AtrisShare Studio",
+    onboardingDesc: "Set up your workspace in a few quick steps, connect your YouTube channel, or start immediately with a local space.",
+    onboardingStep1Title: "1. Choose Workspace Folder",
+    onboardingStep1Desc: "Pick the local folder for your raw clips and rendered exports.",
+    onboardingStep2Title: "2. Connect YouTube Channel",
+    onboardingStep2Desc: "Link Google OAuth or create a local channel space right away.",
+    onboardingStep3Title: "3. Drop Video & Create AI Shorts",
+    onboardingStep3Desc: "Drop a video and let AI prepare cuts, titles, and thumbnails.",
+    onboardingOAuthBtn: "OAuth Setup Wizard",
+    onboardingLocalBtn: "Create Local Channel Space",
+    onboardingFolderBtn: "Change Folder",
     generalDrafts: "General Drafts",
     generalDraftsDesc: "All unassigned videos and project drafts",
     localModalTitle: "Create Channel Space",
@@ -980,18 +1089,42 @@ const en: Dictionary = {
     unassigned: "General Drafts"
   },
   oauth: {
-    title: "YouTube OAuth Setup",
-    description: "AtrisShare is open-source and local-first. Bring your own Google Cloud Desktop OAuth client JSON to connect securely.",
+    title: "YouTube OAuth Setup Wizard",
+    description: "AtrisShare is open-source and local-first. Connect your own Google Cloud Desktop OAuth client in 3 quick steps.",
+    step1Pill: "1. Google Cloud",
+    step2Pill: "2. Desktop Client",
+    step3Pill: "3. Upload JSON & Connect",
     step1: "1. Enable YouTube Data API v3 in Google Cloud Console.",
+    step1Heading: "Enable Google Cloud APIs",
+    step1Hint: "Open the API Library and enable both services below. Click a chip to copy its exact name.",
+    openCloudLibrary: "Open Google Cloud API Library",
+    enableApisLabel: "APIs to Enable",
+    copyApi: "Copy",
+    copiedApi: "Copied",
     step2: "2. Create a Desktop App OAuth 2.0 Client ID and download JSON.",
+    step2Heading: "Create a Desktop OAuth 2.0 Client",
+    step2Hint: "From the Credentials page, create a Desktop app client ID and download the JSON file.",
+    openCloudCredentials: "Open Credentials Page",
+    step2Bullet1: "Click Create Credentials → OAuth client ID.",
+    step2Bullet2: "Select Application type: Desktop app.",
+    step2Bullet3: "Download the generated .json credentials file.",
     step3: "3. Upload or paste the JSON below (stored locally in DPAPI vault).",
+    step3Heading: "Upload JSON & Connect",
+    dropJsonTitle: "Drop your client_secret_*.json file here",
+    dropJsonHint: "or click to browse (stored locally in your DPAPI vault)",
     uploadJson: "Select JSON File",
-    pasteLabel: "Desktop Client JSON",
+    pasteLabel: "or Paste JSON Contents",
     pastePlaceholder: "{\"installed\":{\"client_id\":\"...\",\"client_secret\":\"...\"}}",
+    jsonValidBadge: "Valid Desktop OAuth JSON",
+    jsonInvalidBadge: "Invalid JSON syntax",
+    jsonMissingClientId: "Missing installed.client_id field",
+    backButton: "Back",
+    nextButton: "Continue",
     saveButton: "Save Securely",
+    saveAndConnectButton: "Save & Connect YouTube →",
     saving: "Saving...",
     cancel: "Cancel",
-    invalidJson: "Enter a valid Google Desktop OAuth JSON payload.",
+    invalidJson: "Enter a valid Google Desktop OAuth JSON payload (installed.client_id required).",
     saved: "OAuth client saved to local vault.",
     connectWindowOpened: "Authorization window opened in browser."
   },
@@ -1245,6 +1378,17 @@ const en: Dictionary = {
     updateErrorBusy: "Another update operation is already running.",
     updateErrorGeneric: "Could not check for updates.",
     updatePillTitle: "New version ready to install",
+    updateModeLabel: "Update Behavior",
+    updateModeNotify: "Notify Before Installing",
+    updateModeAuto: "Auto Install",
+    updateModeManual: "Manual Check",
+    updatePreviewButton: "Preview Notification",
+    updatePopoverTitle: "Update Ready",
+    updatePopoverDesc: "A new version has been downloaded in the background. Restart now to apply it.",
+    updatePopoverPreviewBadge: "Preview Notification",
+    updatePopoverPreviewDesc: "When an update is ready, this notification appears directly beneath the Settings icon.",
+    updatePopoverInstallNow: "Install Now & Restart",
+    updatePopoverLater: "Later",
     saved: "Settings saved."
   },
   errors: {

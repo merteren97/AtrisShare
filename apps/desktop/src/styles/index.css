@@ -327,6 +327,16 @@
   -webkit-app-region: no-drag;
 }
 
+.topbar-shell button,
+.topbar-shell a,
+.topbar-shell input,
+.topbar-shell select,
+.topbar-shell textarea,
+.topbar-shell [role="button"],
+.topbar-shell [role="menuitem"] {
+  -webkit-app-region: no-drag;
+}
+
 input[type="range"].accent-slider {
   accent-color: var(--accent);
 }

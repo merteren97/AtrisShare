@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowUpCircle,
   AudioLines,
+  BellRing,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -23,6 +24,7 @@ import type {
   ImportMode,
   Language,
   ThemeMode,
+  UpdateMode,
   UpdateStatus,
   YouTubeHubState
 } from "../lib/types.ts";
@@ -53,6 +55,7 @@ interface SettingsDrawerProps {
   onOpenOAuthModal: () => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
+  onPreviewUpdatePopover?: () => void;
 }
 
 export function SettingsDrawer({
@@ -68,7 +71,8 @@ export function SettingsDrawer({
   onUpdateSettings,
   onOpenOAuthModal,
   onCheckUpdates,
-  onInstallUpdate
+  onInstallUpdate,
+  onPreviewUpdatePopover
 }: SettingsDrawerProps) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const updatesSectionRef = useRef<HTMLElement | null>(null);
@@ -444,6 +448,38 @@ export function SettingsDrawer({
                   {dict.settings.updatesDesc}
                 </p>
 
+                <div>
+                  <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    {dict.settings.updateModeLabel}
+                  </span>
+                  <div className="mt-1.5 flex flex-col gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
+                    {(
+                      [
+                        ["notify", dict.settings.updateModeNotify],
+                        ["auto", dict.settings.updateModeAuto],
+                        ["manual", dict.settings.updateModeManual]
+                      ] as Array<[UpdateMode, string]>
+                    ).map(([mode, label]) => {
+                      const active = (settings?.updateMode ?? "notify") === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => onUpdateSettings({ updateMode: mode })}
+                          className={`flex items-center justify-between rounded-md px-2.5 py-1.5 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? "bg-[var(--accent)] text-white"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <span>{label}</span>
+                          {active && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {updateStatus.state === "downloading" && (
                   <div className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
                     <div className="flex items-center justify-between text-[11px] font-medium tabular-nums text-[var(--text-secondary)]">
@@ -512,6 +548,17 @@ export function SettingsDrawer({
                     </button>
                   )}
                 </div>
+
+                {onPreviewUpdatePopover && (
+                  <button
+                    type="button"
+                    onClick={onPreviewUpdatePopover}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-[var(--border-strong)] bg-transparent px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <BellRing className="h-3.5 w-3.5" />
+                    <span>{dict.settings.updatePreviewButton}</span>
+                  </button>
+                )}
               </section>
 
               {/* Collapsed Advanced AI Provider */}

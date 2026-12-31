@@ -5,6 +5,7 @@ export const themeSchema = z.enum(["dark", "light", "system"]);
 export const languageSchema = z.enum(["tr", "en"]);
 export const aiProviderSchema = z.enum(["auto", "local", "agy", "codex", "opencode"]);
 export const audioProfileSchema = z.enum(["auto", "single", "obs_game_discord_mic", "obs_discord_game_mic"]);
+export const updateModeSchema = z.enum(["notify", "auto", "manual"]);
 export const aspectRatioSchema = z.enum(["9:16", "16:9"]);
 export const projectFormatSchema = z.enum(["shorts", "long", "montage"]);
 export const pacingSchema = z.enum(["fast", "balanced", "story"]);
@@ -16,6 +17,7 @@ export type ThemeMode = z.infer<typeof themeSchema>;
 export type Language = z.infer<typeof languageSchema>;
 export type AiProvider = z.infer<typeof aiProviderSchema>;
 export type AudioProfile = z.infer<typeof audioProfileSchema>;
+export type UpdateMode = z.infer<typeof updateModeSchema>;
 export type AspectRatio = z.infer<typeof aspectRatioSchema>;
 export type ProjectFormat = z.infer<typeof projectFormatSchema>;
 export type Pacing = z.infer<typeof pacingSchema>;
@@ -42,6 +44,7 @@ export interface V2Settings {
   aiProvider: AiProvider;
   aiModel: string | null;
   audioProfile: AudioProfile;
+  updateMode: UpdateMode;
   activeChannelId: string | null;
   updatedAt: string;
 }
@@ -53,7 +56,8 @@ export const updateSettingsSchema = z.object({
   language: languageSchema.optional(),
   aiProvider: aiProviderSchema.optional(),
   aiModel: z.string().trim().min(1).max(200).nullable().optional(),
-  audioProfile: audioProfileSchema.optional()
+  audioProfile: audioProfileSchema.optional(),
+  updateMode: updateModeSchema.optional()
 }).strict();
 
 export interface AiModelOption {
