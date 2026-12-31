@@ -14,6 +14,7 @@ import {
   X
 } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
+import { openExternalUrl } from "../lib/api.ts";
 
 interface OAuthSetupModalProps {
   dict: Dictionary;
@@ -210,15 +211,14 @@ export function OAuthSetupModal({
                   </p>
                 </div>
 
-                <a
-                  href={CLOUD_LIBRARY_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(CLOUD_LIBRARY_URL)}
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--accent)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
                 >
                   <span>{dict.oauth.openCloudLibrary}</span>
                   <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                </button>
 
                 <div className="space-y-2 pt-1">
                   <span className="block text-[11px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
@@ -266,15 +266,14 @@ export function OAuthSetupModal({
                   </p>
                 </div>
 
-                <a
-                  href={CLOUD_CREDENTIALS_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(CLOUD_CREDENTIALS_URL)}
                   className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
                 >
                   <span>{dict.oauth.openCloudCredentials}</span>
                   <ExternalLink className="h-3.5 w-3.5" />
-                </a>
+                </button>
 
                 <ol className="space-y-2.5 pt-1 text-[12.5px] text-[var(--text-secondary)]">
                   {[dict.oauth.step2Bullet1, dict.oauth.step2Bullet2, dict.oauth.step2Bullet3].map(

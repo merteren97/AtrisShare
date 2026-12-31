@@ -36,7 +36,8 @@ pub fn run() {
             desktop::native_set_close_to_tray,
             desktop::native_notification_permission,
             desktop::native_request_notification_permission,
-            desktop::native_notify_due
+            desktop::native_notify_due,
+            desktop::native_open_external_url
         ])
         .setup(|app| {
             desktop::setup(app)?;

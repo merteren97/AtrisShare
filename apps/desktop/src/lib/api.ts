@@ -841,3 +841,14 @@ export async function createChannelPlaylist(
   const item = "playlist" in res && res.playlist ? res.playlist : (res as RawPlaylist);
   return normalizePlaylist(item);
 }
+
+export async function openExternalUrl(url: string): Promise<void> {
+  const trimmed = url.trim();
+  if (!trimmed.startsWith("https://")) return;
+  if (isTauri()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke<void>("native_open_external_url", { url: trimmed });
+    return;
+  }
+  window.open(trimmed, "_blank", "noopener,noreferrer");
+}

@@ -231,6 +231,45 @@ pub fn native_notification_permission(
 }
 
 #[tauri::command]
+pub fn native_open_external_url(
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<(), String> {
+    main_window(&window)?;
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return Err("invalid_external_url".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|_| "invalid_external_url".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("https_required".into());
+    }
+    let target = parsed.as_str();
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .spawn()
+            .map_err(|_| "open_external_failed".to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|_| "open_external_failed".to_string())?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|_| "open_external_failed".to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn native_request_notification_permission(
     window: tauri::WebviewWindow,
 ) -> Result<&'static str, String> {

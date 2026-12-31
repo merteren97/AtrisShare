@@ -1,6 +1,6 @@
 [package]
 name = "atris-share"
-version = "1.0.2"
+version = "1.0.3"
 description = "AtrisShare local desktop workspace"
 edition = "2021"
 license = "GPL-3.0-only"

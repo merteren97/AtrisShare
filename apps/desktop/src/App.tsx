@@ -49,6 +49,7 @@ import {
   isTauri,
   listProjects,
   listenUpdateProgress,
+  openExternalUrl,
   pickVideoFilesBrowser,
   pickVideoFilesNative,
   pickWorkspaceFolder,
@@ -1216,7 +1217,7 @@ export function App() {
                       void connectYouTubeChannel()
                         .then((res) => {
                           if (res.authUrl) {
-                            window.open(res.authUrl, "_blank", "noopener,noreferrer");
+                            void openExternalUrl(res.authUrl);
                             notify("info", dict.oauth.connectWindowOpened);
                           } else if (res.message) {
                             notify("info", res.message);
@@ -1397,7 +1398,7 @@ export function App() {
             try {
               const res = await connectYouTubeChannel();
               if (res.authUrl) {
-                window.open(res.authUrl, "_blank", "noopener,noreferrer");
+                void openExternalUrl(res.authUrl);
                 notify("info", dict.oauth.connectWindowOpened);
               } else if (res.message) {
                 notify("info", res.message);
