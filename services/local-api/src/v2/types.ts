@@ -524,7 +524,8 @@ export const aiGenerateSchema = z.object({
   pacing: pacingSchema.default("balanced"),
   language: languageSchema.optional(),
   blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
-  sourceMediaId: z.string().trim().min(1).max(120).nullable().optional()
+  sourceMediaId: z.string().trim().min(1).max(120).nullable().optional(),
+  note: z.string().trim().max(1000).optional()
 }).strict();
 
 export const renderRequestSchema = z.object({

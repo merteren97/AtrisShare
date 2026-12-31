@@ -1059,6 +1059,7 @@ export function App() {
     pace: PaceMode;
     blueprintId?: string | null;
     sourceMediaId?: string | null;
+    note?: string | null;
   }) => {
     if (!activeProject) return;
     setBusyAction("ai");

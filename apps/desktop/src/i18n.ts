@@ -274,6 +274,7 @@ export interface Dictionary {
     aiGoalPlaceholder: string;
     aiGenerateButton: string;
     aiGenerating: string;
+    aiThinkingBanner: string;
     aiGeneratedToast: string;
     emptyTitle: string;
     emptyDesc: string;
@@ -427,9 +428,21 @@ export interface Dictionary {
       blueprintLabel: string;
       blueprintDefault: string;
       sourceProducedHint: string;
+      rawGenerateTitle: string;
+      rawTabLong: string;
+      rawTabShorts: string;
+      rawNotePlaceholder: string;
+      rawCtaLong: string;
+      rawCtaShorts: string;
+      rawCtaHint: string;
+      producedShortsTitle: string;
+      producedShortsCta: string;
+      producedShortsEmptyBp: string;
+      noFilteredBlueprints: string;
     };
     revision: {
       cardTitle: string;
+      shortCardTitle: string;
       targetVideo: string;
       targetShort: string;
       originalLabel: string;
@@ -461,6 +474,9 @@ export interface Dictionary {
       aiTitlesButton: string;
       titleOptionsLabel: string;
       titleOptionsHint: string;
+      alternativeLabel: string;
+      makeMainTitle: string;
+      activeMainTitle: string;
       description: string;
       descriptionPlaceholder: string;
       aiDescButton: string;
@@ -894,6 +910,7 @@ const tr: Dictionary = {
     aiGoalPlaceholder: "Örn: Yüksek tutmalı, 20 sn önizlemeli ve dinamik müzik geçişli oyun bölümü...",
     aiGenerateButton: "AI ile Oluştur",
     aiGenerating: "Tasarlanıyor...",
+    aiThinkingBanner: "AI (CLI) analiz ediyor ve Blueprint tasarlıyor...",
     aiGeneratedToast: "AI kanal analitiğine göre Blueprint oluşturdu.",
     emptyTitle: "Bu filtrede Blueprint bulunamadı",
     emptyDesc: "Yeni bir Blueprint oluşturun veya AI ile kanal analitiğinize uygun bir şablon tasarlatın.",
@@ -1046,10 +1063,22 @@ const tr: Dictionary = {
       confirmDeleteRaw: "Bu ham kayıt silinsin mi?",
       blueprintLabel: "Blueprint",
       blueprintDefault: "Varsayılan / Blueprint seç...",
-      sourceProducedHint: "Kaynak: {name} → Bağlı Shorts Üret"
+      sourceProducedHint: "Kaynak: {name} → Bağlı Shorts Üret",
+      rawGenerateTitle: "Ham Kayıttan Üret",
+      rawTabLong: "Uzun Video Üret (16:9)",
+      rawTabShorts: "Shorts Üret (9:16)",
+      rawNotePlaceholder: "Bu bölümde neye odaklanılsın?",
+      rawCtaLong: "AI ile Video Oluştur",
+      rawCtaShorts: "AI ile Shorts Oluştur",
+      rawCtaHint: "Kurgu kesitleri ve YouTube başlık/kapak paketi arka planda birlikte hazırlanır.",
+      producedShortsTitle: "Bu Videodan Shorts Üret (9:16)",
+      producedShortsCta: "AI ile Shorts Üret",
+      producedShortsEmptyBp: "Shorts Blueprint seç veya varsayılanla devam et",
+      noFilteredBlueprints: "Bu formatta özel Blueprint yok (varsayılan kullanılır)."
     },
     revision: {
       cardTitle: "Videoyu Düzenle · Yeni Versiyon",
+      shortCardTitle: "Short'u Düzenle · Yeni Versiyon",
       targetVideo: "Video",
       targetShort: "Short",
       originalLabel: "Orijinal",
@@ -1080,7 +1109,10 @@ const tr: Dictionary = {
       videoTitlePlaceholder: "Dikkat çekici bir YouTube başlığı...",
       aiTitlesButton: "AI ile Başlık Üret",
       titleOptionsLabel: "Başlık Seçenekleri",
-      titleOptionsHint: "Seçmek için tıklayın",
+      titleOptionsHint: "Beğendiğinizi ana başlık yapın",
+      alternativeLabel: "Alternatif",
+      makeMainTitle: "Ana Başlık Yap",
+      activeMainTitle: "Aktif Başlık",
       description: "Açıklama",
       descriptionPlaceholder: "Video özeti, zaman damgaları ve bağlantılar...",
       aiDescButton: "AI ile Açıklamayı Yenile",
@@ -1514,6 +1546,7 @@ const en: Dictionary = {
     aiGoalPlaceholder: "e.g. High-retention gaming episode with a 20s cold open and punchy music transitions...",
     aiGenerateButton: "Generate with AI",
     aiGenerating: "Designing...",
+    aiThinkingBanner: "AI (CLI) is analyzing and designing your Blueprint...",
     aiGeneratedToast: "AI created a Blueprint using channel analytics.",
     emptyTitle: "No Blueprints match this filter",
     emptyDesc: "Create a Blueprint manually or let AI design one tailored to your channel analytics.",
@@ -1666,10 +1699,22 @@ const en: Dictionary = {
       confirmDeleteRaw: "Delete this raw recording?",
       blueprintLabel: "Blueprint",
       blueprintDefault: "Default / Select blueprint...",
-      sourceProducedHint: "Source: {name} → Generate Linked Shorts"
+      sourceProducedHint: "Source: {name} → Generate Linked Shorts",
+      rawGenerateTitle: "Generate from Raw Footage",
+      rawTabLong: "Long Video (16:9)",
+      rawTabShorts: "Shorts (9:16)",
+      rawNotePlaceholder: "What should this cut focus on?",
+      rawCtaLong: "Create Video with AI",
+      rawCtaShorts: "Create Shorts with AI",
+      rawCtaHint: "Timeline cuts and YouTube title/cover package are prepared together in the background.",
+      producedShortsTitle: "Create Shorts from This Video (9:16)",
+      producedShortsCta: "Create Shorts with AI",
+      producedShortsEmptyBp: "Pick a Shorts Blueprint or continue with default",
+      noFilteredBlueprints: "No custom Blueprint for this format (using default)."
     },
     revision: {
       cardTitle: "Edit Video · New Version",
+      shortCardTitle: "Edit Short · New Version",
       targetVideo: "Video",
       targetShort: "Short",
       originalLabel: "Original",
@@ -1700,7 +1745,10 @@ const en: Dictionary = {
       videoTitlePlaceholder: "Write a compelling YouTube title...",
       aiTitlesButton: "Generate Titles with AI",
       titleOptionsLabel: "Title Options",
-      titleOptionsHint: "Click to select",
+      titleOptionsHint: "Promote any option as the main title",
+      alternativeLabel: "Option",
+      makeMainTitle: "Use as Main Title",
+      activeMainTitle: "Active Title",
       description: "Description",
       descriptionPlaceholder: "Summary, timestamps, and links...",
       aiDescButton: "Regenerate Description",

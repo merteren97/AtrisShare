@@ -762,6 +762,7 @@ export async function generateAiEdit(
     language: "tr" | "en";
     blueprintId?: string | null;
     sourceMediaId?: string | null;
+    note?: string | null;
   }
 ): Promise<{ job: JobItem }> {
   const res = await apiRequest<RawJob | { job: RawJob }>(
@@ -774,7 +775,8 @@ export async function generateAiEdit(
         pacing: payload.pace,
         language: payload.language,
         ...(payload.blueprintId ? { blueprintId: payload.blueprintId } : {}),
-        ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {})
+        ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {}),
+        ...(payload.note?.trim() ? { note: payload.note.trim() } : {})
       })
     }
   );

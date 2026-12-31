@@ -189,7 +189,7 @@ export async function handleV2Route(
     if (!ctx.store.getChannel(channelId)) throw new WorkspaceError(404, "channel_not_found");
     const input = generateBlueprintSchema.parse(await ctx.readJson());
     const analytics = ctx.youtubeHub.getChannelAnalytics(channelId);
-    const blueprint = ctx.aiEngine.generateBlueprint(channelId, input, analytics);
+    const blueprint = await ctx.aiEngine.generateBlueprint(channelId, input, analytics);
     ctx.sendJson(201, blueprint);
     return true;
   }

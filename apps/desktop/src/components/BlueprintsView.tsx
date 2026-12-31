@@ -358,6 +358,23 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
               {aiGenerating ? dict.blueprints.aiGenerating : dict.blueprints.aiGenerateButton}
             </button>
           </div>
+
+          <AnimatePresence initial={false}>
+            {aiGenerating && (
+              <motion.div
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={{ duration: 0.16 }}
+                className="overflow-hidden"
+              >
+                <div className="flex items-center gap-2.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3.5 py-2.5 text-[12.5px] font-semibold text-[var(--accent)]">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                  <span className="animate-pulse">{dict.blueprints.aiThinkingBanner}</span>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </section>
 
         {/* Cards Grid */}
@@ -497,10 +514,10 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.97, y: 8 }}
               transition={{ duration: 0.16 }}
-              className="studio-island flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden"
+              className="studio-island flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden"
             >
               {/* Modal Header */}
-              <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+              <div className="sticky top-0 z-10 flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3.5">
                 <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
                   {editingId ? dict.blueprints.editor.editTitle : dict.blueprints.editor.createTitle}
                 </h3>
@@ -514,7 +531,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
               </div>
 
               {/* Modal Body */}
-              <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              <div className="flex-1 min-h-0 space-y-4 overflow-y-auto p-5">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="block sm:col-span-2">
                     <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
@@ -732,7 +749,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
               </div>
 
               {/* Modal Footer */}
-              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] px-5 py-3">
+              <div className="sticky bottom-0 z-10 flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
                 <button
                   type="button"
                   onClick={() => setEditorOpen(false)}

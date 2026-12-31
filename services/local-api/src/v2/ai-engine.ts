@@ -8,6 +8,12 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import { ManagedMediaTools } from "../managed-media-tools.js";
+import {
+  detectLocalAiClis,
+  extractJsonObject,
+  invokeAiCli,
+  resolveEffectiveCliProvider
+} from "./ai-cli.js";
 import { getQueueForStore, type JobExecutionContext, type SmartJobQueue } from "./queue.js";
 import type { V2Store } from "./store.js";
 import type {
@@ -18,6 +24,7 @@ import type {
   AspectRatio,
   AudioProfile,
   BlueprintBlock,
+  BlueprintBlockType,
   BlueprintKind,
   BlueprintSplitMode,
   ChannelAnalyticsResponse,
@@ -332,28 +339,7 @@ function generateDescriptionAndMeta(
   };
 }
 
-export async function detectLocalAiClis(): Promise<string[]> {
-  const candidates = ["agy", "codex", "opencode"];
-  const finder = process.platform === "win32" ? "where" : "which";
-  const found: string[] = [];
-  await Promise.all(candidates.map(bin => new Promise<void>(resolve => {
-    let child;
-    try {
-      child = spawn(finder, [bin], { windowsHide: true, stdio: "ignore" });
-    } catch {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => { child.kill(); resolve(); }, 2_000);
-    child.on("error", () => { clearTimeout(timer); resolve(); });
-    child.on("close", code => {
-      clearTimeout(timer);
-      if (code === 0) found.push(bin);
-      resolve();
-    });
-  })));
-  return found.sort();
-}
+export { detectLocalAiClis } from "./ai-cli.js";
 
 async function readTextSafe(filePath: string, maxBytes: number): Promise<string | null> {
   try {
@@ -758,6 +744,107 @@ function computeRevisionTransform(input: {
   };
 }
 
+const VALID_BLOCK_TYPES = new Set<BlueprintBlockType>([
+  "cold_open", "intro", "chapter", "effects_audio", "outro", "custom"
+]);
+const VALID_SPLIT_MODES = new Set<BlueprintSplitMode>(["single", "chapters", "scenes"]);
+
+function cliDisplayLabel(providerId: string): string {
+  switch (providerId) {
+    case "agy": return "AGY CLI";
+    case "codex": return "Codex CLI";
+    case "opencode": return "OpenCode CLI";
+    default: return providerId;
+  }
+}
+
+function goalWantsIntro(goal: string): boolean {
+  return /\b(intro|giriş|acilis|açılış|selam|welcome|opening)\b/i.test(goal);
+}
+
+function goalWantsOutro(goal: string): boolean {
+  return /\b(outro|kapanış|kapanis|cta|abone|subscribe|ending|bitiş\s+ekranı|end\s+screen)\b/i.test(goal);
+}
+
+function formatAnalyticsContext(analytics: ChannelAnalyticsResponse | null): string {
+  if (!analytics) return "Channel analytics: none yet.";
+  const topVideos = [...analytics.videos]
+    .sort((a, b) => b.views - a.views)
+    .slice(0, 8)
+    .map(v => `- "${v.title}" (${v.durationSec}s, ${v.isShort ? "short" : "video"}, views=${v.views}, retention=${v.avgViewPercentage ?? "n/a"}%)`);
+  return [
+    `Summary: totalVideos=${analytics.summary.totalVideos}, shorts=${analytics.summary.shortsCount}, longform=${analytics.summary.longformCount}, totalViews=${analytics.summary.totalViews}, avgRetentionPct=${analytics.summary.avgRetentionPct ?? "n/a"}`,
+    `Strategy: optimalShortDurationSec=${analytics.strategy.optimalShortDurationSec}, recommendedPacing=${analytics.strategy.recommendedPacing}, topKeywords=[${analytics.strategy.topKeywords.slice(0, 8).join(", ")}]`,
+    topVideos.length > 0 ? `Top videos:\n${topVideos.join("\n")}` : "Top videos: none"
+  ].join("\n");
+}
+
+function normalizeBlueprintFromCli(
+  raw: unknown,
+  kind: BlueprintKind,
+  goal: string,
+  fallbackDurationSec: number,
+  language: Language
+): {
+  name: string;
+  targetDurationSec: number;
+  splitMode: BlueprintSplitMode;
+  structure: BlueprintBlock[];
+  audioSfxNotes: string;
+  rulesText: string;
+} | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const rawStructure = Array.isArray(obj.structure) ? obj.structure : [];
+  if (rawStructure.length === 0) return null;
+
+  const allowIntro = goalWantsIntro(goal);
+  const allowOutro = goalWantsOutro(goal);
+
+  const structure: BlueprintBlock[] = [];
+  for (const item of rawStructure) {
+    if (structure.length >= 40) break;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const b = item as Record<string, unknown>;
+    let typeRaw = typeof b.type === "string" ? b.type.trim().toLowerCase() : "chapter";
+    if (!VALID_BLOCK_TYPES.has(typeRaw as BlueprintBlockType)) typeRaw = "custom";
+    const type = typeRaw as BlueprintBlockType;
+    if (type === "intro" && !allowIntro) continue;
+    if (type === "outro" && !allowOutro) continue;
+
+    const title = asNonEmptyString(b.title) ?? asNonEmptyString(b.label) ?? (language === "tr" ? `Bölüm ${structure.length + 1}` : `Block ${structure.length + 1}`);
+    const instructions = asNonEmptyString(b.instructions) ?? asNonEmptyString(b.notes) ?? (language === "tr" ? `Hedef doğrultusunda düzenle: ${goal.slice(0, 120)}` : `Edit according to goal: ${goal.slice(0, 120)}`);
+    const rawDur = Number(b.durationHintSec ?? b.durationSec ?? 0);
+    const durationSec = Number.isFinite(rawDur) && rawDur >= 0 ? Math.min(36000, Math.round(rawDur)) : 15;
+
+    structure.push({
+      id: `blk-${randomUUID().slice(0, 8)}`,
+      type,
+      label: title.slice(0, 120),
+      durationSec,
+      notes: instructions.slice(0, 1000)
+    });
+  }
+
+  if (structure.length === 0) return null;
+
+  const rawTarget = Number(obj.targetDurationSec ?? fallbackDurationSec);
+  const targetDurationSec = Number.isFinite(rawTarget) && rawTarget >= 5
+    ? Math.min(36000, Math.round(rawTarget))
+    : fallbackDurationSec;
+
+  const rawSplit = typeof obj.splitMode === "string" ? obj.splitMode.trim().toLowerCase() : "";
+  const splitMode: BlueprintSplitMode = VALID_SPLIT_MODES.has(rawSplit as BlueprintSplitMode)
+    ? (rawSplit as BlueprintSplitMode)
+    : (kind === "short" ? "single" : "chapters");
+
+  const name = (asNonEmptyString(obj.name) ?? goal.slice(0, 60)).slice(0, 160);
+  const audioSfxNotes = (asNonEmptyString(obj.audioSfxNotes) ?? "").slice(0, 2000);
+  const rulesText = (asNonEmptyString(obj.rulesText) ?? goal).slice(0, 4000);
+
+  return { name, targetDurationSec, splitMode, structure, audioSfxNotes, rulesText };
+}
+
 function parseGoalDurationSec(goal: string, fallbackSec: number): number {
   const minMatch = /(\d+(?:[.,]\d+)?)\s*(?:dk|dakika|min|mins|minute|minutes)\b/i.exec(goal);
   if (minMatch?.[1]) {
@@ -980,6 +1067,7 @@ export class AiEngine {
         provider?: string;
         blueprintId?: string | null;
         sourceMediaId?: string | null;
+        note?: string | null;
       };
       const projectId = job.projectId;
       const provider = payload.provider ?? this.store.getSettings().aiProvider;
@@ -992,7 +1080,8 @@ export class AiEngine {
         payload.language,
         provider,
         payload.blueprintId ?? null,
-        payload.sourceMediaId ?? null
+        payload.sourceMediaId ?? null,
+        payload.note ?? undefined
       );
     });
 
@@ -1049,73 +1138,147 @@ export class AiEngine {
     return discoverAiProviders(settings.aiProvider, settings.aiModel, { forceRefresh });
   }
 
-  generateBlueprint(
+  async generateBlueprint(
     channelId: string,
     input: { kind: BlueprintKind; goal: string },
     analytics: ChannelAnalyticsResponse
-  ): V2Blueprint {
+  ): Promise<V2Blueprint> {
     const { kind, goal } = input;
+    const settings = this.store.getSettings();
+    const language = settings.language;
     const strategy = analytics.strategy;
     const keywords = strategy.topKeywords.slice(0, 5);
     const keywordHint = keywords.length > 0 ? keywords.join(", ") : "";
     const goalClean = goal.trim();
+    const wantsIntro = goalWantsIntro(goalClean);
+    const wantsOutro = goalWantsOutro(goalClean);
+
+    const fallbackShortDur = Math.min(59, Math.max(15, strategy.optimalShortDurationSec || 30));
+    const fallbackVideoDur = strategy.recommendedPacing === "fast" ? 900 : strategy.recommendedPacing === "story" ? 1500 : 1200;
+    const fallbackTargetSec = kind === "short"
+      ? Math.min(180, parseGoalDurationSec(goalClean, fallbackShortDur))
+      : Math.max(60, parseGoalDurationSec(goalClean, fallbackVideoDur));
+
+    const prompt = [
+      `Design a custom Blueprint matching ONLY what the user requested. NEVER include Intro or Outro blocks unless the user asked for them! Every block must have a concrete \`title\` and actionable \`instructions\` in the user's language.`,
+      `Return ONLY valid JSON matching \`{ name, targetDurationSec, splitMode, structure: [{ type, title, durationHintSec, instructions }], audioSfxNotes, rulesText }\`.`,
+      `Valid types: "cold_open", "intro", "chapter", "effects_audio", "outro", "custom".`,
+      `Valid splitMode: "single", "chapters", "scenes".`,
+      `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
+      `Kind: ${kind} (suggested targetDurationSec=${fallbackTargetSec}).`,
+      `User goal: "${goalClean}"`,
+      formatAnalyticsContext(analytics)
+    ].join("\n\n");
+
+    const cliResult = await invokeAiCli({
+      provider: settings.aiProvider,
+      model: settings.aiModel,
+      prompt,
+      cwd: settings.workspaceRoot,
+      timeoutMs: 75_000
+    });
+
+    if (cliResult.ok) {
+      const parsed = extractJsonObject(cliResult.text);
+      const normalized = normalizeBlueprintFromCli(parsed, kind, goalClean, fallbackTargetSec, language);
+      if (normalized) {
+        return this.store.createBlueprint({
+          channelId,
+          kind,
+          ...normalized,
+          isDefault: false
+        });
+      }
+    }
 
     if (kind === "short") {
-      const fallbackDur = Math.min(59, Math.max(15, strategy.optimalShortDurationSec || 30));
-      const targetDurationSec = Math.min(180, parseGoalDurationSec(goalClean, fallbackDur));
-      const hookSec = Math.min(5, Math.max(2, Math.round(targetDurationSec * 0.12)));
-      const outroSec = Math.min(6, Math.max(2, Math.round(targetDurationSec * 0.15)));
-      const coreSec = Math.max(5, targetDurationSec - hookSec - outroSec);
+      const targetDurationSec = fallbackTargetSec;
+      const hookSec = Math.min(5, Math.max(2, Math.round(targetDurationSec * 0.14)));
+      const introSec = wantsIntro ? Math.min(4, Math.max(2, Math.round(targetDurationSec * 0.1))) : 0;
+      const outroSec = wantsOutro ? Math.min(5, Math.max(2, Math.round(targetDurationSec * 0.14))) : 0;
+      const coreSec = Math.max(5, targetDurationSec - hookSec - introSec - outroSec);
       const structure: BlueprintBlock[] = [
         {
           id: `blk-${randomUUID().slice(0, 8)}`,
           type: "cold_open",
-          label: "Yüksek Etkili Kanca",
+          label: language === "tr" ? "İlk Saniye Kancası" : "Opening Hook",
           durationSec: hookSec,
-          notes: `Hedef: ${goalClean.slice(0, 120)}`
-        },
-        {
-          id: `blk-${randomUUID().slice(0, 8)}`,
-          type: "chapter",
-          label: "Ana Vurgu & Tempo",
-          durationSec: coreSec,
-          notes: `Önerilen tempo: ${strategy.recommendedPacing}${keywordHint ? ` · Anahtar kelimeler: ${keywordHint}` : ""}`
-        },
-        {
-          id: `blk-${randomUUID().slice(0, 8)}`,
-          type: "outro",
-          label: "Kapanış / CTA",
-          durationSec: outroSec,
-          notes: "Hızlı yorum/abone çağrısı veya döngü geçişi"
+          notes: language === "tr"
+            ? `İlk ${hookSec} saniyede en vurucu anı göster: ${goalClean.slice(0, 140)}`
+            : `Lead with the highest-impact moment in the first ${hookSec}s: ${goalClean.slice(0, 140)}`
         }
       ];
-      const rulesParts = [
-        `Hedef: ${goalClean}`,
-        `Analiz verisine göre ideal Short süresi: ~${targetDurationSec} sn, tempo: ${strategy.recommendedPacing}.`,
-        keywordHint ? `Öne çıkan kanal anahtar kelimeleri: ${keywordHint}.` : ""
-      ].filter(Boolean);
+      if (wantsIntro) {
+        structure.push({
+          id: `blk-${randomUUID().slice(0, 8)}`,
+          type: "intro",
+          label: language === "tr" ? "Kısa Giriş" : "Quick Intro",
+          durationSec: introSec,
+          notes: language === "tr"
+            ? "Konuyu tek cümleyle netleştirip doğrudan ana ana geç."
+            : "Set the context in one tight sentence and jump straight into the payoff."
+        });
+      }
+      structure.push({
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "chapter",
+        label: language === "tr" ? "Ana Vurgu & Tempo" : "Core Highlight & Pace",
+        durationSec: coreSec,
+        notes: language === "tr"
+          ? `Hedef tempo: ${strategy.recommendedPacing}. Gereksiz boşlukları kes${keywordHint ? ` · Anahtar kelimeler: ${keywordHint}` : ""}.`
+          : `Target pacing: ${strategy.recommendedPacing}. Cut dead air${keywordHint ? ` · Keywords: ${keywordHint}` : ""}.`
+      });
+      if (wantsOutro) {
+        structure.push({
+          id: `blk-${randomUUID().slice(0, 8)}`,
+          type: "outro",
+          label: language === "tr" ? "Kapanış / CTA" : "Closing CTA",
+          durationSec: outroSec,
+          notes: language === "tr"
+            ? "Kısa yorum/abone çağrısı veya kusursuz döngü geçişi ekle."
+            : "Add a quick comment/subscribe CTA or seamless loop transition."
+        });
+      }
+
+      const rulesParts = language === "tr"
+        ? [
+            `Hedef: ${goalClean}`,
+            `Analiz verisine göre ideal Short süresi: ~${targetDurationSec} sn, tempo: ${strategy.recommendedPacing}.`,
+            keywordHint ? `Öne çıkan kanal anahtar kelimeleri: ${keywordHint}.` : ""
+          ].filter(Boolean)
+        : [
+            `Goal: ${goalClean}`,
+            `Optimal Short duration from analytics: ~${targetDurationSec}s, pacing: ${strategy.recommendedPacing}.`,
+            keywordHint ? `Top channel keywords: ${keywordHint}.` : ""
+          ].filter(Boolean);
+
       return this.store.createBlueprint({
         channelId,
-        name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${targetDurationSec} sn Short)`,
+        name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${targetDurationSec} ${language === "tr" ? "sn" : "s"} Short)`,
         kind: "short",
         targetDurationSec,
         splitMode: "single",
         structure,
         rulesText: rulesParts.join(" "),
-        audioSfxNotes: strategy.recommendedPacing === "fast"
-          ? "İlk 1. saniyede hit efekti, hızlı kesitlerde mikro whoosh, konuşma öne çıkarılmış miks."
-          : "Temiz konuşma miksi, yumuşak geçiş efektleri ve arka planda -18 dB tempo müziği.",
+        audioSfxNotes: language === "tr"
+          ? (strategy.recommendedPacing === "fast"
+            ? "İlk 1. saniyede hit efekti, hızlı kesitlerde mikro whoosh, konuşma öne çıkarılmış miks."
+            : "Temiz konuşma miksi, yumuşak geçiş efektleri ve arka planda -18 dB tempo müziği.")
+          : (strategy.recommendedPacing === "fast"
+            ? "Punch hit in the first second, micro whoosh transitions, voice-forward mix."
+            : "Clean voice mix, subtle transitions, and -18 dB background bed."),
         isDefault: false
       });
     }
 
-    const fallbackVideoDur = strategy.recommendedPacing === "fast" ? 900 : strategy.recommendedPacing === "story" ? 1500 : 1200;
-    const targetDurationSec = Math.max(60, parseGoalDurationSec(goalClean, fallbackVideoDur));
-    const coldOpenSec = Math.min(35, Math.max(15, Math.round(targetDurationSec * 0.025)));
-    const introSec = Math.min(30, Math.max(12, Math.round(targetDurationSec * 0.02)));
-    const effectsSec = Math.min(90, Math.max(20, Math.round(targetDurationSec * 0.04)));
-    const outroSec = Math.min(45, Math.max(15, Math.round(targetDurationSec * 0.03)));
-    const chaptersTotal = Math.max(30, targetDurationSec - coldOpenSec - introSec - effectsSec - outroSec);
+    const targetDurationSec = fallbackTargetSec;
+    const coldOpenSec = Math.min(35, Math.max(15, Math.round(targetDurationSec * 0.03)));
+    const introSec = wantsIntro ? Math.min(30, Math.max(12, Math.round(targetDurationSec * 0.025))) : 0;
+    const effectsSec = Math.min(90, Math.max(20, Math.round(targetDurationSec * 0.045)));
+    const outroSec = wantsOutro ? Math.min(45, Math.max(15, Math.round(targetDurationSec * 0.03))) : 0;
+    const bodyTotal = Math.max(40, targetDurationSec - coldOpenSec - introSec - effectsSec - outroSec);
+    const bodyPart1 = Math.round(bodyTotal * 0.5);
+    const bodyPart2 = Math.max(20, bodyTotal - bodyPart1);
     const splitMode: BlueprintSplitMode = /sahne|scene/i.test(goalClean) ? "scenes" : "chapters";
     const minsLabel = Math.max(1, Math.round(targetDurationSec / 60));
 
@@ -1123,56 +1286,94 @@ export class AiEngine {
       {
         id: `blk-${randomUUID().slice(0, 8)}`,
         type: "cold_open",
-        label: "Cold Open / Önizleme",
+        label: language === "tr" ? "Cold Open / Önizleme" : "Cold Open / Teaser",
         durationSec: coldOpenSec,
-        notes: `En güçlü anı ilk ${coldOpenSec} saniyede göster (${goalClean.slice(0, 100)})`
-      },
-      {
+        notes: language === "tr"
+          ? `En güçlü anı ilk ${coldOpenSec} saniyede göster (${goalClean.slice(0, 120)}).`
+          : `Show the strongest payoff moment within the first ${coldOpenSec}s (${goalClean.slice(0, 120)}).`
+      }
+    ];
+    if (wantsIntro) {
+      structure.push({
         id: `blk-${randomUUID().slice(0, 8)}`,
         type: "intro",
-        label: "Intro / Bölüm Vaadi",
+        label: language === "tr" ? "Intro / Bölüm Vaadi" : "Intro / Episode Promise",
         durationSec: introSec,
-        notes: keywordHint ? `Kanal anahtar kelimelerini doğal kullan: ${keywordHint}` : "Bölümün konusunu ve kazanımını net aktar"
+        notes: keywordHint
+          ? (language === "tr" ? `Kanal anahtar kelimelerini doğal kullan: ${keywordHint}.` : `Weave channel keywords naturally: ${keywordHint}.`)
+          : (language === "tr" ? "Bölümün konusunu ve kazanımını net aktar." : "State the topic and viewer payoff clearly.")
+      });
+    }
+    structure.push(
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "chapter",
+        label: splitMode === "scenes"
+          ? (language === "tr" ? "Ana Sahne Akışı" : "Main Scene Sequence")
+          : (language === "tr" ? "Bölüm 1: Kurulum ve Gelişme" : "Chapter 1: Setup & Build"),
+        durationSec: bodyPart1,
+        notes: language === "tr"
+          ? `Önerilen tempo: ${strategy.recommendedPacing}. İzleyici tutma ortalaması: ${analytics.summary.avgRetentionPct !== null ? `${analytics.summary.avgRetentionPct}%` : "yeni kanal"}.`
+          : `Recommended pacing: ${strategy.recommendedPacing}. Avg retention: ${analytics.summary.avgRetentionPct !== null ? `${analytics.summary.avgRetentionPct}%` : "new channel"}.`
       },
       {
         id: `blk-${randomUUID().slice(0, 8)}`,
         type: "chapter",
-        label: splitMode === "scenes" ? "Ana Sahneler" : "Ana Bölümler",
-        durationSec: chaptersTotal,
-        notes: `Önerilen tempo: ${strategy.recommendedPacing}. İzleyici tutma ortalaması: ${analytics.summary.avgRetentionPct !== null ? `${analytics.summary.avgRetentionPct}%` : "yeni kanal"}`
+        label: splitMode === "scenes"
+          ? (language === "tr" ? "Zirve Sahne / Çözüm" : "Peak Scene / Payoff")
+          : (language === "tr" ? "Bölüm 2: Doruk ve Öne Çıkan Anlar" : "Chapter 2: Climax & Highlights"),
+        durationSec: bodyPart2,
+        notes: language === "tr"
+          ? `Hedef doğrultusunda en güçlü anları sıraya diz: ${goalClean.slice(0, 120)}.`
+          : `Sequence the strongest payoff moments for: ${goalClean.slice(0, 120)}.`
       },
       {
         id: `blk-${randomUUID().slice(0, 8)}`,
         type: "effects_audio",
-        label: "Efekt & Müzik Vurguları",
+        label: language === "tr" ? "Efekt & Müzik Vurguları" : "Effects & Audio Accents",
         durationSec: effectsSec,
-        notes: "Geçişlerde riser/whoosh ve doruk noktalarda vurgu"
-      },
-      {
+        notes: language === "tr"
+          ? "Geçişlerde riser/whoosh ve doruk noktalarda net ses vurgusu uygula."
+          : "Layer subtle risers/whooshes on transitions and crisp accents on peaks."
+      }
+    );
+    if (wantsOutro) {
+      structure.push({
         id: `blk-${randomUUID().slice(0, 8)}`,
         type: "outro",
-        label: "Outro / Sonraki Video",
+        label: language === "tr" ? "Outro / Sonraki Video" : "Outro / Next Video",
         durationSec: outroSec,
-        notes: "Kısa özet ve bitiş ekranı yönlendirmesi"
-      }
-    ];
+        notes: language === "tr"
+          ? "Kısa özet ve bitiş ekranı yönlendirmesi ekle."
+          : "Add a brief wrap-up and end-screen callout."
+      });
+    }
 
-    const rulesParts = [
-      `Hedef: ${goalClean}`,
-      `Önerilen süre: ~${minsLabel} dk (${targetDurationSec} sn), tempo: ${strategy.recommendedPacing}.`,
-      keywordHint ? `Kanal analitiğinden top anahtar kelimeler: ${keywordHint}.` : "",
-      analytics.summary.avgRetentionPct !== null ? `Kanal ortalama tutma oranı: %${analytics.summary.avgRetentionPct}.` : ""
-    ].filter(Boolean);
+    const rulesParts = language === "tr"
+      ? [
+          `Hedef: ${goalClean}`,
+          `Önerilen süre: ~${minsLabel} dk (${targetDurationSec} sn), tempo: ${strategy.recommendedPacing}.`,
+          keywordHint ? `Kanal analitiğinden top anahtar kelimeler: ${keywordHint}.` : "",
+          analytics.summary.avgRetentionPct !== null ? `Kanal ortalama tutma oranı: %${analytics.summary.avgRetentionPct}.` : ""
+        ].filter(Boolean)
+      : [
+          `Goal: ${goalClean}`,
+          `Recommended duration: ~${minsLabel}m (${targetDurationSec}s), pacing: ${strategy.recommendedPacing}.`,
+          keywordHint ? `Top keywords from analytics: ${keywordHint}.` : "",
+          analytics.summary.avgRetentionPct !== null ? `Channel average retention: ${analytics.summary.avgRetentionPct}%.` : ""
+        ].filter(Boolean);
 
     return this.store.createBlueprint({
       channelId,
-      name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${minsLabel} dk)`,
+      name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${minsLabel} ${language === "tr" ? "dk" : "m"})`,
       kind: "video",
       targetDurationSec,
       splitMode,
       structure,
       rulesText: rulesParts.join(" "),
-      audioSfxNotes: "Cold open sonunda riser, bölüm geçişlerinde whoosh, konuşma altında -18 dB müzik yatağı.",
+      audioSfxNotes: language === "tr"
+        ? "Cold open sonunda riser, bölüm geçişlerinde whoosh, konuşma altında -18 dB müzik yatağı."
+        : "Riser out of the cold open, whooshes between chapters, -18 dB music bed under speech.",
       isDefault: false
     });
   }
@@ -1430,6 +1631,7 @@ export class AiEngine {
     language?: Language | undefined;
     blueprintId?: string | null | undefined;
     sourceMediaId?: string | null | undefined;
+    note?: string | undefined;
   }): V2Job {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
@@ -1440,6 +1642,7 @@ export class AiEngine {
     const format = input.format ?? project.format;
     const blueprintId = input.blueprintId ?? null;
     const sourceMediaId = input.sourceMediaId ?? null;
+    const note = input.note?.trim() || undefined;
     const firstSkill = INTERNAL_SKILLS[0]!;
     const payload = {
       format,
@@ -1448,7 +1651,8 @@ export class AiEngine {
       language,
       provider: settings.aiProvider,
       blueprintId,
-      sourceMediaId
+      sourceMediaId,
+      note
     };
 
     return this.queue.enqueue(
@@ -1464,7 +1668,7 @@ export class AiEngine {
         message: null,
         payloadJson: JSON.stringify(payload)
       },
-      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider, blueprintId, sourceMediaId)
+      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider, blueprintId, sourceMediaId, note)
     );
   }
 
@@ -1477,15 +1681,163 @@ export class AiEngine {
     language: Language,
     provider: string,
     blueprintId: string | null = null,
-    sourceMediaId: string | null = null
+    sourceMediaId: string | null = null,
+    note?: string
   ): Promise<void> {
     try {
-      const detectedClis = provider === "local" ? [] : await detectLocalAiClis();
-      const engineLabel = provider !== "local" && detectedClis.includes(provider)
-        ? provider
-        : "local-deterministic";
+      const settings = this.store.getSettings();
+      const detectedClis = provider === "local" || process.env.ATRIS_V2_DISABLE_CLI === "1"
+        ? []
+        : await detectLocalAiClis();
+      const effectiveCli = process.env.ATRIS_V2_DISABLE_CLI === "1"
+        ? null
+        : resolveEffectiveCliProvider(provider, detectedClis);
+      let engineLabel = effectiveCli ?? "local-deterministic";
 
-      for (let i = 0; i < INTERNAL_SKILLS.length; i++) {
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        ctx.fail({ error: "project_not_found", stage: "failed" });
+        return;
+      }
+
+      const blueprint = blueprintId ? this.store.getBlueprint(blueprintId) : null;
+      const effectiveFormat: ProjectFormat = blueprint
+        ? (blueprint.kind === "short" ? "shorts" : "long")
+        : format;
+      const aspectRatio: AspectRatio = effectiveFormat === "shorts" ? "9:16" : "16:9";
+
+      const channelVideos = project.channelId ? this.store.listChannelVideos(project.channelId) : [];
+      const strategy = channelVideos.length > 0 ? buildChannelStrategy(channelVideos) : null;
+
+      ctx.update({
+        progress: 15,
+        stage: effectiveCli
+          ? (language === "tr" ? `${cliDisplayLabel(effectiveCli)} analiz ediyor...` : `${cliDisplayLabel(effectiveCli)} analyzing...`)
+          : (language === "tr" ? INTERNAL_SKILLS[0]!.labelTr : INTERNAL_SKILLS[0]!.labelEn),
+        message: `engine:${engineLabel}`
+      });
+
+      const sourcePool = sourceMediaId
+        ? (() => {
+            const hit = project.media.find(m => m.id === sourceMediaId);
+            return hit ? [hit] : project.media;
+          })()
+        : project.media;
+
+      type GeneratedSegment = {
+        mediaId: string;
+        parentMediaId: string | null;
+        label: string;
+        startSec: number;
+        endSec: number;
+        aspectRatio: AspectRatio;
+        hookScore: number;
+        included: boolean;
+        orderIndex: number;
+      };
+      let cliSegments: GeneratedSegment[] | null = null;
+      let cliPkg: Partial<YouTubePackage> | null = null;
+
+      if (effectiveCli && !this.closed && !ctx.isCancelled()) {
+        const mediaLines = sourcePool.map(m => `- id="${m.id}" name="${m.originalName}" durationSec=${m.durationSec || 60} size=${m.width}x${m.height}`).join("\n");
+        const bpText = blueprint
+          ? `Selected Blueprint "${blueprint.name}" (${blueprint.kind}, targetDurationSec=${blueprint.targetDurationSec}, splitMode=${blueprint.splitMode}):\nRules: ${blueprint.rulesText}\nBlocks:\n${blueprint.structure.map(b => `- [${b.type}] ${b.label} (${b.durationSec}s): ${b.notes}`).join("\n")}`
+          : "No blueprint selected.";
+        const strategyText = strategy
+          ? `Channel Strategy: optimalShortDurationSec=${strategy.optimalShortDurationSec}, recommendedPacing=${strategy.recommendedPacing}, topKeywords=[${strategy.topKeywords.slice(0, 8).join(", ")}]`
+          : "Channel Strategy: none yet.";
+
+        const prompt = [
+          `You are a YouTube editor & SEO strategist. Return ONLY valid JSON matching:`,
+          `{ "segments": [{ "mediaId": string, "label": string, "startSec": number, "endSec": number, "hookScore": number }], "youtubePackage": { "title": string, "titleOptions": string[4], "description": string, "tags": string[], "pinnedComment": string, "thumbnailBrief": string } }`,
+          `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
+          `Project: "${project.title}", format="${effectiveFormat}", aspectRatio="${aspectRatio}", targetClips=${targetClips}, pacing="${pacing}".`,
+          note ? `User Note: "${note}"` : "",
+          `Media:\n${mediaLines}`,
+          bpText,
+          strategyText
+        ].filter(Boolean).join("\n\n");
+
+        const cliRes = await invokeAiCli({
+          provider: effectiveCli,
+          model: settings.aiModel,
+          prompt,
+          cwd: settings.workspaceRoot,
+          timeoutMs: 90_000,
+          signal: ctx.signal
+        });
+
+        if (cliRes.ok) {
+          const parsed = extractJsonObject(cliRes.text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const obj = parsed as Record<string, unknown>;
+            const mediaById = new Map(sourcePool.map(m => [m.id, m]));
+            if (Array.isArray(obj.segments) && obj.segments.length > 0) {
+              const built: GeneratedSegment[] = [];
+              for (const rawSeg of obj.segments) {
+                if (built.length >= 24) break;
+                if (!rawSeg || typeof rawSeg !== "object" || Array.isArray(rawSeg)) continue;
+                const s = rawSeg as Record<string, unknown>;
+                const requestedId = asNonEmptyString(s.mediaId);
+                const mediaItem = (requestedId && mediaById.get(requestedId)) || sourcePool[built.length % sourcePool.length]!;
+                const maxDur = Math.max(4, mediaItem.durationSec || 60);
+                const startSec = round2(Math.max(0, Math.min(maxDur - 1, Number(s.startSec ?? 0) || 0)));
+                const endRaw = Number(s.endSec ?? startSec + 10);
+                const endSec = round2(Math.min(maxDur, Math.max(startSec + 0.5, Number.isFinite(endRaw) ? endRaw : startSec + 10)));
+                const label = (asNonEmptyString(s.label) ?? `${language === "tr" ? "Kesit" : "Clip"} ${built.length + 1}`).slice(0, 200);
+                const hookRaw = Number(s.hookScore ?? 82);
+                const hookScore = Math.max(0, Math.min(100, Math.round(Number.isFinite(hookRaw) ? hookRaw : 82)));
+                built.push({
+                  mediaId: mediaItem.id,
+                  parentMediaId: sourceMediaId ?? null,
+                  label,
+                  startSec,
+                  endSec,
+                  aspectRatio,
+                  hookScore,
+                  included: true,
+                  orderIndex: built.length
+                });
+              }
+              if (built.length > 0) cliSegments = built;
+            }
+            if (obj.youtubePackage && typeof obj.youtubePackage === "object" && !Array.isArray(obj.youtubePackage)) {
+              const p = obj.youtubePackage as Record<string, unknown>;
+              const titleOptions = Array.isArray(p.titleOptions)
+                ? p.titleOptions.map(x => asNonEmptyString(x)?.slice(0, 100)).filter((x): x is string => Boolean(x)).slice(0, 6)
+                : [];
+              const tags = Array.isArray(p.tags)
+                ? p.tags.map(x => asNonEmptyString(x)?.slice(0, 60)).filter((x): x is string => Boolean(x)).slice(0, 20)
+                : [];
+              const nextCliPkg: Partial<YouTubePackage> = {};
+              const titleVal = asNonEmptyString(p.title)?.slice(0, 100) ?? titleOptions[0];
+              if (titleVal) nextCliPkg.title = titleVal;
+              if (titleOptions.length > 0) nextCliPkg.titleOptions = titleOptions;
+              const descVal = asNonEmptyString(p.description)?.slice(0, 5000);
+              if (descVal) nextCliPkg.description = descVal;
+              if (tags.length > 0) nextCliPkg.tags = tags;
+              const pinnedVal = asNonEmptyString(p.pinnedComment)?.slice(0, 1000);
+              if (pinnedVal) nextCliPkg.pinnedComment = pinnedVal;
+              const thumbBriefVal = asNonEmptyString(p.thumbnailBrief)?.slice(0, 500);
+              if (thumbBriefVal) nextCliPkg.thumbnailBrief = thumbBriefVal;
+              cliPkg = nextCliPkg;
+            }
+            if (cliSegments || cliPkg) {
+              engineLabel = cliRes.provider;
+            } else {
+              engineLabel = "local-deterministic";
+            }
+          } else {
+            engineLabel = "local-deterministic";
+          }
+        } else {
+          engineLabel = "local-deterministic";
+        }
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+
+      for (let i = 1; i < INTERNAL_SKILLS.length; i++) {
         if (this.closed || ctx.isCancelled()) return;
         const skill = INTERNAL_SKILLS[i]!;
         const stageText = language === "tr" ? skill.labelTr : skill.labelEn;
@@ -1498,21 +1850,8 @@ export class AiEngine {
       }
 
       if (this.closed || ctx.isCancelled()) return;
-      const project = this.store.getProject(projectId);
-      if (!project) {
-        ctx.fail({ error: "project_not_found", stage: "failed" });
-        return;
-      }
 
-      const blueprint = blueprintId ? this.store.getBlueprint(blueprintId) : null;
-      const effectiveFormat: ProjectFormat = blueprint
-        ? (blueprint.kind === "short" ? "shorts" : "long")
-        : format;
-
-      const channelVideos = project.channelId ? this.store.listChannelVideos(project.channelId) : [];
-      const strategy = channelVideos.length > 0 ? buildChannelStrategy(channelVideos) : null;
-
-      const generatedSegments = buildSegmentsFromMedia(
+      const generatedSegments = cliSegments ?? buildSegmentsFromMedia(
         project.media,
         targetClips,
         effectiveFormat,
@@ -1523,11 +1862,25 @@ export class AiEngine {
         sourceMediaId
       );
       const savedSegments = this.store.replaceSegments(projectId, generatedSegments);
-      const youtubePackage = buildYouTubePackage(project.title, effectiveFormat, savedSegments.length, language, strategy);
-      if (blueprint?.rulesText) {
+      const basePackage = buildYouTubePackage(project.title, effectiveFormat, savedSegments.length, language, strategy);
+      const youtubePackage: YouTubePackage = {
+        ...basePackage,
+        ...(cliPkg?.title ? { title: cliPkg.title } : {}),
+        ...(cliPkg?.titleOptions ? { titleOptions: cliPkg.titleOptions } : {}),
+        ...(cliPkg?.description ? { description: cliPkg.description } : {}),
+        ...(cliPkg?.tags ? { tags: cliPkg.tags } : {}),
+        ...(cliPkg?.pinnedComment ? { pinnedComment: cliPkg.pinnedComment } : {}),
+        ...(cliPkg?.thumbnailBrief ? { thumbnailBrief: cliPkg.thumbnailBrief } : {})
+      };
+      if (effectiveFormat === "shorts" && !youtubePackage.title.toLowerCase().includes("#shorts")) {
+        youtubePackage.title = `${youtubePackage.title} #Shorts`.slice(0, 100);
+      }
+      if (blueprint?.rulesText && !cliPkg?.description) {
         youtubePackage.description = `${youtubePackage.description}\n\n[${blueprint.name}] ${blueprint.rulesText.slice(0, 240)}`.slice(0, 5000);
       }
-      const aspectRatio: AspectRatio = effectiveFormat === "shorts" ? "9:16" : "16:9";
+      if (note && !cliPkg?.description) {
+        youtubePackage.description = `${youtubePackage.description}\n\n${note.slice(0, 240)}`.slice(0, 5000);
+      }
       this.store.updateProject(projectId, { format: effectiveFormat, aspectRatio, youtubePackage });
 
       const finalStage = language === "tr" ? "Tamamlandı" : "Completed";
@@ -1543,6 +1896,7 @@ export class AiEngine {
           aspectRatio,
           blueprintId: blueprint?.id ?? null,
           sourceMediaId,
+          note: note ?? null,
           detectedClis,
           appliedStrategy: strategy
             ? {
@@ -1797,20 +2151,89 @@ export class AiEngine {
         return;
       }
 
-      ctx.update({
-        progress: 40,
-        stage: language === "tr" ? "Paket içeriği hazırlanıyor" : "Generating package content"
-      });
-      await this.sleep(Math.min(this.stageDelayMs, 40), ctx.signal);
-      if (this.closed || ctx.isCancelled()) return;
-
+      const settings = this.store.getSettings();
       const channelVideos = project.channelId ? this.store.listChannelVideos(project.channelId) : [];
       const strategy = channelVideos.length > 0 ? buildChannelStrategy(channelVideos) : null;
+      const blueprints = project.channelId ? this.store.listBlueprints(project.channelId) : [];
+      const defaultBlueprint = blueprints.find(b => b.isDefault && ((project.format === "shorts" && b.kind === "short") || (project.format !== "shorts" && b.kind === "video"))) ?? null;
+
+      ctx.update({
+        progress: 35,
+        stage: language === "tr" ? "Paket içeriği hazırlanıyor" : "Generating package content"
+      });
 
       const current = project.youtubePackage;
       let nextPkg: YouTubePackage = { ...current };
+      let usedEngine = "local-deterministic";
 
-      if (target === "titles" || target === "all") {
+      if (provider !== "local" && process.env.ATRIS_V2_DISABLE_CLI !== "1" && !this.closed && !ctx.isCancelled()) {
+        const segSummary = project.segments.filter(s => s.included).slice(0, 12)
+          .map(s => `${formatTimestamp(s.startSec)}-${formatTimestamp(s.endSec)} ${s.label}`).join("\n");
+        const prompt = [
+          `You are a creative YouTube strategist. Regenerate the requested YouTube metadata fields (${target}) with punchy, original, non-generic copy.`,
+          `Return ONLY valid JSON matching: { "titleOptions": string[4], "description": string, "tags": string[], "pinnedComment": string, "thumbnailBrief": string }`,
+          `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
+          `Project: "${project.title}", format="${project.format}", aspectRatio="${project.aspectRatio}".`,
+          brief ? `Creative brief: "${brief}"` : "",
+          segSummary ? `Timeline segments:\n${segSummary}` : "",
+          defaultBlueprint ? `Channel Blueprint: "${defaultBlueprint.name}" — ${defaultBlueprint.rulesText}` : "",
+          strategy ? `Channel keywords: [${strategy.topKeywords.slice(0, 8).join(", ")}], pacing=${strategy.recommendedPacing}` : ""
+        ].filter(Boolean).join("\n\n");
+
+        const cliRes = await invokeAiCli({
+          provider,
+          model,
+          prompt,
+          cwd: settings.workspaceRoot,
+          timeoutMs: 60_000,
+          signal: ctx.signal
+        });
+
+        if (cliRes.ok) {
+          const parsed = extractJsonObject(cliRes.text);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const p = parsed as Record<string, unknown>;
+            if (target === "titles" || target === "all") {
+              const titleOptions = Array.isArray(p.titleOptions)
+                ? p.titleOptions.map(x => asNonEmptyString(x)?.slice(0, 100)).filter((x): x is string => Boolean(x)).slice(0, 6)
+                : [];
+              if (titleOptions.length > 0) {
+                nextPkg = { ...nextPkg, titleOptions, title: titleOptions[0]! };
+                usedEngine = cliRes.provider;
+              }
+            }
+            if (target === "description" || target === "all") {
+              const desc = asNonEmptyString(p.description)?.slice(0, 5000);
+              const tags = Array.isArray(p.tags)
+                ? p.tags.map(x => asNonEmptyString(x)?.slice(0, 60)).filter((x): x is string => Boolean(x)).slice(0, 20)
+                : [];
+              const pinned = asNonEmptyString(p.pinnedComment)?.slice(0, 1000);
+              if (desc || tags.length > 0 || pinned) {
+                nextPkg = {
+                  ...nextPkg,
+                  ...(desc ? { description: desc } : {}),
+                  ...(tags.length > 0 ? { tags } : {}),
+                  ...(pinned ? { pinnedComment: pinned } : {})
+                };
+                usedEngine = cliRes.provider;
+              }
+            }
+            if (target === "thumbnails" || target === "all") {
+              const thumbBrief = asNonEmptyString(p.thumbnailBrief)?.slice(0, 500);
+              if (thumbBrief) {
+                nextPkg = { ...nextPkg, thumbnailBrief: thumbBrief };
+                usedEngine = cliRes.provider;
+              }
+            }
+          }
+        }
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+      await this.sleep(Math.min(this.stageDelayMs, 40), ctx.signal);
+      if (this.closed || ctx.isCancelled()) return;
+
+      if ((target === "titles" || target === "all") && usedEngine === "local-deterministic") {
         const titleOptions = generateTitleOptions(project.title, project.format, language, brief, strategy);
         nextPkg = {
           ...nextPkg,
@@ -1819,7 +2242,7 @@ export class AiEngine {
         };
       }
 
-      if (target === "description" || target === "all") {
+      if ((target === "description" || target === "all") && usedEngine === "local-deterministic") {
         const meta = generateDescriptionAndMeta(project.title, project.format, project.segments, language, brief, strategy);
         nextPkg = {
           ...nextPkg,
@@ -1831,7 +2254,8 @@ export class AiEngine {
 
       if (target === "thumbnails" || target === "all") {
         const thumbTitle = nextPkg.title || project.title;
-        const thumbnailOptions = generateThumbnailOptions(thumbTitle, project.aspectRatio, language, brief);
+        const effectiveBrief = nextPkg.thumbnailBrief || brief;
+        const thumbnailOptions = generateThumbnailOptions(thumbTitle, project.aspectRatio, language, effectiveBrief);
         nextPkg = {
           ...nextPkg,
           thumbnailOptions,
@@ -1846,6 +2270,7 @@ export class AiEngine {
         message: language === "tr" ? `${target} güncellendi` : `Updated ${target}`,
         resultJson: JSON.stringify({
           target,
+          engine: usedEngine,
           provider,
           model,
           titleOptionsCount: nextPkg.titleOptions.length,

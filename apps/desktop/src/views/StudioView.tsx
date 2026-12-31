@@ -60,6 +60,7 @@ import type {
   JobItem,
   Language,
   MediaItem,
+  MediaRole,
   PaceMode,
   PackageAiTarget,
   PrivacyStatus,
@@ -142,6 +143,7 @@ interface StudioViewProps {
     pace: PaceMode;
     blueprintId?: string | null;
     sourceMediaId?: string | null;
+    note?: string | null;
   }) => Promise<void>;
   onGeneratePackagePart: (payload: { target: PackageAiTarget; brief?: string }) => Promise<void>;
   onRender: (payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }) => Promise<void>;
@@ -193,8 +195,10 @@ export function StudioView({
   const [aiFormat, setAiFormat] = useState<ProjectFormat>(project.format ?? "shorts");
   const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
   const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
+  const [aiNote, setAiNote] = useState<string>("");
   const [blueprints, setBlueprints] = useState<V2Blueprint[]>([]);
   const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("");
+  const [shortsBlueprintId, setShortsBlueprintId] = useState<string>("");
 
   // Player & Timeline state
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(project.media[0]?.id ?? null);
@@ -228,16 +232,21 @@ export function StudioView({
   const [approved, setApproved] = useState(false);
 
   // Revision / Versioning state
-  const [revisionOpen, setRevisionOpen] = useState(true);
+  const [revisionOpen, setRevisionOpen] = useState(false);
   const [revisionPreset, setRevisionPreset] = useState<RevisionPreset | null>(null);
   const [revisionNote, setRevisionNote] = useState("");
   const [revisionTimestamp, setRevisionTimestamp] = useState<number | null>(null);
 
   useEffect(() => {
+    const initialMedia = project.media[0] ?? null;
+    const initialRole: MediaRole = initialMedia?.role ?? (project.format === "shorts" ? "short" : "raw");
+    setFrameRatio(initialRole === "short" ? "9:16" : "16:9");
+  }, [project.id]);
+
+  useEffect(() => {
     setAiFormat(project.format);
     setAiTargetClips(project.targetClips || 3);
     setAiPace(project.pace || "fast");
-    setFrameRatio(project.format === "shorts" ? "9:16" : "16:9");
     setSegmentsDraft([...project.segments].sort((a, b) => a.orderIndex - b.orderIndex));
     setSegmentsDirty(false);
     setPkgDraft(project.youtubePackage);
@@ -379,6 +388,26 @@ export function StudioView({
     project.media.find((m) => m.id === selectedMediaId) ||
     project.media[0] ||
     null;
+
+  const selectedRole: MediaRole = selectedSegmentId
+    ? activeSegment?.aspectRatio === "9:16"
+      ? "short"
+      : "produced"
+    : activeMedia?.role ?? "raw";
+  const isRawSelected = !selectedSegmentId && selectedRole === "raw";
+  const isProducedSelected = !selectedSegmentId && selectedRole === "produced";
+  const isShortSelected = Boolean(selectedSegmentId) || selectedRole === "short";
+
+  const videoBlueprints = blueprints.filter((bp) => bp.kind === "video");
+  const shortBlueprints = blueprints.filter((bp) => bp.kind === "short");
+  const filteredRawBlueprints = aiFormat === "shorts" ? shortBlueprints : videoBlueprints;
+
+  useEffect(() => {
+    if (!selectedBlueprintId) return;
+    if (!filteredRawBlueprints.some((bp) => bp.id === selectedBlueprintId)) {
+      setSelectedBlueprintId("");
+    }
+  }, [aiFormat, filteredRawBlueprints, selectedBlueprintId]);
 
   const streamUrl = activeMedia ? getMediaStreamUrl(project.id, activeMedia.id) : "";
 
@@ -941,12 +970,14 @@ export function StudioView({
                             onClick={() => {
                               setSelectedMediaId(m.id);
                               setSelectedSegmentId(null);
+                              setFrameRatio(role === "short" ? "9:16" : "16:9");
                             }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
                                 setSelectedMediaId(m.id);
                                 setSelectedSegmentId(null);
+                                setFrameRatio(role === "short" ? "9:16" : "16:9");
                               }
                             }}
                             className={`group flex cursor-pointer text-left transition-all rounded-xl border p-2 ${
@@ -1026,6 +1057,7 @@ export function StudioView({
                           onClick={() => {
                             setSelectedSegmentId(seg.id);
                             setSelectedMediaId(seg.mediaId);
+                            setFrameRatio(seg.aspectRatio === "9:16" ? "9:16" : "16:9");
                             handleSeek(seg.startSec);
                           }}
                           className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition-all ${
@@ -1258,58 +1290,239 @@ export function StudioView({
               </div>
             </section>
 
-            {/* RIGHT RAIL: STACKED FLOATING ISLANDS */}
+            {/* RIGHT RAIL: CONTEXT-AWARE FLOATING ISLANDS */}
             <aside className="wb-tools flex flex-col gap-3 overflow-y-auto pr-0.5">
-              {/* Sub-Card 1: Export & Actions */}
-              <div className="studio-island shrink-0 p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    {dict.studio.step2.actionsTitle}
-                  </h3>
-                  {segmentsDirty && (
-                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
-                      •
+              {/* ── RAW RECORDING: Ham Kayıttan Üret FIRST, NO Revision card ── */}
+              {isRawSelected && (
+                <div className="studio-island shrink-0 space-y-3.5 p-4">
+                  <div className="flex items-center gap-2">
+                    <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                      <Sparkles className="h-3.5 w-3.5" />
+                    </div>
+                    <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step2.rawGenerateTitle}
+                    </h3>
+                  </div>
+
+                  {/* Two Unmistakable Tabs: Uzun Video Üret (16:9) | Shorts Üret (9:16) */}
+                  <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiFormat("long");
+                        setFrameRatio("16:9");
+                      }}
+                      className={`rounded-lg px-2 py-2 text-[11px] font-semibold leading-tight transition-colors ${
+                        aiFormat !== "shorts"
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-subtle)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {dict.studio.step2.rawTabLong}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiFormat("shorts");
+                        setFrameRatio("9:16");
+                      }}
+                      className={`rounded-lg px-2 py-2 text-[11px] font-semibold leading-tight transition-colors ${
+                        aiFormat === "shorts"
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-subtle)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {dict.studio.step2.rawTabShorts}
+                    </button>
+                  </div>
+
+                  {/* Filtered Blueprint Dropdown */}
+                  <div>
+                    <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      <Layers className="h-3 w-3 text-[var(--text-muted)]" />
+                      {dict.studio.step2.blueprintLabel}
                     </span>
+                    <select
+                      value={selectedBlueprintId}
+                      onChange={(e) => setSelectedBlueprintId(e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value="">{dict.studio.step2.blueprintDefault}</option>
+                      {filteredRawBlueprints.map((bp) => (
+                        <option key={bp.id} value={bp.id}>
+                          {bp.name}
+                        </option>
+                      ))}
+                    </select>
+                    {filteredRawBlueprints.length === 0 && (
+                      <p className="mt-1 text-[10.5px] text-[var(--text-muted)]">
+                        {dict.studio.step2.noFilteredBlueprints}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Optional Short Note Input */}
+                  <div>
+                    <input
+                      type="text"
+                      value={aiNote}
+                      onChange={(e) => setAiNote(e.target.value)}
+                      placeholder={dict.studio.step2.rawNotePlaceholder}
+                      className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+
+                  {project.media.length === 0 && (
+                    <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                      {dict.studio.step2.needMediaWarning}
+                    </p>
                   )}
+
+                  {/* Dominant Crimson CTA + 1-line hint */}
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      disabled={busyAction === "ai" || isAiRunning || project.media.length === 0}
+                      onClick={() => {
+                        void onGenerateAi({
+                          format: aiFormat === "shorts" ? "shorts" : "long",
+                          targetClips: aiTargetClips,
+                          pace: aiPace,
+                          blueprintId: selectedBlueprintId || null,
+                          sourceMediaId: activeMedia?.id ?? null,
+                          note: aiNote.trim() || null
+                        });
+                      }}
+                      className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+                    >
+                      {isAiRunning ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-4 w-4" />
+                      )}
+                      {isAiRunning
+                        ? dict.studio.step2.generating
+                        : aiFormat === "shorts"
+                          ? dict.studio.step2.rawCtaShorts
+                          : dict.studio.step2.rawCtaLong}
+                    </button>
+                    <p className="text-center text-[11px] leading-snug text-[var(--text-muted)]">
+                      {dict.studio.step2.rawCtaHint}
+                    </p>
+                  </div>
                 </div>
+              )}
 
-                <button
-                  type="button"
-                  disabled={busyAction === "render" || isRenderRunning || project.media.length === 0}
-                  onClick={() => void handleRenderNow()}
-                  className="btn-crimson mt-3 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
-                >
-                  {isRenderRunning ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Download className="h-4 w-4" />
-                  )}
-                  {isRenderRunning ? dict.studio.step2.rendering : dict.studio.step2.renderButton}
-                </button>
+              {/* ── Onay & İşlemler (TOP for Produced/Short; BELOW for Raw only once segments exist) ── */}
+              {(!isRawSelected || segmentsDraft.length > 0) && (
+                <div className="studio-island shrink-0 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step2.actionsTitle}
+                    </h3>
+                    {segmentsDirty && (
+                      <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
+                        •
+                      </span>
+                    )}
+                  </div>
 
-                <div className="mt-2.5 grid grid-cols-2 gap-2">
                   <button
                     type="button"
-                    disabled={!segmentsDirty}
-                    onClick={() => void handleSaveSegments()}
-                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-45"
+                    disabled={busyAction === "render" || isRenderRunning || project.media.length === 0}
+                    onClick={() => void handleRenderNow()}
+                    className="btn-crimson mt-3 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
                   >
-                    <Save className="h-3.5 w-3.5" />
-                    {dict.studio.saveChanges}
+                    {isRenderRunning ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Download className="h-4 w-4" />
+                    )}
+                    {isRenderRunning ? dict.studio.step2.rendering : dict.studio.step2.renderButton}
                   </button>
+
+                  <div className="mt-2.5 grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={!segmentsDirty}
+                      onClick={() => void handleSaveSegments()}
+                      className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-45"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {dict.studio.saveChanges}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStepChange(3)}
+                      className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    >
+                      {dict.studio.step2.goPackage}
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ── PRODUCED VIDEO: Bu Videodan Shorts Üret (9:16) ── */}
+              {isProducedSelected && activeMedia && (
+                <div className="studio-island shrink-0 space-y-3 p-4">
+                  <div className="flex items-center gap-2">
+                    <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                      <Link2 className="h-3.5 w-3.5" />
+                    </div>
+                    <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step2.producedShortsTitle}
+                    </h3>
+                  </div>
+
+                  <div>
+                    <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      <Layers className="h-3 w-3 text-[var(--text-muted)]" />
+                      {dict.studio.step2.blueprintLabel}
+                    </span>
+                    <select
+                      value={shortsBlueprintId}
+                      onChange={(e) => setShortsBlueprintId(e.target.value)}
+                      className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value="">{dict.studio.step2.producedShortsEmptyBp}</option>
+                      {shortBlueprints.map((bp) => (
+                        <option key={bp.id} value={bp.id}>
+                          {bp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => onStepChange(3)}
-                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                    disabled={busyAction === "ai" || isAiRunning}
+                    onClick={() => {
+                      void onGenerateAi({
+                        format: "shorts",
+                        targetClips: aiTargetClips,
+                        pace: aiPace,
+                        blueprintId: shortsBlueprintId || null,
+                        sourceMediaId: activeMedia.id,
+                        note: aiNote.trim() || null
+                      });
+                    }}
+                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
                   >
-                    {dict.studio.step2.goPackage}
-                    <ArrowRight className="h-3 w-3" />
+                    {isAiRunning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {isAiRunning
+                      ? dict.studio.step2.generating
+                      : dict.studio.step2.producedShortsCta}
                   </button>
                 </div>
-              </div>
+              )}
 
-              {/* Sub-Card 2: Collapsible Video/Short Revision & Versioning */}
-              {revisionTargetType && revisionTargetId && (
+              {/* ── PRODUCED / SHORT ONLY: Collapsible Revision & Versioning ── */}
+              {!isRawSelected && revisionTargetType && revisionTargetId && (
                 <div className="studio-island shrink-0 overflow-hidden">
                   <button
                     type="button"
@@ -1321,7 +1534,9 @@ export function StudioView({
                         <Wand2 className="h-3.5 w-3.5" />
                       </div>
                       <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                        {dict.studio.revision.cardTitle}
+                        {isShortSelected
+                          ? dict.studio.revision.shortCardTitle
+                          : dict.studio.revision.cardTitle}
                       </span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -1530,142 +1745,6 @@ export function StudioView({
                   </AnimatePresence>
                 </div>
               )}
-
-              {/* Sub-Card 3: Clean AI Shorts Island */}
-              <div className="studio-island shrink-0 p-4 space-y-3.5">
-                <div className="flex items-center gap-2">
-                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
-                    <Sparkles className="h-3.5 w-3.5" />
-                  </div>
-                  <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    {dict.studio.step2.aiCardTitle}
-                  </h3>
-                </div>
-
-                {/* Format Segmented Toggle */}
-                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-elevated)] p-0.5">
-                  {(
-                    [
-                      ["shorts", dict.format.shorts],
-                      ["long", dict.format.long]
-                    ] as const
-                  ).map(([fmt, label]) => (
-                    <button
-                      key={fmt}
-                      type="button"
-                      onClick={() => setAiFormat(fmt)}
-                      className={`rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
-                        aiFormat === fmt
-                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-subtle)]"
-                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Target Clips Slider + Number Badge */}
-                <div>
-                  <div className="flex items-center justify-between text-[11.5px]">
-                    <span className="font-medium text-[var(--text-secondary)]">
-                      {dict.studio.step2.targetClipsLabel}
-                    </span>
-                    <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)]">
-                      {aiTargetClips}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1}
-                    max={8}
-                    value={aiTargetClips}
-                    onChange={(e) => setAiTargetClips(Number(e.target.value))}
-                    className="accent-slider mt-2 w-full"
-                  />
-                </div>
-
-                {/* Pace Select */}
-                <div>
-                  <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    {dict.studio.step2.paceLabel}
-                  </span>
-                  <select
-                    value={aiPace}
-                    onChange={(e) => setAiPace(e.target.value as PaceMode)}
-                    className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  >
-                    <option value="fast">{dict.pace.fast}</option>
-                    <option value="balanced">{dict.pace.balanced}</option>
-                    <option value="story">{dict.pace.story}</option>
-                  </select>
-                </div>
-
-                {/* Blueprint Selector */}
-                <div>
-                  <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                    <Layers className="h-3 w-3 text-[var(--text-muted)]" />
-                    {dict.studio.step2.blueprintLabel}
-                  </span>
-                  <select
-                    value={selectedBlueprintId}
-                    onChange={(e) => setSelectedBlueprintId(e.target.value)}
-                    className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  >
-                    <option value="">{dict.studio.step2.blueprintDefault}</option>
-                    {blueprints.map((bp) => (
-                      <option key={bp.id} value={bp.id}>
-                        {bp.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Linked Shorts from Produced Video indicator */}
-                {aiFormat === "shorts" && activeMedia?.role === "produced" && !selectedSegmentId && (
-                  <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                    <Link2 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      {dict.studio.step2.sourceProducedHint.replace(
-                        "{name}",
-                        activeMedia.originalName || activeMedia.filename
-                      )}
-                    </span>
-                  </div>
-                )}
-
-                {project.media.length === 0 && (
-                  <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
-                    {dict.studio.step2.needMediaWarning}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  disabled={busyAction === "ai" || isAiRunning || project.media.length === 0}
-                  onClick={() => {
-                    const sourceProducedId =
-                      aiFormat === "shorts" && activeMedia?.role === "produced" && !selectedSegmentId
-                        ? activeMedia.id
-                        : null;
-                    void onGenerateAi({
-                      format: aiFormat,
-                      targetClips: aiTargetClips,
-                      pace: aiPace,
-                      blueprintId: selectedBlueprintId || null,
-                      sourceMediaId: sourceProducedId
-                    });
-                  }}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
-                >
-                  {isAiRunning ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  )}
-                  {isAiRunning ? dict.studio.step2.generating : dict.studio.step2.generateButton}
-                </button>
-              </div>
             </aside>
 
             {/* BOTTOM FLOATING TIMELINE ISLAND (VIDEO 1 Filmstrip + AUDIO 1 Waveform + Crimson Playhead) */}
@@ -1950,7 +2029,7 @@ export function StudioView({
                       setPkgDirty(true);
                     }}
                     placeholder={dict.studio.step3.videoTitlePlaceholder}
-                    className={`w-full rounded-xl border bg-[var(--bg-elevated)]/60 px-3.5 py-2.5 text-[13px] focus:outline-none ${
+                    className={`w-full rounded-xl border bg-[var(--bg-elevated)]/60 px-4 py-2.5 text-[16px] font-semibold text-[var(--text-primary)] focus:outline-none ${
                       titleHasAngleBracket
                         ? "border-amber-500/70 focus:border-amber-500"
                         : "border-[var(--border-subtle)] focus:border-[var(--accent)]"
@@ -1963,44 +2042,79 @@ export function StudioView({
                     </p>
                   )}
 
-                  {/* Clickable AI Title Options (swap with previous main title) */}
+                  {/* Spacious Alternative A / B / C / D Title Cards */}
                   {(pkgDraft.titleOptions ?? []).length > 0 && (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                    <div className="space-y-2 pt-1.5">
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
                         <span className="font-semibold text-[var(--text-secondary)]">
                           {dict.studio.step3.titleOptionsLabel}
                         </span>
                         <span>{dict.studio.step3.titleOptionsHint}</span>
                       </div>
-                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-2.5">
                         {pkgDraft.titleOptions.map((option, idx) => {
                           const selected = pkgDraft.title.trim() === option.trim();
+                          const letter = String.fromCharCode(65 + idx);
+                          const promoteTitle = () => {
+                            setPkgDraft((p) => {
+                              const prevMain = p.title.trim();
+                              const nextOptions = [...(p.titleOptions ?? [])];
+                              if (prevMain && prevMain !== option.trim()) {
+                                nextOptions[idx] = prevMain;
+                              }
+                              return { ...p, title: option, titleOptions: nextOptions };
+                            });
+                            setPkgDirty(true);
+                          };
                           return (
-                            <button
+                            <div
                               key={`${idx}-${option}`}
-                              type="button"
-                              onClick={() => {
-                                setPkgDraft((p) => {
-                                  const prevMain = p.title.trim();
-                                  const nextOptions = [...(p.titleOptions ?? [])];
-                                  if (prevMain && prevMain !== option.trim()) {
-                                    nextOptions[idx] = prevMain;
-                                  }
-                                  return { ...p, title: option, titleOptions: nextOptions };
-                                });
-                                setPkgDirty(true);
-                              }}
-                              className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] leading-snug transition-all ${
+                              className={`flex flex-col gap-2.5 rounded-2xl border p-3.5 transition-all sm:flex-row sm:items-center sm:justify-between ${
                                 selected
-                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] shadow-[0_0_0_1px_var(--accent)]"
-                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_0_0_1px_var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 hover:border-[var(--border-strong)]"
                               }`}
                             >
-                              <span className="line-clamp-2 font-medium">{option}</span>
-                              {selected && (
-                                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
-                              )}
-                            </button>
+                              <div className="min-w-0 flex-1 space-y-1">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                                      selected
+                                        ? "bg-[var(--accent)] text-white"
+                                        : "bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)]"
+                                    }`}
+                                  >
+                                    {dict.studio.step3.alternativeLabel} {letter}
+                                  </span>
+                                  <span
+                                    className={`font-mono text-[10.5px] tabular-nums ${
+                                      option.length > 100
+                                        ? "font-semibold text-amber-500"
+                                        : "text-[var(--text-muted)]"
+                                    }`}
+                                  >
+                                    {option.length} / 100
+                                  </span>
+                                </div>
+                                <p className="text-[14px] font-medium leading-snug text-[var(--text-primary)]">
+                                  {option}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={promoteTitle}
+                                className={`flex shrink-0 items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11.5px] font-semibold transition-colors ${
+                                  selected
+                                    ? "bg-[var(--accent)] text-white shadow-sm"
+                                    : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                }`}
+                              >
+                                {selected && <Check className="h-3.5 w-3.5" />}
+                                {selected
+                                  ? dict.studio.step3.activeMainTitle
+                                  : dict.studio.step3.makeMainTitle}
+                              </button>
+                            </div>
                           );
                         })}
                       </div>

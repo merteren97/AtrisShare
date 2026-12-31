@@ -11,7 +11,10 @@ import { YouTubeHubService, parseIsoDurationSec, buildChannelAnalyticsResponse }
 import { AiEngine } from "../dist/services/local-api/src/v2/ai-engine.js";
 import { WorkspaceManager } from "../dist/services/local-api/src/v2/workspace.js";
 import { parseAntigravityModels, parseOpenCodeModels } from "../dist/services/local-api/src/v2/ai-engine.js";
+import { extractJsonObject } from "../dist/services/local-api/src/v2/ai-cli.js";
 import { resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
+
+process.env.ATRIS_V2_DISABLE_CLI = "1";
 
 function createMemoryVault() {
   const map = new Map();
@@ -1645,7 +1648,7 @@ describe("AtrisShare v2 backend API", () => {
     // Auto-seed starter blueprints first, then generate short blueprint from analytics
     const starterBlueprints = store.listBlueprints(ch.id);
     assert.equal(starterBlueprints.length, 2);
-    const bp = ai.generateBlueprint(ch.id, { kind: "short", goal: "Hızlı ipucu Short" }, hub.getChannelAnalytics(ch.id));
+    const bp = await ai.generateBlueprint(ch.id, { kind: "short", goal: "Hızlı ipucu Short" }, hub.getChannelAnalytics(ch.id));
     assert.equal(bp.targetDurationSec, 36);
     assert.ok(bp.rulesText.toLowerCase().includes("typescript"));
 
@@ -1763,5 +1766,94 @@ describe("AtrisShare v2 backend API", () => {
     assert.ok(ctxBody.analytics);
     assert.equal(ctxBody.blueprints.length, 2);
     assert.equal(ctxBody.project.id, ctxProj.id);
+  });
+
+  it("extracts JSON objects from fenced blocks, bare JSON, and prose responses", () => {
+    assert.deepEqual(
+      extractJsonObject("```json\n{\"name\":\"Test\",\"targetDurationSec\":30}\n```"),
+      { name: "Test", targetDurationSec: 30 }
+    );
+    assert.deepEqual(
+      extractJsonObject("{\"ok\":true,\"nested\":{\"a\":1}}"),
+      { ok: true, nested: { a: 1 } }
+    );
+    assert.deepEqual(
+      extractJsonObject("Here is your blueprint:\n{\"title\":\"Hook {1}\",\"count\":2}\nDone!"),
+      { title: "Hook {1}", count: 2 }
+    );
+    assert.equal(extractJsonObject("no json here"), null);
+    assert.equal(extractJsonObject("{invalid json}"), null);
+  });
+
+  it("generates goal-aware blueprints without unrequested intro/outro and forwards note in ai_generate", async () => {
+    const { dir, origin, token } = await boot();
+
+    const ch = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Klip Kanalı",
+      handle: "klip"
+    })).json();
+
+    // Goal without intro/outro -> must NOT include intro or outro blocks
+    const noOutroRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints/generate`, {
+      kind: "short",
+      goal: "30 sn hızlı taktik kesiti"
+    });
+    assert.equal(noOutroRes.status, 201);
+    const noOutroBp = await noOutroRes.json();
+    assert.equal(noOutroBp.structure.some(b => b.type === "outro"), false);
+    assert.equal(noOutroBp.structure.some(b => b.type === "intro"), false);
+    for (const block of noOutroBp.structure) {
+      assert.ok(block.label.trim().length > 0, "block title/label must be non-empty");
+      assert.ok(block.notes.trim().length > 0, "block instructions/notes must be non-empty");
+    }
+
+    // Goal explicitly requesting intro & outro -> includes both
+    const withBothRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints/generate`, {
+      kind: "video",
+      goal: "10 dk inceleme, kısa intro ve abone CTA outro olsun"
+    });
+    assert.equal(withBothRes.status, 201);
+    const withBothBp = await withBothRes.json();
+    assert.equal(withBothBp.structure.some(b => b.type === "intro"), true);
+    assert.equal(withBothBp.structure.some(b => b.type === "outro"), true);
+    for (const block of withBothBp.structure) {
+      assert.ok(block.label.trim().length > 0);
+      assert.ok(block.notes.trim().length > 0);
+    }
+
+    // ai_generate accepts and forwards optional note
+    const proj = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Not Testi",
+      format: "shorts",
+      channelId: ch.id
+    })).json();
+    const src = join(dir, "note-src.mp4");
+    await writeFile(src, Buffer.from("NOTE_VIDEO_BYTES"));
+    await request(origin, token, "POST", `/api/v2/projects/${proj.id}/media/import-paths`, { paths: [src] });
+
+    const noteText = "İlk 3 saniyede en yüksek enerjili anı kullan";
+    const genRes = await request(origin, token, "POST", `/api/v2/projects/${proj.id}/ai/generate`, {
+      format: "shorts",
+      targetClips: 2,
+      pacing: "fast",
+      language: "tr",
+      note: noteText
+    });
+    assert.equal(genRes.status, 202);
+    const initialJob = await genRes.json();
+    assert.equal(JSON.parse(initialJob.payloadJson).note, noteText);
+
+    let doneJob = null;
+    for (let i = 0; i < 40; i++) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === initialJob.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneJob = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 80));
+    }
+    assert.equal(doneJob?.status, "completed");
+    assert.equal(JSON.parse(doneJob.resultJson).note, noteText);
   });
 });
