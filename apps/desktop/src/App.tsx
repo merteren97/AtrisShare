@@ -44,6 +44,7 @@ import {
   getSettings,
   getYouTubeHub,
   importMediaPaths,
+  installMediaTool,
   installNativeUpdate,
   isTauri,
   listProjects,
@@ -154,6 +155,7 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(0);
   const startupUpdateCheckedRef = useRef(false);
+  const prevToolInstallActiveRef = useRef(false);
 
   const dict = dictionaries[language];
   const resolvedTheme = useMemo(() => resolveTheme(themeMode), [themeMode]);
@@ -221,10 +223,10 @@ export function App() {
     return data;
   }, []);
 
-  const refreshAiProviders = useCallback(async () => {
+  const refreshAiProviders = useCallback(async (refresh = false) => {
     setAiProvidersLoading(true);
     try {
-      const data = await getAiProviders();
+      const data = await getAiProviders(refresh ? { refresh: true } : undefined);
       setAiProviders(data);
       return data;
     } catch {
@@ -453,6 +455,41 @@ export function App() {
 
   // Poll global smart queue (faster while drawer is open or jobs active)
   const activeJobCount = queue.running.length + queue.queued.length;
+  const toolInstallActive = useMemo(
+    () =>
+      queue.running.some((j) => j.type === "tool_install") ||
+      queue.queued.some((j) => j.type === "tool_install"),
+    [queue.running, queue.queued]
+  );
+
+  useEffect(() => {
+    const wasActive = prevToolInstallActiveRef.current;
+    prevToolInstallActiveRef.current = toolInstallActive;
+    if (wasActive && !toolInstallActive && bootState === "ready") {
+      void getSettings()
+        .then((updated) => {
+          setSettings(updated);
+          notify("success", dict.settings.toolInstallDone);
+        })
+        .catch(() => {
+          // ignore
+        });
+    }
+  }, [toolInstallActive, bootState, dict.settings.toolInstallDone, notify]);
+
+  const handleInstallTool = useCallback(
+    async (tool: "ffmpeg" | "whisper" | "all") => {
+      try {
+        await installMediaTool(tool);
+        await refreshQueue();
+        notify("info", dict.settings.toolInstallQueued);
+      } catch (err) {
+        notify("error", err instanceof Error ? err.message : dict.errors.generic);
+      }
+    },
+    [dict.errors.generic, dict.settings.toolInstallQueued, notify, refreshQueue]
+  );
+
   useEffect(() => {
     if (bootState !== "ready") return;
     const intervalMs = queueDrawerOpen || activeJobCount > 0 ? 1200 : 4000;
@@ -1079,7 +1116,9 @@ export function App() {
           left={topbarLeft}
           center={topbarCenter}
           rightExtra={topbarRightExtra}
-          onRefreshAiProviders={() => void refreshAiProviders()}
+          onRefreshAiProviders={((refresh?: boolean) => {
+            void refreshAiProviders(Boolean(refresh));
+          }) as () => void}
           onSelectAiProvider={handleSelectAiProvider}
           onOpenQueue={() => setQueueDrawerOpen(true)}
           onOpenSettings={() => {
@@ -1320,6 +1359,7 @@ export function App() {
           hub={hub}
           updateStatus={updateStatus}
           installingUpdate={installingUpdate}
+          installingTool={toolInstallActive}
           highlightUpdates={settingsHighlightUpdates}
           onClose={() => {
             setSettingsDrawerOpen(false);
@@ -1328,6 +1368,7 @@ export function App() {
           onChangeWorkspace={() => void handleChangeWorkspace()}
           onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
           onOpenOAuthModal={() => setOauthModalOpen(true)}
+          onInstallTool={(tool) => void handleInstallTool(tool)}
           onCheckUpdates={() => void handleCheckUpdates(false)}
           onInstallUpdate={() => void handleInstallUpdate()}
           onPreviewUpdatePopover={() => {

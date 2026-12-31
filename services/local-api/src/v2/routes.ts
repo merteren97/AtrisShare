@@ -11,6 +11,7 @@ import {
   createProjectSchema,
   createRevisionSchema,
   importPathsSchema,
+  installToolSchema,
   packageGenerateRequestSchema,
   publishRequestSchema,
   renderRequestSchema,
@@ -48,7 +49,10 @@ export async function handleV2Route(
   // ---- Settings ----
   if (path === "/api/v2/settings") {
     if (method === "GET") {
-      ctx.sendJson(200, ctx.store.getSettings());
+      ctx.sendJson(200, {
+        ...ctx.store.getSettings(),
+        mediaTools: ctx.workspace.getMediaToolsStatus()
+      });
       return true;
     }
     if (method === "PATCH") {
@@ -59,9 +63,19 @@ export async function handleV2Route(
     throw new WorkspaceError(405, "method_not_allowed");
   }
 
+  // ---- Media Tools 1-Click Install ----
+  if (path === "/api/v2/tools/install" && method === "POST") {
+    const input = installToolSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.startToolInstall(input.tool);
+    ctx.sendJson(202, job);
+    return true;
+  }
+
   // ---- AI Providers & Models ----
   if (path === "/api/v2/ai/providers" && method === "GET") {
-    ctx.sendJson(200, await ctx.aiEngine.discoverProviders());
+    const refreshParam = url.searchParams.get("refresh");
+    const forceRefresh = refreshParam === "1" || refreshParam === "true";
+    ctx.sendJson(200, await ctx.aiEngine.discoverProviders(forceRefresh));
     return true;
   }
 

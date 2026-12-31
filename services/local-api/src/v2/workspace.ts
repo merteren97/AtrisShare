@@ -1,13 +1,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, extname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, extname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { V2Store } from "./store.js";
-import type { ImportMode, ThumbnailOption, V2Media, V2ProjectDetail } from "./types.js";
+import type { ImportMode, MediaToolSource, MediaToolsStatus, ThumbnailOption, V2Media, V2ProjectDetail } from "./types.js";
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_CUSTOM_THUMB_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -51,6 +52,135 @@ export interface ProjectDirs {
   thumbs: string;
 }
 
+export interface ResolvedMediaTool {
+  path: string | null;
+  source: MediaToolSource;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function candidateFilenames(name: "ffmpeg" | "ffprobe" | "whisper"): string[] {
+  const isWin = process.platform === "win32";
+  if (name === "whisper") {
+    return isWin
+      ? ["whisper-cli.exe", "whisper.exe", "main.exe"]
+      : ["whisper-cli", "whisper", "main"];
+  }
+  return [isWin ? `${name}.exe` : name];
+}
+
+function findInDirs(dirs: string[], filenames: string[]): string | null {
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const filename of filenames) {
+      const candidate = join(dir, filename);
+      if (isRegularFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+function findInSubdirsShallow(parentDir: string, matchRe: RegExp, filenames: string[]): string | null {
+  try {
+    if (!existsSync(parentDir)) return null;
+    const entries = readdirSync(parentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !matchRe.test(entry.name)) continue;
+      const pkgDir = join(parentDir, entry.name);
+      const direct = findInDirs([pkgDir, join(pkgDir, "bin"), join(pkgDir, "Release")], filenames);
+      if (direct) return direct;
+      try {
+        const subEntries = readdirSync(pkgDir, { withFileTypes: true });
+        for (const sub of subEntries) {
+          if (!sub.isDirectory()) continue;
+          const subDir = join(pkgDir, sub.name);
+          const nested = findInDirs([subDir, join(subDir, "bin"), join(subDir, "Release")], filenames);
+          if (nested) return nested;
+        }
+      } catch {
+        // Ignore unreadable nested directory
+      }
+    }
+  } catch {
+    // Ignore unreadable parent directory
+  }
+  return null;
+}
+
+export function resolveMediaToolBinary(
+  name: "ffmpeg" | "ffprobe" | "whisper",
+  dataDirectory: string
+): ResolvedMediaTool {
+  const filenames = candidateFilenames(name);
+
+  // 1. Managed tools directory
+  if (dataDirectory) {
+    const managedDirs = name === "whisper"
+      ? [
+          join(dataDirectory, "tools", "whisper"),
+          join(dataDirectory, "tools", "whisper", "Release"),
+          join(dataDirectory, "tools", "whisper", "bin")
+        ]
+      : [
+          join(dataDirectory, "tools", `ffmpeg-b6.1.1-${process.platform}-${process.arch}`)
+        ];
+    const managedMatch = findInDirs(managedDirs, filenames);
+    if (managedMatch) return { path: managedMatch, source: "managed" };
+  }
+
+  // 2. System PATH
+  const rawPath = process.env.PATH ?? process.env.Path ?? "";
+  if (rawPath) {
+    const pathDirs = rawPath.split(delimiter).map(d => d.trim()).filter(Boolean);
+    const pathMatch = findInDirs(pathDirs, filenames);
+    if (pathMatch) return { path: pathMatch, source: "system" };
+  }
+
+  // 3. Common Windows install folders
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local");
+    const userProfile = process.env.USERPROFILE ?? homedir();
+    const programData = process.env.ProgramData ?? "C:\\ProgramData";
+    const commonDirs = [
+      join(localAppData, "Microsoft", "WinGet", "Links"),
+      "C:\\ffmpeg\\bin",
+      join(userProfile, "scoop", "shims"),
+      join(programData, "chocolatey", "bin"),
+      join(userProfile, ".local", "bin")
+    ];
+    const commonMatch = findInDirs(commonDirs, filenames);
+    if (commonMatch) return { path: commonMatch, source: "system" };
+
+    const wingetPackages = join(localAppData, "Microsoft", "WinGet", "Packages");
+    const pkgMatch = name === "whisper"
+      ? findInSubdirsShallow(wingetPackages, /whisper/i, filenames)
+      : findInSubdirsShallow(wingetPackages, /ffmpeg/i, filenames);
+    if (pkgMatch) return { path: pkgMatch, source: "system" };
+  }
+
+  return { path: null, source: null };
+}
+
+export function detectMediaToolsStatus(dataDirectory: string): MediaToolsStatus {
+  const ffmpeg = resolveMediaToolBinary("ffmpeg", dataDirectory);
+  const ffprobe = resolveMediaToolBinary("ffprobe", dataDirectory);
+  const whisper = resolveMediaToolBinary("whisper", dataDirectory);
+  return {
+    ffmpeg: ffmpeg.path,
+    ffprobe: ffprobe.path,
+    whisper: whisper.path,
+    ffmpegSource: ffmpeg.source,
+    ffprobeSource: ffprobe.source,
+    whisperSource: whisper.source
+  };
+}
+
 export class WorkspaceManager {
   private ffprobePath: string | null = null;
   private ffmpegPath: string | null = null;
@@ -60,11 +190,31 @@ export class WorkspaceManager {
     this.ffprobePath = toolPaths.ffprobePath ?? null;
   }
 
+  getDataDirectory(): string {
+    return this.store.getDataDirectory();
+  }
+
+  getMediaToolsStatus(): MediaToolsStatus {
+    return detectMediaToolsStatus(this.store.getDataDirectory());
+  }
+
   getFfmpegBin(): string {
+    if (this.ffmpegPath && isRegularFile(this.ffmpegPath)) return this.ffmpegPath;
+    const resolved = resolveMediaToolBinary("ffmpeg", this.store.getDataDirectory());
+    if (resolved.path) {
+      this.ffmpegPath = resolved.path;
+      return resolved.path;
+    }
     return this.ffmpegPath || "ffmpeg";
   }
 
   getFfprobeBin(): string {
+    if (this.ffprobePath && isRegularFile(this.ffprobePath)) return this.ffprobePath;
+    const resolved = resolveMediaToolBinary("ffprobe", this.store.getDataDirectory());
+    if (resolved.path) {
+      this.ffprobePath = resolved.path;
+      return resolved.path;
+    }
     return this.ffprobePath || "ffprobe";
   }
 

@@ -80,6 +80,9 @@ export interface AppSettings {
     whisperAvailable?: boolean;
     ffmpegPath?: string | null;
     ffprobePath?: string | null;
+    ffmpegSource?: "managed" | "system" | null;
+    ffprobeSource?: "managed" | "system" | null;
+    whisperSource?: "managed" | "system" | null;
   };
 }
 
@@ -188,7 +191,7 @@ export interface ExportItem {
 export interface JobItem {
   id: string;
   projectId: string;
-  type: "ai_generate" | "render" | "publish" | "channel_check" | "revise" | "package_ai" | string;
+  type: "ai_generate" | "render" | "publish" | "channel_check" | "revise" | "package_ai" | "tool_install" | string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   stage: string;
   progress: number;

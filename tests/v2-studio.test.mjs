@@ -8,6 +8,8 @@ import { startApi } from "../dist/services/local-api/src/server.js";
 import { V2Store } from "../dist/services/local-api/src/v2/store.js";
 import { SmartJobQueue } from "../dist/services/local-api/src/v2/queue.js";
 import { YouTubeHubService } from "../dist/services/local-api/src/v2/youtube-hub.js";
+import { parseAntigravityModels, parseOpenCodeModels } from "../dist/services/local-api/src/v2/ai-engine.js";
+import { resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
 
 function createMemoryVault() {
   const map = new Map();
@@ -1136,5 +1138,86 @@ describe("AtrisShare v2 backend API", () => {
       assert.equal(jpegBytes[1], 0xd8);
       assert.equal(jpegBytes[2], 0xff);
     }
+  });
+
+  it("parses AGY and OpenCode CLI model lists cleanly", () => {
+    const agySample = [
+      "Fetching available models...",
+      "gemini-4-neon-medium\tGemini Neon (Medium)",
+      "gemini-helium-medium\tGemini Helium (Medium)",
+      "gemini-4-neon-medium\tGemini Neon (Medium) Duplicate",
+      "claude-opus-5-5-high  Claude Opus 5.5 (High)",
+      "# comment line",
+      ""
+    ].join("\n");
+    const agyParsed = parseAntigravityModels(agySample);
+    assert.deepEqual(agyParsed, [
+      { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+      { id: "gemini-helium-medium", label: "Gemini Helium (Medium)" },
+      { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" }
+    ]);
+
+    const ocSample = [
+      "Fetching models...",
+      "google/gemini-4-neon",
+      "openai/gpt-6.3-astra",
+      "google/gemini-4-neon",
+      "opencode/big-pickle"
+    ].join("\n");
+    const ocParsed = parseOpenCodeModels(ocSample);
+    assert.deepEqual(ocParsed, [
+      { id: "google/gemini-4-neon", label: "google/gemini-4-neon" },
+      { id: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra" },
+      { id: "opencode/big-pickle", label: "opencode/big-pickle" }
+    ]);
+  });
+
+  it("supports GET /api/v2/ai/providers?refresh=1 and returns mediaTools in GET /api/v2/settings", async () => {
+    const { dir, origin, token } = await boot();
+
+    const settingsRes = await request(origin, token, "GET", "/api/v2/settings");
+    assert.equal(settingsRes.status, 200);
+    const settings = await settingsRes.json();
+    assert.ok(settings.mediaTools && typeof settings.mediaTools === "object");
+    assert.ok("ffmpeg" in settings.mediaTools);
+    assert.ok("ffprobe" in settings.mediaTools);
+    assert.ok("whisper" in settings.mediaTools);
+    assert.ok([null, "managed", "system"].includes(settings.mediaTools.ffmpegSource));
+    assert.ok([null, "managed", "system"].includes(settings.mediaTools.ffprobeSource));
+    assert.ok([null, "managed", "system"].includes(settings.mediaTools.whisperSource));
+
+    // resolveMediaToolBinary returns null/null for missing tool in empty dir
+    const missing = resolveMediaToolBinary("whisper", dir);
+    assert.ok(missing && ("path" in missing) && ("source" in missing));
+
+    const providersRes = await request(origin, token, "GET", "/api/v2/ai/providers?refresh=1");
+    assert.equal(providersRes.status, 200);
+    const providers = await providersRes.json();
+    assert.ok(Array.isArray(providers.providers));
+    const ids = providers.providers.map(p => p.id);
+    assert.ok(ids.includes("agy"));
+    assert.ok(ids.includes("codex"));
+    assert.ok(ids.includes("opencode"));
+    const agy = providers.providers.find(p => p.id === "agy");
+    if (agy?.available) {
+      assert.ok(agy.models.length > 0, "available AGY CLI should expose models");
+    }
+  });
+
+  it("validates POST /api/v2/tools/install and enqueues tool_install job in SmartJobQueue", async () => {
+    const { origin, token } = await boot();
+
+    const badRes = await request(origin, token, "POST", "/api/v2/tools/install", { tool: "invalid_tool" });
+    assert.equal(badRes.status, 400);
+
+    const extraFieldRes = await request(origin, token, "POST", "/api/v2/tools/install", { tool: "ffmpeg", url: "https://example.com" });
+    assert.equal(extraFieldRes.status, 400);
+
+    const okRes = await request(origin, token, "POST", "/api/v2/tools/install", { tool: "ffmpeg" });
+    assert.equal(okRes.status, 202);
+    const job = await okRes.json();
+    assert.equal(job.kind, "tool_install");
+    assert.equal(job.resourceClass, "light");
+    assert.equal(job.conflictKey, "tools:install");
   });
 });

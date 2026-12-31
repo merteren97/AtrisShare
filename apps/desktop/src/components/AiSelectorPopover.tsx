@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
-import { Check, ChevronDown, RefreshCw, Sparkles } from "lucide-react";
+import { Check, ChevronDown, RefreshCw, Search, Sparkles } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
 import type { AiProviderId, AiProviderInfo, AiProvidersResponse } from "../lib/types.ts";
 
@@ -10,7 +10,7 @@ interface AiSelectorPopoverProps {
   activeProvider: string;
   activeModel: string | null;
   loading?: boolean;
-  onRefresh: () => void;
+  onRefresh: (refresh?: boolean) => void;
   onSelect: (provider: AiProviderId, model: string | null) => void;
 }
 
@@ -44,6 +44,8 @@ export function AiSelectorPopover({
   onSelect
 }: AiSelectorPopoverProps) {
   const [open, setOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [customModelId, setCustomModelId] = useState("");
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const providers = useMemo(
@@ -55,6 +57,31 @@ export function AiSelectorPopover({
   const currentProvider =
     providers.find((p) => p.id === currentProviderId) ?? providers[0] ?? FALLBACK_PROVIDERS[0]!;
   const currentModel = activeModel ?? providersData?.activeModel ?? null;
+
+  useEffect(() => {
+    setSearchQuery("");
+    setCustomModelId("");
+  }, [currentProvider.id, open]);
+
+  const filteredModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return currentProvider.models;
+    return currentProvider.models.filter(
+      (m) => m.id.toLowerCase().includes(q) || (m.label && m.label.toLowerCase().includes(q))
+    );
+  }, [currentProvider.models, searchQuery]);
+
+  const showModelSection =
+    currentProvider.models.length > 0 ||
+    (currentProvider.id !== "auto" && currentProvider.id !== "local");
+
+  const handleApplyCustomModel = () => {
+    const trimmed = customModelId.trim();
+    if (!trimmed) return;
+    onSelect(currentProvider.id, trimmed);
+    setCustomModelId("");
+    setOpen(false);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -130,7 +157,7 @@ export function AiSelectorPopover({
               </div>
               <button
                 type="button"
-                onClick={onRefresh}
+                onClick={() => onRefresh(true)}
                 disabled={loading}
                 title={dict.aiSelector.refresh}
                 aria-label={dict.aiSelector.refresh}
@@ -193,13 +220,27 @@ export function AiSelectorPopover({
               })}
             </div>
 
-            {/* Models list for active provider */}
-            {currentProvider.models.length > 0 && (
+            {/* Models list & custom model ID for active provider */}
+            {showModelSection && (
               <div className="border-t border-[var(--border-subtle)] p-2">
                 <div className="px-1.5 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                   {dict.aiSelector.modelsLabel}
                 </div>
-                <div className="max-h-[176px] space-y-0.5 overflow-y-auto pr-0.5">
+
+                {currentProvider.models.length > 6 && (
+                  <div className="relative mb-1.5">
+                    <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder={dict.aiSelector.searchPlaceholder}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-1.5 pl-6.5 pr-2 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="max-h-[220px] space-y-0.5 overflow-y-auto thin-scroll pr-0.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -223,7 +264,7 @@ export function AiSelectorPopover({
                     {currentModel === null && <Check className="h-3.5 w-3.5 shrink-0" />}
                   </button>
 
-                  {currentProvider.models.map((m) => {
+                  {filteredModels.map((m) => {
                     const selected = currentModel === m.id;
                     return (
                       <button
@@ -244,6 +285,43 @@ export function AiSelectorPopover({
                       </button>
                     );
                   })}
+
+                  {searchQuery.trim() && filteredModels.length === 0 && (
+                    <p className="px-2.5 py-2 text-[11px] text-[var(--text-muted)]">
+                      {dict.aiSelector.noSearchMatch}
+                    </p>
+                  )}
+
+                  {!searchQuery.trim() && currentProvider.models.length === 0 && (
+                    <p className="px-2.5 py-1.5 text-[10.5px] text-[var(--text-muted)]">
+                      {dict.aiSelector.emptyModels}
+                    </p>
+                  )}
+                </div>
+
+                {/* Compact custom model ID input */}
+                <div className="mt-2 flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2">
+                  <input
+                    type="text"
+                    value={customModelId}
+                    onChange={(e) => setCustomModelId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleApplyCustomModel();
+                      }
+                    }}
+                    placeholder={dict.aiSelector.customModelPlaceholder}
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)] placeholder:font-sans placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!customModelId.trim()}
+                    onClick={handleApplyCustomModel}
+                    className="shrink-0 rounded-lg bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    {dict.aiSelector.applyCustomModel}
+                  </button>
                 </div>
               </div>
             )}

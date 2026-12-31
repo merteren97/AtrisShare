@@ -36,6 +36,23 @@ export const revisionPresetSchema = z.enum([
 export type RevisionTargetType = z.infer<typeof revisionTargetTypeSchema>;
 export type RevisionPreset = z.infer<typeof revisionPresetSchema>;
 
+export type MediaToolSource = "managed" | "system" | null;
+
+export interface MediaToolsStatus {
+  ffmpeg: string | null;
+  ffprobe: string | null;
+  whisper: string | null;
+  ffmpegSource: MediaToolSource;
+  ffprobeSource: MediaToolSource;
+  whisperSource: MediaToolSource;
+}
+
+export const installToolSchema = z.object({
+  tool: z.enum(["ffmpeg", "whisper", "all"])
+}).strict();
+
+export type InstallToolTarget = z.infer<typeof installToolSchema>["tool"];
+
 export interface V2Settings {
   workspaceRoot: string;
   importMode: ImportMode;
@@ -253,7 +270,7 @@ export interface V2Export {
   createdAt: string;
 }
 
-export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "probe" | "revise" | "package_ai";
+export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "probe" | "revise" | "package_ai" | "tool_install";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ResourceClass = "heavy" | "light";
 export type QueueReason = "project_conflict" | "resource_limit" | null;

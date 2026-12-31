@@ -699,8 +699,22 @@ export async function publishProjectExports(
 }
 
 /* ── AI Providers & Revisions API ── */
-export async function getAiProviders(): Promise<AiProvidersResponse> {
-  return apiRequest<AiProvidersResponse>("/api/v2/ai/providers");
+export async function getAiProviders(options?: {
+  refresh?: boolean;
+}): Promise<AiProvidersResponse> {
+  const query = options?.refresh ? "?refresh=1" : "";
+  return apiRequest<AiProvidersResponse>(`/api/v2/ai/providers${query}`);
+}
+
+export async function installMediaTool(
+  tool: "ffmpeg" | "whisper" | "all"
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>("/api/v2/tools/install", {
+    method: "POST",
+    body: JSON.stringify({ tool })
+  });
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
 }
 
 export async function createRevision(

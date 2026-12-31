@@ -37,6 +37,10 @@ export interface Dictionary {
     autoLabel: string;
     localLabel: string;
     emptyModels: string;
+    searchPlaceholder: string;
+    noSearchMatch: string;
+    customModelPlaceholder: string;
+    applyCustomModel: string;
     saved: string;
   };
   titlebar: {
@@ -220,6 +224,7 @@ export interface Dictionary {
       channel_check: string;
       revise: string;
       package_ai: string;
+      tool_install: string;
     };
   };
   studio: {
@@ -423,6 +428,13 @@ export interface Dictionary {
     };
     available: string;
     notFound: string;
+    installedSystem: string;
+    installedManaged: string;
+    installTool: string;
+    installMissingTools: string;
+    installingTool: string;
+    toolInstallQueued: string;
+    toolInstallDone: string;
     advancedSection: string;
     advancedHint: string;
     aiProviderLabel: string;
@@ -503,6 +515,10 @@ const tr: Dictionary = {
     autoLabel: "Otomatik",
     localLabel: "Yerel Motor",
     emptyModels: "Ek model bulunamadı; varsayılan kullanılır.",
+    searchPlaceholder: "Model ara...",
+    noSearchMatch: "Eşleşen model bulunamadı.",
+    customModelPlaceholder: "Özel model ID...",
+    applyCustomModel: "Uygula",
     saved: "AI seçimi güncellendi."
   },
   titlebar: {
@@ -685,7 +701,8 @@ const tr: Dictionary = {
       publish: "YouTube Yayın",
       channel_check: "Kanal Kontrol",
       revise: "Yeni Versiyon",
-      package_ai: "AI Paket"
+      package_ai: "AI Paket",
+      tool_install: "Araç Kurulumu"
     }
   },
   studio: {
@@ -889,6 +906,13 @@ const tr: Dictionary = {
     },
     available: "Hazır",
     notFound: "Bulunamadı",
+    installedSystem: "Kurulu (Sistem)",
+    installedManaged: "Kurulu (Yönetilen)",
+    installTool: "Kur",
+    installMissingTools: "Eksikleri Kur",
+    installingTool: "Kuruluyor...",
+    toolInstallQueued: "Araç kurulumu kuyruğa alındı.",
+    toolInstallDone: "Medya araçları güncellendi.",
     advancedSection: "Gelişmiş AI Sağlayıcı",
     advancedHint: "Varsayılan: Otomatik (CLI / Yerel Motor)",
     aiProviderLabel: "Tercih Edilen Sağlayıcı",
@@ -969,6 +993,10 @@ const en: Dictionary = {
     autoLabel: "Auto",
     localLabel: "Local Engine",
     emptyModels: "No extra models detected; default will be used.",
+    searchPlaceholder: "Search models...",
+    noSearchMatch: "No matching models found.",
+    customModelPlaceholder: "Custom model ID...",
+    applyCustomModel: "Apply",
     saved: "AI selection updated."
   },
   titlebar: {
@@ -1151,7 +1179,8 @@ const en: Dictionary = {
       publish: "YouTube Publish",
       channel_check: "Channel Check",
       revise: "New Version",
-      package_ai: "AI Package"
+      package_ai: "AI Package",
+      tool_install: "Tool Install"
     }
   },
   studio: {
@@ -1355,6 +1384,13 @@ const en: Dictionary = {
     },
     available: "Ready",
     notFound: "Not found",
+    installedSystem: "Installed (System)",
+    installedManaged: "Installed (Managed)",
+    installTool: "Install",
+    installMissingTools: "Install Missing",
+    installingTool: "Installing...",
+    toolInstallQueued: "Tool installation queued.",
+    toolInstallDone: "Media tools updated.",
     advancedSection: "Advanced AI Provider",
     advancedHint: "Default: Auto (CLI / Local Engine)",
     aiProviderLabel: "Preferred Provider",

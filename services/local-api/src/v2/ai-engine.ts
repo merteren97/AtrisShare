@@ -1,9 +1,13 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import { mkdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
+import { ManagedMediaTools } from "../managed-media-tools.js";
 import { getQueueForStore, type JobExecutionContext, type SmartJobQueue } from "./queue.js";
 import type { V2Store } from "./store.js";
 import type {
@@ -13,6 +17,7 @@ import type {
   AiProvidersResponse,
   AspectRatio,
   AudioProfile,
+  InstallToolTarget,
   Language,
   Pacing,
   PackageGenerateTarget,
@@ -26,7 +31,7 @@ import type {
   V2Segment,
   YouTubePackage
 } from "./types.js";
-import type { WorkspaceManager } from "./workspace.js";
+import { resolveMediaToolBinary, type WorkspaceManager } from "./workspace.js";
 
 /** Internal background skill registry — never exposed as editable prompts/files in foreground UI. */
 interface InternalSkill {
@@ -372,14 +377,170 @@ function pushUniqueModel(list: AiModelOption[], id: string | null, label?: strin
   list.push({ id, label: label && label.trim().length > 0 ? label.trim() : id });
 }
 
-async function readAgyModels(): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
+const CLI_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const CLI_MODELS_TIMEOUT_MS = 5_000;
+const CLI_MODELS_MAX_BYTES = 1024 * 1024;
+const SLUG_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+
+interface CliModelsCacheEntry {
+  output: string | null;
+  expiresAt: number;
+}
+
+const cliModelsCache = new Map<string, CliModelsCacheEntry>();
+
+export function parseAntigravityModels(output: string): AiModelOption[] {
+  const models: AiModelOption[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.endsWith("...") || /^fetching\b/i.test(line)) {
+      continue;
+    }
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      const id = line.slice(0, tabIdx).trim();
+      const label = line.slice(tabIdx + 1).trim();
+      if (id && SLUG_TOKEN_RE.test(id)) {
+        pushUniqueModel(models, id, label || id);
+      }
+      continue;
+    }
+    const parts = line.split(/\s{2,}/);
+    if (parts.length >= 2) {
+      const id = (parts[0] ?? "").trim();
+      const label = parts.slice(1).join(" ").trim();
+      if (id && SLUG_TOKEN_RE.test(id)) {
+        pushUniqueModel(models, id, label || id);
+      }
+      continue;
+    }
+    if (SLUG_TOKEN_RE.test(line)) {
+      pushUniqueModel(models, line, line);
+    }
+  }
+  return models;
+}
+
+export function parseOpenCodeModels(output: string): AiModelOption[] {
+  const models: AiModelOption[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.endsWith("...") || /^fetching\b/i.test(line)) {
+      continue;
+    }
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      const id = line.slice(0, tabIdx).trim();
+      const label = line.slice(tabIdx + 1).trim();
+      if (id && SLUG_TOKEN_RE.test(id)) {
+        pushUniqueModel(models, id, label || id);
+      }
+      continue;
+    }
+    const parts = line.split(/\s{2,}/);
+    if (parts.length >= 2) {
+      const id = (parts[0] ?? "").trim();
+      const label = parts.slice(1).join(" ").trim();
+      if (id && SLUG_TOKEN_RE.test(id)) {
+        pushUniqueModel(models, id, label || id);
+      }
+      continue;
+    }
+    if (SLUG_TOKEN_RE.test(line)) {
+      pushUniqueModel(models, line, line);
+    }
+  }
+  return models;
+}
+
+export async function discoverCliModels(
+  bin: string,
+  args: string[],
+  forceRefresh = false
+): Promise<string | null> {
+  const cacheKey = `${bin}\0${args.join("\0")}`;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = cliModelsCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.output;
+    }
+  }
+
+  const output = await new Promise<string | null>(resolveOutput => {
+    const command = process.platform === "win32" ? "cmd.exe" : bin;
+    const commandArgs = process.platform === "win32" ? ["/c", bin, ...args] : args;
+    let child;
+    try {
+      child = spawn(command, commandArgs, {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+    } catch {
+      resolveOutput(null);
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveOutput(value);
+    };
+
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      finish(null);
+    }, CLI_MODELS_TIMEOUT_MS);
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (totalBytes >= CLI_MODELS_MAX_BYTES) return;
+      const remaining = CLI_MODELS_MAX_BYTES - totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      chunks.push(slice);
+      totalBytes += slice.length;
+    });
+    child.on("error", () => finish(null));
+    child.on("close", code => {
+      if (code !== 0) {
+        finish(null);
+        return;
+      }
+      finish(Buffer.concat(chunks).toString("utf8"));
+    });
+  });
+
+  cliModelsCache.set(cacheKey, {
+    output,
+    expiresAt: now + CLI_MODELS_CACHE_TTL_MS
+  });
+  return output;
+}
+
+async function readAgyModels(
+  available: boolean,
+  forceRefresh = false
+): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
   const settingsPath = join(homedir(), ".gemini", "antigravity-cli", "settings.json");
   const json = await readJsonSafe(settingsPath, 128 * 1024);
   const models: AiModelOption[] = [];
   const defaultModel = json
     ? (asNonEmptyString(json.model) ?? asNonEmptyString(json.defaultModel) ?? asNonEmptyString(json.selectedModel))
     : null;
-  pushUniqueModel(models, defaultModel);
+  if (available) {
+    const raw = await discoverCliModels("agy", ["models"], forceRefresh);
+    if (raw) {
+      for (const option of parseAntigravityModels(raw)) {
+        pushUniqueModel(models, option.id, option.label);
+      }
+    }
+  }
+  if (defaultModel && !models.some(m => m.id === defaultModel)) {
+    models.unshift({ id: defaultModel, label: defaultModel });
+  }
   return { defaultModel, models };
 }
 
@@ -397,7 +558,7 @@ async function readCodexModels(): Promise<{ defaultModel: string | null; models:
   const cacheJson = await readJsonSafe(join(codexDir, "models_cache.json"), 512 * 1024);
   const rawList = Array.isArray(cacheJson?.models) ? cacheJson.models : [];
   for (const entry of rawList) {
-    if (models.length >= 40) break;
+    if (models.length >= 80) break;
     if (!entry || typeof entry !== "object") continue;
     const obj = entry as Record<string, unknown>;
     if (obj.visibility === "hidden" || obj.visible === false) continue;
@@ -408,24 +569,39 @@ async function readCodexModels(): Promise<{ defaultModel: string | null; models:
   return { defaultModel, models };
 }
 
-async function readOpenCodeModels(): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
+async function readOpenCodeModels(
+  available: boolean,
+  forceRefresh = false
+): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
   const configPath = join(homedir(), ".config", "opencode", "opencode.json");
   const json = await readJsonSafe(configPath, 128 * 1024);
   const models: AiModelOption[] = [];
   const defaultModel = json ? asNonEmptyString(json.model) : null;
-  pushUniqueModel(models, defaultModel);
+  if (available) {
+    const raw = await discoverCliModels("opencode", ["models"], forceRefresh);
+    if (raw) {
+      for (const option of parseOpenCodeModels(raw)) {
+        pushUniqueModel(models, option.id, option.label);
+      }
+    }
+  }
+  if (defaultModel && !models.some(m => m.id === defaultModel)) {
+    models.unshift({ id: defaultModel, label: defaultModel });
+  }
   return { defaultModel, models };
 }
 
 export async function discoverAiProviders(
   activeProvider: AiProvider,
-  activeModel: string | null
+  activeModel: string | null,
+  options: { forceRefresh?: boolean } = {}
 ): Promise<AiProvidersResponse> {
-  const [detected, agyInfo, codexInfo, opencodeInfo] = await Promise.all([
-    detectLocalAiClis(),
-    readAgyModels(),
+  const forceRefresh = Boolean(options.forceRefresh);
+  const detected = await detectLocalAiClis();
+  const [agyInfo, codexInfo, opencodeInfo] = await Promise.all([
+    readAgyModels(detected.includes("agy"), forceRefresh),
     readCodexModels(),
-    readOpenCodeModels()
+    readOpenCodeModels(detected.includes("opencode"), forceRefresh)
   ]);
 
   const providers: AiProviderInfo[] = [
@@ -758,11 +934,227 @@ export class AiEngine {
       const projectId = job.projectId;
       return (ctx) => this.runPackageAiJob(ctx, projectId, payload);
     });
+    this.queue.registerRetryFactory("tool_install", (job) => {
+      if (!job.payloadJson) return null;
+      const payload = JSON.parse(job.payloadJson) as {
+        tool: InstallToolTarget;
+        language: Language;
+      };
+      return (ctx) => this.runToolInstallJob(ctx, payload.tool, payload.language);
+    });
   }
 
-  async discoverProviders(): Promise<AiProvidersResponse> {
+  async discoverProviders(forceRefresh = false): Promise<AiProvidersResponse> {
     const settings = this.store.getSettings();
-    return discoverAiProviders(settings.aiProvider, settings.aiModel);
+    return discoverAiProviders(settings.aiProvider, settings.aiModel, { forceRefresh });
+  }
+
+  startToolInstall(tool: InstallToolTarget): V2Job {
+    const language = this.store.getSettings().language;
+    const label = tool === "all"
+      ? (language === "tr" ? "Medya araçları kuruluyor" : "Installing media tools")
+      : (language === "tr" ? `${tool} kuruluyor` : `Installing ${tool}`);
+
+    return this.queue.enqueue(
+      {
+        projectId: null,
+        projectTitle: null,
+        channelId: null,
+        kind: "tool_install",
+        resourceClass: "light",
+        conflictKey: "tools:install",
+        progress: 5,
+        stage: label,
+        message: tool,
+        payloadJson: JSON.stringify({ tool, language })
+      },
+      (ctx) => this.runToolInstallJob(ctx, tool, language)
+    );
+  }
+
+  private runCommandAsync(command: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<number> {
+    return new Promise(resolveCode => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(command, args, { windowsHide: true, stdio: "ignore" });
+      } catch {
+        resolveCode(-1);
+        return;
+      }
+      this.activeChildren.add(child);
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        this.activeChildren.delete(child);
+      };
+      const onAbort = () => {
+        try { child.kill(); } catch { /* ignore */ }
+        cleanup();
+        resolveCode(-1);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        cleanup();
+        resolveCode(-1);
+      }, timeoutMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      child.on("error", () => {
+        cleanup();
+        resolveCode(-1);
+      });
+      child.on("close", code => {
+        cleanup();
+        resolveCode(code ?? -1);
+      });
+    });
+  }
+
+  private async installWhisperBinary(dataDirectory: string, signal: AbortSignal): Promise<string | null> {
+    const existing = resolveMediaToolBinary("whisper", dataDirectory);
+    if (existing.path) return existing.path;
+
+    const whisperDir = join(dataDirectory, "tools", "whisper");
+    await mkdir(whisperDir, { recursive: true, mode: 0o700 });
+
+    if (process.platform === "win32" && process.arch === "x64") {
+      // Try downloading whisper-bin-x64.zip from ggml-org/whisper.cpp latest release
+      const zipPath = join(whisperDir, `whisper-bin-x64-${randomUUID().slice(0, 8)}.zip`);
+      try {
+        const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+        const relRes = await fetch("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", {
+          signal: reqSignal,
+          headers: { "Accept": "application/vnd.github+json", "User-Agent": "AtrisShare" }
+        });
+        if (relRes.ok) {
+          const relJson = await relRes.json() as { assets?: Array<{ name?: string; browser_download_url?: string }> };
+          const asset = relJson.assets?.find(a =>
+            typeof a.name === "string" &&
+            typeof a.browser_download_url === "string" &&
+            /whisper-bin-x64\.zip$/i.test(a.name)
+          );
+          if (asset?.browser_download_url) {
+            const dlSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
+            const dlRes = await fetch(asset.browser_download_url, { signal: dlSignal });
+            if (dlRes.ok && dlRes.body) {
+              const out = createWriteStream(zipPath, { flags: "wx", mode: 0o600 });
+              const input = Readable.fromWeb(dlRes.body as import("node:stream/web").ReadableStream);
+              await pipeline(input, out, { signal: dlSignal });
+              const expandCode = await this.runCommandAsync(
+                "powershell.exe",
+                [
+                  "-NoProfile",
+                  "-NonInteractive",
+                  "-Command",
+                  `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${whisperDir.replace(/'/g, "''")}' -Force`
+                ],
+                60_000,
+                signal
+              );
+              if (expandCode === 0) {
+                const afterZip = resolveMediaToolBinary("whisper", dataDirectory);
+                if (afterZip.path) return afterZip.path;
+              }
+            }
+          }
+        }
+      } catch {
+        // Fall through to winget fallback
+      } finally {
+        await rm(zipPath, { force: true }).catch(() => undefined);
+      }
+
+      // Fallback: winget
+      if (!signal.aborted) {
+        const wingetCode = await this.runCommandAsync(
+          "winget",
+          ["install", "--id", "ggml-org.whisper-cpp", "-e", "--accept-source-agreements", "--accept-package-agreements"],
+          180_000,
+          signal
+        );
+        if (wingetCode === 0) {
+          const afterWinget = resolveMediaToolBinary("whisper", dataDirectory);
+          if (afterWinget.path) return afterWinget.path;
+        }
+      }
+    }
+
+    return resolveMediaToolBinary("whisper", dataDirectory).path;
+  }
+
+  private async runToolInstallJob(
+    ctx: JobExecutionContext,
+    tool: InstallToolTarget,
+    language: Language
+  ): Promise<void> {
+    const dataDirectory = this.workspace.getDataDirectory();
+    const errors: string[] = [];
+
+    try {
+      if (tool === "ffmpeg" || tool === "all") {
+        const existingFf = resolveMediaToolBinary("ffmpeg", dataDirectory);
+        const existingFp = resolveMediaToolBinary("ffprobe", dataDirectory);
+        if (!existingFf.path || !existingFp.path) {
+          ctx.update({
+            progress: 20,
+            stage: language === "tr" ? "FFmpeg indiriliyor ve doğrulanıyor" : "Downloading & verifying FFmpeg"
+          });
+          const manager = new ManagedMediaTools(dataDirectory);
+          try {
+            await manager.initialize({});
+            await manager.retry();
+          } finally {
+            await manager.close();
+          }
+          const checkFf = resolveMediaToolBinary("ffmpeg", dataDirectory);
+          const checkFp = resolveMediaToolBinary("ffprobe", dataDirectory);
+          if (!checkFf.path || !checkFp.path) {
+            errors.push("ffmpeg_install_failed");
+          }
+        }
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+
+      if (tool === "whisper" || tool === "all") {
+        const existingWhisper = resolveMediaToolBinary("whisper", dataDirectory);
+        if (!existingWhisper.path) {
+          ctx.update({
+            progress: 65,
+            stage: language === "tr" ? "Whisper kuruluyor" : "Installing Whisper"
+          });
+          const installed = await this.installWhisperBinary(dataDirectory, ctx.signal);
+          if (!installed) {
+            errors.push("whisper_install_unavailable");
+          }
+        }
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+
+      const mediaTools = this.workspace.getMediaToolsStatus();
+      if (errors.length > 0) {
+        ctx.fail({
+          stage: language === "tr" ? "Kurulum tamamlanamadı" : "Install failed",
+          error: errors.join(","),
+          message: language === "tr"
+            ? "İnternet bağlantısı veya paket kaynağı kullanılamıyor. Araçları elle kurup tekrar deneyin."
+            : "Network or package source unavailable. Check connectivity or install the tools manually."
+        });
+        return;
+      }
+
+      ctx.complete({
+        stage: language === "tr" ? "Araçlar hazır" : "Tools ready",
+        message: tool,
+        resultJson: JSON.stringify({ tool, mediaTools })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      ctx.fail({
+        stage: language === "tr" ? "Kurulum hatası" : "Install error",
+        error: err instanceof Error ? err.message : "tool_install_failed"
+      });
+    }
   }
 
   private sleep(ms: number, signal?: AbortSignal): Promise<void> {

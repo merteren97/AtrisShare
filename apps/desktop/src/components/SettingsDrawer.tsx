@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Download,
   FolderOpen,
   KeyRound,
   Loader2,
@@ -48,11 +49,13 @@ interface SettingsDrawerProps {
   hub: YouTubeHubState | null;
   updateStatus: UpdateStatus;
   installingUpdate?: boolean;
+  installingTool?: boolean;
   highlightUpdates?: boolean;
   onClose: () => void;
   onChangeWorkspace: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenOAuthModal: () => void;
+  onInstallTool: (tool: "ffmpeg" | "whisper" | "all") => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onPreviewUpdatePopover?: () => void;
@@ -65,11 +68,13 @@ export function SettingsDrawer({
   hub,
   updateStatus,
   installingUpdate = false,
+  installingTool = false,
   highlightUpdates = false,
   onClose,
   onChangeWorkspace,
   onUpdateSettings,
   onOpenOAuthModal,
+  onInstallTool,
   onCheckUpdates,
   onInstallUpdate,
   onPreviewUpdatePopover
@@ -380,36 +385,121 @@ export function SettingsDrawer({
 
               {/* Media Engine Status */}
               <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
-                <div className="flex items-center gap-2">
-                  <Cpu className="h-4 w-4 text-[var(--accent)]" />
-                  <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                    {dict.settings.mediaEngineSection}
-                  </h3>
-                </div>
-                <div className="mt-2.5 space-y-1.5">
-                  {(
-                    [
-                      ["FFmpeg", tools?.ffmpegAvailable],
-                      ["FFprobe", tools?.ffprobeAvailable],
-                      ["Whisper", tools?.whisperAvailable]
-                    ] as Array<[string, boolean | undefined]>
-                  ).map(([name, ok]) => (
-                    <div
-                      key={name}
-                      className="flex items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
-                    >
-                      <span className="text-[12px] font-medium text-[var(--text-primary)]">{name}</span>
-                      <span
-                        className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                          ok ? "text-emerald-600 dark:text-emerald-400" : "text-[var(--text-muted)]"
-                        }`}
-                      >
-                        {ok ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
-                        {ok ? dict.settings.available : dict.settings.notFound}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                {(() => {
+                  const hasMissingTool =
+                    !tools?.ffmpegAvailable ||
+                    !tools?.ffprobeAvailable ||
+                    !tools?.whisperAvailable;
+                  const rows: Array<{
+                    name: string;
+                    ok: boolean | undefined;
+                    source: "managed" | "system" | null | undefined;
+                    installTarget: "ffmpeg" | "whisper";
+                  }> = [
+                    {
+                      name: "FFmpeg",
+                      ok: tools?.ffmpegAvailable,
+                      source: tools?.ffmpegSource,
+                      installTarget: "ffmpeg"
+                    },
+                    {
+                      name: "FFprobe",
+                      ok: tools?.ffprobeAvailable,
+                      source: tools?.ffprobeSource,
+                      installTarget: "ffmpeg"
+                    },
+                    {
+                      name: "Whisper",
+                      ok: tools?.whisperAvailable,
+                      source: tools?.whisperSource,
+                      installTarget: "whisper"
+                    }
+                  ];
+
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Cpu className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                          <h3 className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                            {dict.settings.mediaEngineSection}
+                          </h3>
+                        </div>
+                        {installingTool ? (
+                          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            {dict.settings.installingTool}
+                          </span>
+                        ) : (
+                          hasMissingTool && (
+                            <button
+                              type="button"
+                              onClick={() => onInstallTool("all")}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[var(--accent-hover)]"
+                            >
+                              <Download className="h-3 w-3" />
+                              {dict.settings.installMissingTools}
+                            </button>
+                          )
+                        )}
+                      </div>
+                      <div className="mt-2.5 space-y-1.5">
+                        {rows.map((row) => {
+                          const statusLabel = row.ok
+                            ? row.source === "managed"
+                              ? dict.settings.installedManaged
+                              : row.source === "system"
+                                ? dict.settings.installedSystem
+                                : dict.settings.available
+                            : dict.settings.notFound;
+                          return (
+                            <div
+                              key={row.name}
+                              className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                            >
+                              <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                                {row.name}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                                    row.ok
+                                      ? "text-emerald-600 dark:text-emerald-400"
+                                      : "text-[var(--text-muted)]"
+                                  }`}
+                                >
+                                  {row.ok ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <XCircle className="h-3.5 w-3.5" />
+                                  )}
+                                  {statusLabel}
+                                </span>
+                                {!row.ok && (
+                                  <button
+                                    type="button"
+                                    disabled={installingTool}
+                                    onClick={() => onInstallTool(row.installTarget)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
+                                  >
+                                    {installingTool ? (
+                                      <>
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                        {dict.settings.installingTool}
+                                      </>
+                                    ) : (
+                                      dict.settings.installTool
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
               </section>
 
               {/* App & Auto Updates */}

@@ -92,15 +92,21 @@ export function resolveDefaultWorkspaceRoot(dataDirectory: string, customDataDir
 
 export class V2Store {
   private readonly db: DatabaseSync;
+  private readonly dbPath: string;
   private readonly defaultWorkspaceRoot: string;
 
   constructor(dbPath: string, defaultWorkspaceRoot: string) {
+    this.dbPath = dbPath;
     this.defaultWorkspaceRoot = defaultWorkspaceRoot;
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+  }
+
+  getDataDirectory(): string {
+    return dirname(this.dbPath);
   }
 
   private migrate(): void {
