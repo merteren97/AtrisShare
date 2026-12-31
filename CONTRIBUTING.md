@@ -32,5 +32,5 @@ account data, source footage, OAuth credentials or machine-local planning notes.
 - Include attribution/license notices for adapted or bundled third-party work.
 - For UI changes, provide rendered evidence and cover key states/resizing.
 
-Contributions are accepted under [Apache-2.0](LICENSE). Never include sensitive
+Contributions are accepted under [GPL-3.0](LICENSE). Never include sensitive
 security details in public issues; follow [SECURITY.md](SECURITY.md).

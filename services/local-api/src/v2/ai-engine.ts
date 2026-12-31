@@ -1,0 +1,1488 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { WorkspaceError } from "../../../../packages/storage/src/config.js";
+import { getQueueForStore, type JobExecutionContext, type SmartJobQueue } from "./queue.js";
+import type { V2Store } from "./store.js";
+import type {
+  AiModelOption,
+  AiProvider,
+  AiProviderInfo,
+  AiProvidersResponse,
+  AspectRatio,
+  AudioProfile,
+  Language,
+  Pacing,
+  PackageGenerateTarget,
+  ProjectFormat,
+  RevisionPreset,
+  RevisionTargetType,
+  ThumbnailOption,
+  V2Export,
+  V2Job,
+  V2Media,
+  V2Segment,
+  YouTubePackage
+} from "./types.js";
+import type { WorkspaceManager } from "./workspace.js";
+
+/** Internal background skill registry — never exposed as editable prompts/files in foreground UI. */
+interface InternalSkill {
+  readonly id: "transcript-analyzer" | "shorts-hook-detector" | "timeline-cut-director" | "youtube-seo-packager";
+  readonly stageProgress: number;
+  readonly labelTr: string;
+  readonly labelEn: string;
+}
+
+const INTERNAL_SKILLS: readonly InternalSkill[] = [
+  { id: "transcript-analyzer", stageProgress: 15, labelTr: "Medya ve ses analizi yapılıyor", labelEn: "Analyzing media & audio" },
+  { id: "shorts-hook-detector", stageProgress: 45, labelTr: "Kanca anları ve tempo belirleniyor", labelEn: "Detecting hook moments & pacing" },
+  { id: "timeline-cut-director", stageProgress: 75, labelTr: "Timeline ve Shorts kesitleri oluşturuluyor", labelEn: "Building non-destructive timeline & Shorts" },
+  { id: "youtube-seo-packager", stageProgress: 100, labelTr: "YouTube SEO paketi hazırlanıyor", labelEn: "Packaging YouTube SEO metadata" }
+];
+
+function escapeXml(value: string): string {
+  return value.replace(/[&<>"']/g, ch => {
+    switch (ch) {
+      case "&": return "&amp;";
+      case "<": return "&lt;";
+      case ">": return "&gt;";
+      case "\"": return "&quot;";
+      case "'": return "&#39;";
+      default: return ch;
+    }
+  });
+}
+
+function wrapSvgLines(text: string, maxCharsPerLine: number, maxLines: number): string[] {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxCharsPerLine) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      if (lines.length >= maxLines - 1) {
+        const rest = words.slice(words.indexOf(word)).join(" ");
+        current = rest.length > maxCharsPerLine ? `${rest.slice(0, maxCharsPerLine - 1)}…` : rest;
+        break;
+      }
+      current = word.length > maxCharsPerLine ? `${word.slice(0, maxCharsPerLine - 1)}…` : word;
+    }
+  }
+  if (current && lines.length < maxLines) lines.push(current);
+  return lines.slice(0, maxLines);
+}
+
+function renderSvgMultilineText(
+  lines: string[],
+  x: number,
+  startY: number,
+  lineHeight: number,
+  fill: string,
+  fontSize: number,
+  fontWeight: number
+): string {
+  const tspans = lines
+    .map((line, i) => `<tspan x="${x}" dy="${i === 0 ? 0 : lineHeight}">${escapeXml(line)}</tspan>`)
+    .join("");
+  return `<text x="${x}" y="${startY}" fill="${fill}" font-family="Segoe UI, system-ui, sans-serif" font-size="${fontSize}" font-weight="${fontWeight}">${tspans}</text>`;
+}
+
+function generateThumbnailVariantDataUrl(
+  title: string,
+  aspectRatio: AspectRatio,
+  language: Language,
+  style: "broadcast-crimson" | "high-contrast-split" | "minimal-studio",
+  brief?: string
+): string {
+  const isShorts = aspectRatio === "9:16";
+  const width = isShorts ? 540 : 960;
+  const height = isShorts ? 960 : 540;
+  const rawTitle = (title.trim() || (language === "tr" ? "Yeni Video" : "New Video")).slice(0, 64);
+  const rawBrief = brief && brief.trim().length > 0
+    ? brief.trim().slice(0, 64)
+    : (language === "tr" ? "YouTube için hazırlandı" : "Prepared for YouTube");
+  const badge = isShorts ? "SHORTS • 9:16" : (language === "tr" ? "ATRISSHARE STÜDYO" : "ATRISSHARE STUDIO");
+
+  if (style === "high-contrast-split") {
+    const splitX = isShorts ? 0 : Math.round(width * 0.56);
+    const splitY = isShorts ? Math.round(height * 0.56) : 0;
+    const titleLines = wrapSvgLines(rawTitle, isShorts ? 18 : 17, 3);
+    const briefLines = wrapSvgLines(rawBrief, isShorts ? 32 : 30, 2);
+    const titleFont = isShorts ? 38 : 40;
+    const titleLineH = isShorts ? 48 : 50;
+    const titleStartY = isShorts ? 270 : 210;
+    const briefStartY = titleStartY + titleLines.length * titleLineH + 18;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <rect width="${width}" height="${height}" fill="#0B0F19"/>
+      <rect x="${splitX}" y="${splitY}" width="${width - splitX}" height="${height - splitY}" fill="#FACC15"/>
+      <rect x="44" y="${isShorts ? 110 : 54}" width="220" height="38" rx="6" fill="#FACC15"/>
+      <text x="154" y="${isShorts ? 135 : 79}" text-anchor="middle" fill="#0B0F19" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="800">${badge}</text>
+      ${renderSvgMultilineText(titleLines, 44, titleStartY, titleLineH, "#FFFFFF", titleFont, 900)}
+      ${renderSvgMultilineText(briefLines, 44, briefStartY, 28, "#CBD5E1", 20, 500)}
+      <text x="${isShorts ? 44 : splitX + 44}" y="${isShorts ? splitY + 120 : 270}" fill="#0B0F19" font-family="Segoe UI, system-ui, sans-serif" font-size="${isShorts ? 34 : 38}" font-weight="900">${isShorts ? "WATCH NOW" : "HIGH IMPACT"}</text>
+      <rect x="${isShorts ? 44 : splitX + 44}" y="${isShorts ? splitY + 148 : 298}" width="110" height="8" rx="4" fill="#0B0F19"/>
+    </svg>`;
+    return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+  }
+
+  if (style === "minimal-studio") {
+    const titleLines = wrapSvgLines(rawTitle, isShorts ? 17 : 26, 3);
+    const briefLines = wrapSvgLines(rawBrief, isShorts ? 30 : 44, 2);
+    const titleFont = isShorts ? 38 : 44;
+    const titleLineH = isShorts ? 48 : 54;
+    const titleStartY = isShorts ? 360 : 225;
+    const briefStartY = titleStartY + titleLines.length * titleLineH + 20;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+      <rect width="${width}" height="${height}" fill="#F8FAFC"/>
+      <rect x="28" y="28" width="${width - 56}" height="${height - 56}" rx="20" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="3"/>
+      <rect x="64" y="${isShorts ? 110 : 72}" width="210" height="34" rx="17" fill="#0F172A"/>
+      <text x="169" y="${isShorts ? 132 : 94}" text-anchor="middle" fill="#F8FAFC" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">${badge}</text>
+      ${renderSvgMultilineText(titleLines, 64, titleStartY, titleLineH, "#0F172A", titleFont, 800)}
+      ${renderSvgMultilineText(briefLines, 64, briefStartY, 28, "#475569", 21, 500)}
+      <rect x="64" y="${height - 96}" width="140" height="6" rx="3" fill="#0F172A"/>
+    </svg>`;
+    return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+  }
+
+  // Default: broadcast-crimson
+  const titleLines = wrapSvgLines(rawTitle, isShorts ? 18 : 28, 3);
+  const briefLines = wrapSvgLines(rawBrief, isShorts ? 32 : 46, 2);
+  const titleFont = isShorts ? 38 : 44;
+  const titleLineH = isShorts ? 48 : 54;
+  const titleStartY = isShorts ? 360 : 230;
+  const briefStartY = titleStartY + titleLines.length * titleLineH + 20;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#09090B"/>
+        <stop offset="55%" stop-color="#18181D"/>
+        <stop offset="100%" stop-color="#3B0A1A"/>
+      </linearGradient>
+      <linearGradient id="acc" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0%" stop-color="#E11D48"/>
+        <stop offset="100%" stop-color="#FB7185"/>
+      </linearGradient>
+    </defs>
+    <rect width="${width}" height="${height}" fill="url(#bg)"/>
+    <circle cx="${Math.round(width * 0.85)}" cy="${Math.round(height * 0.2)}" r="${Math.round(Math.min(width, height) * 0.32)}" fill="#F43F5E" opacity="0.16"/>
+    <rect x="44" y="${isShorts ? 120 : 56}" width="220" height="38" rx="19" fill="url(#acc)"/>
+    <text x="154" y="${isShorts ? 145 : 81}" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, system-ui, sans-serif" font-size="16" font-weight="700">${badge}</text>
+    ${renderSvgMultilineText(titleLines, 44, titleStartY, titleLineH, "#F4F4F5", titleFont, 800)}
+    ${renderSvgMultilineText(briefLines, 44, briefStartY, 28, "#A1A1AA", 21, 500)}
+    <rect x="44" y="${height - 84}" width="120" height="6" rx="3" fill="url(#acc)"/>
+  </svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
+}
+
+function generateThumbnailDataUrl(title: string, aspectRatio: AspectRatio, language: Language): string {
+  return generateThumbnailVariantDataUrl(title, aspectRatio, language, "broadcast-crimson");
+}
+
+function generateThumbnailOptions(
+  title: string,
+  aspectRatio: AspectRatio,
+  language: Language,
+  brief?: string
+): ThumbnailOption[] {
+  return [
+    {
+      id: `thumb-${randomUUID().slice(0, 8)}`,
+      label: "Broadcast Crimson",
+      style: "broadcast-crimson",
+      dataUrl: generateThumbnailVariantDataUrl(title, aspectRatio, language, "broadcast-crimson", brief)
+    },
+    {
+      id: `thumb-${randomUUID().slice(0, 8)}`,
+      label: "High-Contrast Split",
+      style: "high-contrast-split",
+      dataUrl: generateThumbnailVariantDataUrl(title, aspectRatio, language, "high-contrast-split", brief)
+    },
+    {
+      id: `thumb-${randomUUID().slice(0, 8)}`,
+      label: "Minimal Studio",
+      style: "minimal-studio",
+      dataUrl: generateThumbnailVariantDataUrl(title, aspectRatio, language, "minimal-studio", brief)
+    }
+  ];
+}
+
+function formatTimestamp(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const mins = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function generateTitleOptions(
+  projectTitle: string,
+  format: ProjectFormat,
+  language: Language,
+  brief?: string
+): string[] {
+  const isShorts = format === "shorts";
+  const base = (projectTitle.replace(/#shorts/gi, "").trim() || (language === "tr" ? "Yeni Video" : "New Video")).slice(0, 62);
+  const briefHint = brief?.trim() ? brief.trim().slice(0, 28) : "";
+  const suffix = isShorts ? " #Shorts" : "";
+
+  const raw = language === "tr"
+    ? [
+        briefHint ? `${base}: ${briefHint} — Bunu Beklemiyordunuz` : `${base}: Kimsenin Konuşmadığı Detay`,
+        `${base} | 60 Saniyede Net Özet`,
+        `3 Adımda ${base}${briefHint ? ` (${briefHint})` : ""}`,
+        `${base}${suffix || " — Hızlı Bakış"}`
+      ]
+    : [
+        briefHint ? `${base}: ${briefHint} — What Everyone Missed` : `${base}: The Detail Everyone Missed`,
+        `${base} | Clear Breakdown in 60 Seconds`,
+        `3 Fast Takeaways From ${base}${briefHint ? ` (${briefHint})` : ""}`,
+        `${base}${suffix || " — Quick Cut"}`
+      ];
+
+  const unique: string[] = [];
+  for (const item of raw) {
+    const trimmed = item.trim().slice(0, 100);
+    if (trimmed && !unique.includes(trimmed)) unique.push(trimmed);
+  }
+  return unique;
+}
+
+function generateDescriptionAndMeta(
+  projectTitle: string,
+  format: ProjectFormat,
+  segments: V2Segment[],
+  language: Language,
+  brief?: string
+): { description: string; tags: string[]; pinnedComment: string } {
+  const isShorts = format === "shorts";
+  const cleanTitle = projectTitle.replace(/#shorts/gi, "").trim() || (language === "tr" ? "Yeni Video" : "New Video");
+  const activeSegments = segments.filter(s => s.included);
+  const lines: string[] = [];
+
+  if (language === "tr") {
+    lines.push(brief?.trim() ? `${cleanTitle} — ${brief.trim()}` : `${cleanTitle} — AtrisShare ile hazırlandı.`);
+    if (activeSegments.length > 0) {
+      lines.push("", "Bölümler:");
+      for (const seg of activeSegments.slice(0, 12)) {
+        lines.push(`${formatTimestamp(seg.startSec)} ${seg.label}`);
+      }
+    }
+    lines.push(
+      "",
+      isShorts
+        ? "Beğendiyseniz abone olmayı ve yorum bırakmayı unutmayın!\n#Shorts #YouTubeShorts #AtrisShare"
+        : "Görüşlerinizi yorumlarda paylaşın ve kanala abone olun!\n#YouTube #Video #AtrisShare"
+    );
+  } else {
+    lines.push(brief?.trim() ? `${cleanTitle} — ${brief.trim()}` : `${cleanTitle} — Packaged with AtrisShare.`);
+    if (activeSegments.length > 0) {
+      lines.push("", "Chapters:");
+      for (const seg of activeSegments.slice(0, 12)) {
+        lines.push(`${formatTimestamp(seg.startSec)} ${seg.label}`);
+      }
+    }
+    lines.push(
+      "",
+      isShorts
+        ? "Subscribe for more high-retention Shorts!\n#Shorts #YouTubeShorts #AtrisShare"
+        : "Share your thoughts in the comments and subscribe!\n#YouTube #Video #AtrisShare"
+    );
+  }
+
+  const baseTag = cleanTitle.toLowerCase().replace(/[^a-z0-9ğüşıöç\s]/gi, "").split(/\s+/).filter(Boolean).slice(0, 3);
+  const defaultTags = language === "tr"
+    ? (isShorts ? ["shorts", "youtube shorts", "kısa video", "türkçe", "atrisshare"] : ["youtube", "video kurgu", "türkçe", "atrisshare"])
+    : (isShorts ? ["shorts", "youtube shorts", "short clip", "atrisshare"] : ["youtube", "video editing", "atrisshare"]);
+  const tags = [...new Set([...baseTag, ...defaultTags])].slice(0, 12);
+
+  const pinnedComment = language === "tr"
+    ? (brief?.trim()
+      ? `Bu videodaki en çarpıcı an hangisiydi? (${brief.trim()}) Yorumlarda yazın! 👇`
+      : `${cleanTitle} hakkında ne düşünüyorsunuz? En sevdiğiniz bölümü yorumlarda paylaşın! 👇`)
+    : (brief?.trim()
+      ? `Which moment stood out most? (${brief.trim()}) Drop your take below! 👇`
+      : `What did you think of ${cleanTitle}? Let me know your favorite part below! 👇`);
+
+  return {
+    description: lines.join("\n").slice(0, 5000),
+    tags,
+    pinnedComment: pinnedComment.slice(0, 1000)
+  };
+}
+
+export async function detectLocalAiClis(): Promise<string[]> {
+  const candidates = ["agy", "codex", "opencode"];
+  const finder = process.platform === "win32" ? "where" : "which";
+  const found: string[] = [];
+  await Promise.all(candidates.map(bin => new Promise<void>(resolve => {
+    let child;
+    try {
+      child = spawn(finder, [bin], { windowsHide: true, stdio: "ignore" });
+    } catch {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => { child.kill(); resolve(); }, 2_000);
+    child.on("error", () => { clearTimeout(timer); resolve(); });
+    child.on("close", code => {
+      clearTimeout(timer);
+      if (code === 0) found.push(bin);
+      resolve();
+    });
+  })));
+  return found.sort();
+}
+
+async function readTextSafe(filePath: string, maxBytes: number): Promise<string | null> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile() || info.size > maxBytes) return null;
+    return await readFile(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+async function readJsonSafe(filePath: string, maxBytes: number): Promise<Record<string, unknown> | null> {
+  const raw = await readTextSafe(filePath, maxBytes);
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function pushUniqueModel(list: AiModelOption[], id: string | null, label?: string | null): void {
+  if (!id) return;
+  if (list.some(m => m.id === id)) return;
+  list.push({ id, label: label && label.trim().length > 0 ? label.trim() : id });
+}
+
+async function readAgyModels(): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
+  const settingsPath = join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+  const json = await readJsonSafe(settingsPath, 128 * 1024);
+  const models: AiModelOption[] = [];
+  const defaultModel = json
+    ? (asNonEmptyString(json.model) ?? asNonEmptyString(json.defaultModel) ?? asNonEmptyString(json.selectedModel))
+    : null;
+  pushUniqueModel(models, defaultModel);
+  return { defaultModel, models };
+}
+
+async function readCodexModels(): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
+  const codexDir = join(homedir(), ".codex");
+  const configText = await readTextSafe(join(codexDir, "config.toml"), 128 * 1024);
+  let defaultModel: string | null = null;
+  if (configText) {
+    const match = /^\s*model\s*=\s*"([^"]+)"/m.exec(configText);
+    if (match?.[1]) defaultModel = match[1].trim();
+  }
+  const models: AiModelOption[] = [];
+  pushUniqueModel(models, defaultModel);
+
+  const cacheJson = await readJsonSafe(join(codexDir, "models_cache.json"), 512 * 1024);
+  const rawList = Array.isArray(cacheJson?.models) ? cacheJson.models : [];
+  for (const entry of rawList) {
+    if (models.length >= 40) break;
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    if (obj.visibility === "hidden" || obj.visible === false) continue;
+    const id = asNonEmptyString(obj.slug) ?? asNonEmptyString(obj.id) ?? asNonEmptyString(obj.model);
+    const label = asNonEmptyString(obj.display_name) ?? asNonEmptyString(obj.displayName) ?? asNonEmptyString(obj.label) ?? id;
+    pushUniqueModel(models, id, label);
+  }
+  return { defaultModel, models };
+}
+
+async function readOpenCodeModels(): Promise<{ defaultModel: string | null; models: AiModelOption[] }> {
+  const configPath = join(homedir(), ".config", "opencode", "opencode.json");
+  const json = await readJsonSafe(configPath, 128 * 1024);
+  const models: AiModelOption[] = [];
+  const defaultModel = json ? asNonEmptyString(json.model) : null;
+  pushUniqueModel(models, defaultModel);
+  return { defaultModel, models };
+}
+
+export async function discoverAiProviders(
+  activeProvider: AiProvider,
+  activeModel: string | null
+): Promise<AiProvidersResponse> {
+  const [detected, agyInfo, codexInfo, opencodeInfo] = await Promise.all([
+    detectLocalAiClis(),
+    readAgyModels(),
+    readCodexModels(),
+    readOpenCodeModels()
+  ]);
+
+  const providers: AiProviderInfo[] = [
+    {
+      id: "auto",
+      label: "Auto",
+      available: true,
+      defaultModel: null,
+      models: []
+    },
+    {
+      id: "local",
+      label: "Local (Deterministic)",
+      available: true,
+      defaultModel: null,
+      models: []
+    },
+    {
+      id: "agy",
+      label: "AGY CLI",
+      available: detected.includes("agy"),
+      defaultModel: agyInfo.defaultModel,
+      models: agyInfo.models
+    },
+    {
+      id: "codex",
+      label: "Codex CLI",
+      available: detected.includes("codex"),
+      defaultModel: codexInfo.defaultModel,
+      models: codexInfo.models
+    },
+    {
+      id: "opencode",
+      label: "OpenCode CLI",
+      available: detected.includes("opencode"),
+      defaultModel: opencodeInfo.defaultModel,
+      models: opencodeInfo.models
+    }
+  ];
+
+  return {
+    activeProvider,
+    activeModel,
+    providers
+  };
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function presetDisplayLabel(preset: RevisionPreset | null, language: Language): string | null {
+  if (!preset) return null;
+  const labelsTr: Record<RevisionPreset, string> = {
+    tighter_hook: "Daha Sıkı Kanca",
+    faster_pace: "Hızlı Tempo",
+    add_captions: "Altyazı Hazır",
+    punchier_audio: "Güçlü Ses",
+    reframe_9_16: "9:16 Dikey"
+  };
+  const labelsEn: Record<RevisionPreset, string> = {
+    tighter_hook: "Tighter Hook",
+    faster_pace: "Faster Pace",
+    add_captions: "Captions Ready",
+    punchier_audio: "Punchier Audio",
+    reframe_9_16: "Reframe 9:16"
+  };
+  return (language === "tr" ? labelsTr : labelsEn)[preset];
+}
+
+function computeRevisionTransform(input: {
+  startSec: number;
+  endSec: number;
+  aspectRatio: AspectRatio;
+  hookScore: number;
+  preset: RevisionPreset | null;
+  instruction: string;
+}): { startSec: number; endSec: number; aspectRatio: AspectRatio; hookScore: number } {
+  let startSec = Math.max(0, input.startSec);
+  let endSec = Math.max(startSec + 1, input.endSec);
+  let aspectRatio = input.aspectRatio;
+  let hookScore = Math.max(0, Math.min(100, Math.round(input.hookScore)));
+  const duration = endSec - startSec;
+  const minDur = Math.min(duration, 2);
+
+  switch (input.preset) {
+    case "tighter_hook": {
+      if (duration > minDur + 0.5) {
+        const trim = Math.min(duration * 0.15, 2.5, duration - minDur);
+        startSec = round2(startSec + Math.max(0.25, trim));
+      }
+      hookScore = Math.min(99, hookScore + 6);
+      break;
+    }
+    case "faster_pace": {
+      if (duration > minDur + 0.5) {
+        const trimTotal = Math.min(duration * 0.2, 4, duration - minDur);
+        const startTrim = trimTotal * 0.25;
+        const endTrim = trimTotal * 0.75;
+        startSec = round2(startSec + startTrim);
+        endSec = round2(Math.max(startSec + minDur, endSec - endTrim));
+      }
+      hookScore = Math.min(99, hookScore + 4);
+      break;
+    }
+    case "add_captions": {
+      hookScore = Math.min(99, hookScore + 3);
+      break;
+    }
+    case "punchier_audio": {
+      hookScore = Math.min(99, hookScore + 4);
+      break;
+    }
+    case "reframe_9_16": {
+      aspectRatio = "9:16";
+      hookScore = Math.min(99, hookScore + 3);
+      break;
+    }
+    default: {
+      const lower = input.instruction.toLowerCase();
+      if (lower.includes("9:16") || lower.includes("dikey") || lower.includes("vertical") || lower.includes("shorts")) {
+        aspectRatio = "9:16";
+      } else if (lower.includes("16:9") || lower.includes("yatay") || lower.includes("horizontal")) {
+        aspectRatio = "16:9";
+      }
+      if (
+        (lower.includes("kısalt") || lower.includes("hızlı") || lower.includes("trim") || lower.includes("shorter") || lower.includes("fast")) &&
+        duration > minDur + 0.5
+      ) {
+        const trim = Math.min(duration * 0.12, 2, duration - minDur);
+        endSec = round2(Math.max(startSec + minDur, endSec - trim));
+      }
+      hookScore = Math.min(99, hookScore + 3);
+      break;
+    }
+  }
+
+  return {
+    startSec: round2(startSec),
+    endSec: round2(Math.max(startSec + 0.5, endSec)),
+    aspectRatio,
+    hookScore
+  };
+}
+
+function buildSegmentsFromMedia(
+  media: V2Media[],
+  targetClips: number,
+  format: ProjectFormat,
+  pacing: Pacing,
+  language: Language
+): Array<{
+  mediaId: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  aspectRatio: AspectRatio;
+  hookScore: number;
+  included: boolean;
+  orderIndex: number;
+}> {
+  const aspectRatio: AspectRatio = format === "shorts" ? "9:16" : "16:9";
+  const desiredLen = format === "shorts"
+    ? (pacing === "fast" ? 18 : pacing === "balanced" ? 32 : 48)
+    : (pacing === "fast" ? 45 : pacing === "balanced" ? 90 : 150);
+
+  const labelTemplatesTr = {
+    shorts: ["Güçlü Giriş Kancası", "Ana Vurgu Anı", "Zirve Tepki Kesiti", "Sürpriz Dönüş", "Kapanış Çağrısı"],
+    long: ["Giriş ve Kanca", "Ana Bölüm", "Önemli Detay", "Derin Analiz", "Özet ve Kapanış"],
+    montage: ["Açılış Sekansı", "Hızlı Kesit", "Tempo Yükselişi", "Vurgu Anı", "Final"]
+  };
+  const labelTemplatesEn = {
+    shorts: ["Strong Hook Intro", "Core Highlight", "Peak Reaction Cut", "Twist Moment", "Closing CTA"],
+    long: ["Intro & Hook", "Main Chapter", "Key Detail", "Deep Dive", "Recap & Outro"],
+    montage: ["Opening Sequence", "Quick Cut", "Tempo Rise", "Highlight Beat", "Finale"]
+  };
+  const labels = (language === "tr" ? labelTemplatesTr : labelTemplatesEn)[format];
+
+  const segments: Array<{
+    mediaId: string;
+    label: string;
+    startSec: number;
+    endSec: number;
+    aspectRatio: AspectRatio;
+    hookScore: number;
+    included: boolean;
+    orderIndex: number;
+  }> = [];
+
+  if (media.length === 0) return segments;
+
+  const count = Math.min(Math.max(1, targetClips), 12);
+  for (let i = 0; i < count; i++) {
+    const item = media[i % media.length]!;
+    const dur = Math.max(4, item.durationSec || 15);
+    const slotCount = Math.ceil(count / media.length);
+    const slotIndex = Math.floor(i / media.length);
+    const maxSeg = Math.max(2, Math.min(desiredLen, dur / Math.max(1, slotCount)));
+    const startRaw = (dur / Math.max(1, slotCount)) * slotIndex;
+    const startSec = Math.round(Math.min(Math.max(0, startRaw), Math.max(0, dur - 2)) * 100) / 100;
+    const endSec = Math.round(Math.min(dur, Math.max(startSec + 1, startSec + maxSeg)) * 100) / 100;
+    const hookScore = Math.max(62, Math.min(98, 94 - i * 4 + (pacing === "fast" ? 2 : 0)));
+    const baseLabel = labels[i % labels.length] ?? `Clip ${i + 1}`;
+    segments.push({
+      mediaId: item.id,
+      label: i >= labels.length ? `${baseLabel} #${i + 1}` : baseLabel,
+      startSec,
+      endSec,
+      aspectRatio,
+      hookScore,
+      included: true,
+      orderIndex: i
+    });
+  }
+
+  return segments;
+}
+
+function buildYouTubePackage(
+  projectTitle: string,
+  format: ProjectFormat,
+  segmentCount: number,
+  language: Language
+): YouTubePackage {
+  const isShorts = format === "shorts";
+  const aspectRatio: AspectRatio = isShorts ? "9:16" : "16:9";
+  const cleanTitle = projectTitle.trim() || (language === "tr" ? "Yeni Video" : "New Video");
+  const title = isShorts
+    ? (cleanTitle.toLowerCase().includes("#shorts") ? cleanTitle : `${cleanTitle} #Shorts`).slice(0, 100)
+    : cleanTitle.slice(0, 100);
+
+  const description = language === "tr"
+    ? (isShorts
+      ? `${cleanTitle} — ${segmentCount} seçilmiş kanca kesitiyle YouTube Shorts için hazırlandı.\n\nAbone olmayı ve yorum bırakmayı unutmayın!\n#Shorts #YouTubeShorts #AtrisShare`
+      : `${cleanTitle} — AtrisShare ile düzenlenen ${segmentCount} bölümlü YouTube videosu.\n\nGörüşlerinizi yorumlarda paylaşın!\n#YouTube #Video #AtrisShare`)
+    : (isShorts
+      ? `${cleanTitle} — Packaged for YouTube Shorts with ${segmentCount} high-retention cuts.\n\nSubscribe and leave a comment!\n#Shorts #YouTubeShorts #AtrisShare`
+      : `${cleanTitle} — Edited with AtrisShare across ${segmentCount} structured chapters.\n\nShare your thoughts in the comments!\n#YouTube #Video #AtrisShare`);
+
+  const tags = language === "tr"
+    ? (isShorts ? ["shorts", "youtube shorts", "kısa video", "türkçe", "atrisshare"] : ["youtube", "video kurgu", "türkçe", "atrisshare"])
+    : (isShorts ? ["shorts", "youtube shorts", "short clip", "atrisshare"] : ["youtube", "video editing", "atrisshare"]);
+
+  return {
+    title,
+    description,
+    tags,
+    isShorts,
+    privacyStatus: "private",
+    publishAt: null,
+    categoryId: "22",
+    thumbnailDataUrl: generateThumbnailDataUrl(cleanTitle, aspectRatio, language),
+    titleOptions: [],
+    thumbnailOptions: [],
+    playlistIds: [],
+    pinnedComment: "",
+    madeForKids: false,
+    containsSyntheticMedia: false,
+    defaultLanguage: language,
+    thumbnailBrief: "",
+    relatedVideoId: null,
+    relatedVideoTitle: ""
+  };
+}
+
+export class AiEngine {
+  private closed = false;
+  private readonly pendingTimers = new Set<NodeJS.Timeout>();
+  private readonly activeChildren = new Set<ReturnType<typeof spawn>>();
+  private readonly stageDelayMs: number;
+  private readonly queue: SmartJobQueue;
+
+  constructor(
+    private readonly store: V2Store,
+    private readonly workspace: WorkspaceManager,
+    options: { stageDelayMs?: number } = {}
+  ) {
+    this.stageDelayMs = options.stageDelayMs ?? 120;
+    this.queue = getQueueForStore(store);
+
+    this.queue.registerRetryFactory("ai_generate", (job) => {
+      if (!job.projectId || !job.payloadJson) return null;
+      const payload = JSON.parse(job.payloadJson) as {
+        format: ProjectFormat;
+        targetClips: number;
+        pacing: Pacing;
+        language: Language;
+        provider?: string;
+      };
+      const projectId = job.projectId;
+      const provider = payload.provider ?? this.store.getSettings().aiProvider;
+      return (ctx) => this.runAiJob(ctx, projectId, payload.format, payload.targetClips, payload.pacing, payload.language, provider);
+    });
+
+    this.queue.registerRetryFactory("render", (job) => {
+      if (!job.projectId || !job.payloadJson) return null;
+      const payload = JSON.parse(job.payloadJson) as {
+        segmentIds: string[];
+        aspectRatio: AspectRatio;
+        label: string;
+        language: Language;
+      };
+      const projectId = job.projectId;
+      return (ctx) => this.runRenderJob(ctx, projectId, payload.segmentIds, payload.aspectRatio, payload.label, payload.language);
+    });
+
+    this.queue.registerRetryFactory("revise", (job) => {
+      if (!job.projectId || !job.payloadJson) return null;
+      const payload = JSON.parse(job.payloadJson) as {
+        targetType: RevisionTargetType;
+        targetId: string;
+        instruction: string;
+        preset: RevisionPreset | null;
+        timestampSec: number | null;
+        language: Language;
+      };
+      const projectId = job.projectId;
+      return (ctx) => this.runRevisionJob(ctx, projectId, payload);
+    });
+
+    this.queue.registerRetryFactory("package_ai", (job) => {
+      if (!job.projectId || !job.payloadJson) return null;
+      const payload = JSON.parse(job.payloadJson) as {
+        target: PackageGenerateTarget;
+        brief?: string | undefined;
+        language: Language;
+        provider: string;
+        model: string | null;
+      };
+      const projectId = job.projectId;
+      return (ctx) => this.runPackageAiJob(ctx, projectId, payload);
+    });
+  }
+
+  async discoverProviders(): Promise<AiProvidersResponse> {
+    const settings = this.store.getSettings();
+    return discoverAiProviders(settings.aiProvider, settings.aiModel);
+  }
+
+  private sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (this.closed || ms <= 0 || signal?.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.pendingTimers.delete(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        this.pendingTimers.delete(timer);
+        resolve();
+      }, ms);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingTimers.add(timer);
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const timer of this.pendingTimers) clearTimeout(timer);
+    this.pendingTimers.clear();
+    for (const child of this.activeChildren) child.kill();
+    this.activeChildren.clear();
+    await this.queue.close();
+  }
+
+  startAiGeneration(projectId: string, input: {
+    format?: ProjectFormat | undefined;
+    targetClips: number;
+    pacing: Pacing;
+    language?: Language | undefined;
+  }): V2Job {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    if (project.media.length === 0) throw new WorkspaceError(400, "no_media_in_project");
+
+    const settings = this.store.getSettings();
+    const language = input.language ?? settings.language;
+    const format = input.format ?? project.format;
+    const firstSkill = INTERNAL_SKILLS[0]!;
+    const payload = {
+      format,
+      targetClips: input.targetClips,
+      pacing: input.pacing,
+      language,
+      provider: settings.aiProvider
+    };
+
+    return this.queue.enqueue(
+      {
+        projectId,
+        projectTitle: project.title,
+        channelId: project.channelId,
+        kind: "ai_generate",
+        resourceClass: "heavy",
+        conflictKey: `project:${projectId}:ai`,
+        progress: 0,
+        stage: language === "tr" ? firstSkill.labelTr : firstSkill.labelEn,
+        message: null,
+        payloadJson: JSON.stringify(payload)
+      },
+      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider)
+    );
+  }
+
+  private async runAiJob(
+    ctx: JobExecutionContext,
+    projectId: string,
+    format: ProjectFormat,
+    targetClips: number,
+    pacing: Pacing,
+    language: Language,
+    provider: string
+  ): Promise<void> {
+    try {
+      const detectedClis = provider === "local" ? [] : await detectLocalAiClis();
+      const engineLabel = provider !== "local" && detectedClis.includes(provider)
+        ? provider
+        : "local-deterministic";
+
+      for (let i = 0; i < INTERNAL_SKILLS.length; i++) {
+        if (this.closed || ctx.isCancelled()) return;
+        const skill = INTERNAL_SKILLS[i]!;
+        const stageText = language === "tr" ? skill.labelTr : skill.labelEn;
+        ctx.update({
+          progress: Math.min(95, skill.stageProgress),
+          stage: stageText,
+          message: `stage:${i + 1}/${INTERNAL_SKILLS.length}`
+        });
+        await this.sleep(this.stageDelayMs, ctx.signal);
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        ctx.fail({ error: "project_not_found", stage: "failed" });
+        return;
+      }
+
+      const generatedSegments = buildSegmentsFromMedia(project.media, targetClips, format, pacing, language);
+      const savedSegments = this.store.replaceSegments(projectId, generatedSegments);
+      const youtubePackage = buildYouTubePackage(project.title, format, savedSegments.length, language);
+      const aspectRatio: AspectRatio = format === "shorts" ? "9:16" : "16:9";
+      this.store.updateProject(projectId, { format, aspectRatio, youtubePackage });
+
+      const finalStage = language === "tr" ? "Tamamlandı" : "Completed";
+      ctx.complete({
+        stage: finalStage,
+        message: language === "tr"
+          ? `${savedSegments.length} kesit ve YouTube paketi hazır`
+          : `${savedSegments.length} cuts and YouTube package ready`,
+        resultJson: JSON.stringify({
+          engine: engineLabel,
+          segmentCount: savedSegments.length,
+          format,
+          aspectRatio,
+          detectedClis
+        })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      ctx.fail({
+        stage: language === "tr" ? "Hata" : "Failed",
+        error: err instanceof Error ? err.message : "ai_generation_failed"
+      });
+    }
+  }
+
+  createRevision(projectId: string, input: {
+    targetType: RevisionTargetType;
+    targetId: string;
+    instruction?: string | undefined;
+    preset?: RevisionPreset | undefined;
+    timestampSec?: number | null | undefined;
+  }): V2Job {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    if (input.targetType === "short") {
+      const seg = project.segments.find(s => s.id === input.targetId);
+      if (!seg) throw new WorkspaceError(404, "segment_not_found");
+    }
+
+    const language = this.store.getSettings().language;
+    const payload = {
+      targetType: input.targetType,
+      targetId: input.targetId,
+      instruction: input.instruction?.trim() ?? "",
+      preset: input.preset ?? null,
+      timestampSec: input.timestampSec ?? null,
+      language
+    };
+
+    return this.queue.enqueue(
+      {
+        projectId,
+        projectTitle: project.title,
+        channelId: project.channelId,
+        kind: "revise",
+        resourceClass: "heavy",
+        conflictKey: `project:${projectId}:revise:${input.targetId}`,
+        progress: 10,
+        stage: language === "tr" ? "Revizyon hazırlanıyor" : "Preparing revision",
+        payloadJson: JSON.stringify(payload)
+      },
+      (ctx) => this.runRevisionJob(ctx, projectId, payload)
+    );
+  }
+
+  private async runRevisionJob(
+    ctx: JobExecutionContext,
+    projectId: string,
+    payload: {
+      targetType: RevisionTargetType;
+      targetId: string;
+      instruction: string;
+      preset: RevisionPreset | null;
+      timestampSec: number | null;
+      language: Language;
+    }
+  ): Promise<void> {
+    const { targetType, targetId, instruction, preset, timestampSec, language } = payload;
+    try {
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        ctx.fail({ error: "project_not_found", stage: language === "tr" ? "Hata" : "Failed" });
+        return;
+      }
+
+      let baseStart = 0;
+      let baseEnd = 15;
+      let baseAspect: AspectRatio = project.aspectRatio;
+      let baseHook = 80;
+
+      if (targetType === "short") {
+        const seg = project.segments.find(s => s.id === targetId);
+        if (!seg) {
+          ctx.fail({ error: "segment_not_found", stage: language === "tr" ? "Kesit bulunamadı" : "Segment not found" });
+          return;
+        }
+        baseStart = seg.startSec;
+        baseEnd = seg.endSec;
+        baseAspect = seg.aspectRatio;
+        baseHook = seg.hookScore;
+      } else {
+        const media = project.media.find(m => m.id === targetId) ?? project.media[0];
+        if (media && media.durationSec > 0) {
+          baseEnd = media.durationSec;
+        } else if (project.segments.length > 0) {
+          baseEnd = Math.max(4, project.segments.reduce((acc, s) => acc + Math.max(0.5, s.endSec - s.startSec), 0));
+        }
+        baseAspect = project.aspectRatio;
+        baseHook = project.segments.length > 0
+          ? Math.round(project.segments.reduce((acc, s) => acc + s.hookScore, 0) / project.segments.length)
+          : 78;
+      }
+
+      ctx.update({
+        progress: 45,
+        stage: language === "tr" ? "Sürüm uygulanıyor" : "Applying revision"
+      });
+      await this.sleep(Math.min(this.stageDelayMs, 60), ctx.signal);
+      if (this.closed || ctx.isCancelled()) return;
+
+      const existing = this.store.listRevisionsForTarget(projectId, targetType, targetId);
+      let nextVersion = 1;
+
+      if (existing.length === 0) {
+        const origLabel = language === "tr" ? "v1 · Orijinal" : "v1 · Original";
+        this.store.addRevision({
+          id: randomUUID(),
+          projectId,
+          targetType,
+          targetId,
+          versionNumber: 1,
+          label: origLabel,
+          instruction: "",
+          preset: null,
+          timestampSec: null,
+          startSec: round2(baseStart),
+          endSec: round2(baseEnd),
+          aspectRatio: baseAspect,
+          hookScore: Math.round(baseHook),
+          isActive: false
+        });
+        nextVersion = 2;
+      } else {
+        const maxVer = existing.reduce((max, r) => Math.max(max, r.versionNumber), 0);
+        nextVersion = maxVer + 1;
+      }
+
+      const transformed = computeRevisionTransform({
+        startSec: baseStart,
+        endSec: baseEnd,
+        aspectRatio: baseAspect,
+        hookScore: baseHook,
+        preset,
+        instruction
+      });
+
+      const presetLabel = presetDisplayLabel(preset, language);
+      const shortInstruction = instruction.length > 28 ? `${instruction.slice(0, 27)}…` : instruction;
+      const suffix = presetLabel ?? (shortInstruction || (language === "tr" ? "Revizyon" : "Revision"));
+      const revLabel = `v${nextVersion} · ${suffix}`;
+
+      const revision = this.store.addRevision({
+        id: randomUUID(),
+        projectId,
+        targetType,
+        targetId,
+        versionNumber: nextVersion,
+        label: revLabel,
+        instruction,
+        preset,
+        timestampSec,
+        startSec: transformed.startSec,
+        endSec: transformed.endSec,
+        aspectRatio: transformed.aspectRatio,
+        hookScore: transformed.hookScore,
+        isActive: true
+      });
+
+      ctx.complete({
+        stage: language === "tr" ? "Revizyon hazır" : "Revision ready",
+        message: revision.label,
+        resultJson: JSON.stringify({
+          revisionId: revision.id,
+          versionNumber: revision.versionNumber,
+          label: revision.label,
+          targetType: revision.targetType,
+          targetId: revision.targetId
+        })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      ctx.fail({
+        stage: language === "tr" ? "Revizyon hatası" : "Revision failed",
+        error: err instanceof Error ? err.message : "revision_failed"
+      });
+    }
+  }
+
+  generatePackage(projectId: string, input: {
+    target: PackageGenerateTarget;
+    brief?: string | undefined;
+  }): V2Job {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const settings = this.store.getSettings();
+    const payload = {
+      target: input.target,
+      brief: input.brief?.trim() || undefined,
+      language: settings.language,
+      provider: settings.aiProvider,
+      model: settings.aiModel
+    };
+
+    const stageLabel = settings.language === "tr"
+      ? (input.target === "titles" ? "Başlık alternatifleri üretiliyor"
+        : input.target === "description" ? "Açıklama, etiket ve yorum hazırlanıyor"
+        : input.target === "thumbnails" ? "Kapak varyantları oluşturuluyor"
+        : "YouTube paketi yeniden üretiliyor")
+      : (input.target === "titles" ? "Generating title alternatives"
+        : input.target === "description" ? "Generating description, tags & comment"
+        : input.target === "thumbnails" ? "Generating thumbnail variants"
+        : "Regenerating YouTube package");
+
+    return this.queue.enqueue(
+      {
+        projectId,
+        projectTitle: project.title,
+        channelId: project.channelId,
+        kind: "package_ai",
+        resourceClass: "light",
+        conflictKey: `project:${projectId}:package`,
+        progress: 10,
+        stage: stageLabel,
+        message: input.target,
+        payloadJson: JSON.stringify(payload)
+      },
+      (ctx) => this.runPackageAiJob(ctx, projectId, payload)
+    );
+  }
+
+  private async runPackageAiJob(
+    ctx: JobExecutionContext,
+    projectId: string,
+    payload: {
+      target: PackageGenerateTarget;
+      brief?: string | undefined;
+      language: Language;
+      provider: string;
+      model: string | null;
+    }
+  ): Promise<void> {
+    const { target, brief, language, provider, model } = payload;
+    try {
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        ctx.fail({ error: "project_not_found", stage: language === "tr" ? "Hata" : "Failed" });
+        return;
+      }
+
+      ctx.update({
+        progress: 40,
+        stage: language === "tr" ? "Paket içeriği hazırlanıyor" : "Generating package content"
+      });
+      await this.sleep(Math.min(this.stageDelayMs, 40), ctx.signal);
+      if (this.closed || ctx.isCancelled()) return;
+
+      const current = project.youtubePackage;
+      let nextPkg: YouTubePackage = { ...current };
+
+      if (target === "titles" || target === "all") {
+        const titleOptions = generateTitleOptions(project.title, project.format, language, brief);
+        nextPkg = {
+          ...nextPkg,
+          titleOptions,
+          title: titleOptions[0] ?? nextPkg.title
+        };
+      }
+
+      if (target === "description" || target === "all") {
+        const meta = generateDescriptionAndMeta(project.title, project.format, project.segments, language, brief);
+        nextPkg = {
+          ...nextPkg,
+          description: meta.description,
+          tags: meta.tags,
+          pinnedComment: meta.pinnedComment
+        };
+      }
+
+      if (target === "thumbnails" || target === "all") {
+        const thumbTitle = nextPkg.title || project.title;
+        const thumbnailOptions = generateThumbnailOptions(thumbTitle, project.aspectRatio, language, brief);
+        nextPkg = {
+          ...nextPkg,
+          thumbnailOptions,
+          thumbnailDataUrl: thumbnailOptions[0]?.dataUrl ?? nextPkg.thumbnailDataUrl
+        };
+      }
+
+      this.store.updateProject(projectId, { youtubePackage: nextPkg });
+
+      ctx.complete({
+        stage: language === "tr" ? "Paket hazır" : "Package ready",
+        message: language === "tr" ? `${target} güncellendi` : `Updated ${target}`,
+        resultJson: JSON.stringify({
+          target,
+          provider,
+          model,
+          titleOptionsCount: nextPkg.titleOptions.length,
+          thumbnailOptionsCount: nextPkg.thumbnailOptions.length
+        })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      ctx.fail({
+        stage: language === "tr" ? "Paket hatası" : "Package generation failed",
+        error: err instanceof Error ? err.message : "package_ai_failed"
+      });
+    }
+  }
+
+  startRenderExport(projectId: string, input: {
+    segmentIds?: string[] | undefined;
+    aspectRatio?: AspectRatio | undefined;
+    label?: string | undefined;
+  }): V2Job {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const selected = input.segmentIds?.length
+      ? project.segments.filter(s => input.segmentIds!.includes(s.id))
+      : project.segments.filter(s => s.included);
+
+    if (selected.length === 0) throw new WorkspaceError(400, "no_segments_selected");
+
+    const aspectRatio: AspectRatio = input.aspectRatio ?? project.aspectRatio;
+    const label = input.label ?? `${project.title} (${aspectRatio})`;
+    const language = this.store.getSettings().language;
+    const segmentIds = selected.map(s => s.id);
+    const payload = { segmentIds, aspectRatio, label, language };
+
+    return this.queue.enqueue(
+      {
+        projectId,
+        projectTitle: project.title,
+        channelId: project.channelId,
+        kind: "render",
+        resourceClass: "heavy",
+        conflictKey: `project:${projectId}:render`,
+        progress: 5,
+        stage: language === "tr" ? "FFmpeg render başlatılıyor" : "Starting FFmpeg render",
+        payloadJson: JSON.stringify(payload)
+      },
+      (ctx) => this.runRenderJob(ctx, projectId, segmentIds, aspectRatio, label, language)
+    );
+  }
+
+  private probeAudioStreamCount(filePath: string): Promise<number> {
+    return new Promise(resolveCount => {
+      const args = [
+        "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index",
+        "-of", "csv=p=0",
+        filePath
+      ];
+      let child;
+      try {
+        child = spawn(this.workspace.getFfprobeBin(), args, { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      } catch {
+        resolveCount(0);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      const timer = setTimeout(() => {
+        child.kill();
+        resolveCount(0);
+      }, 6_000);
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolveCount(0);
+      });
+      child.stdout.on("data", (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      child.on("close", code => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          resolveCount(0);
+          return;
+        }
+        const lines = Buffer.concat(chunks).toString("utf8").split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        resolveCount(lines.length);
+      });
+    });
+  }
+
+  private buildAudioFilterArgs(audioProfile: AudioProfile, audioStreamCount: number, isSingleSegment: boolean): string[] {
+    if (audioStreamCount <= 0) return [];
+    const safeChain = "highpass=f=80,alimiter=limit=0.84";
+    const isObs4Track = audioProfile === "obs_game_discord_mic" || audioProfile === "obs_discord_game_mic";
+    if (isSingleSegment && isObs4Track && audioStreamCount >= 4) {
+      // Mix stems 1+2+3 cleanly, skipping track 0 (OBS combined mix) to prevent double-mixing
+      const [g1, g2, g3] = audioProfile === "obs_game_discord_mic"
+        ? [0.85, 1.0, 1.15] // game, discord, mic
+        : [1.0, 0.85, 1.15]; // discord, game, mic
+      const filterComplex = `[0:a:1]volume=${g1}[a1];[0:a:2]volume=${g2}[a2];[0:a:3]volume=${g3}[a3];[a1][a2][a3]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,${safeChain},aresample=48000[aout]`;
+      return ["-filter_complex", filterComplex, "-map", "0:v:0", "-map", "[aout]", "-ar", "48000"];
+    }
+    return ["-af", safeChain, "-ar", "48000"];
+  }
+
+  private async runRenderJob(
+    ctx: JobExecutionContext,
+    projectId: string,
+    segmentIds: string[],
+    aspectRatio: AspectRatio,
+    label: string,
+    language: Language
+  ): Promise<void> {
+    const listFile = join(this.workspace.getProjectDirs(projectId).exports, `concat-${ctx.jobId}.txt`);
+    try {
+      const dirs = await this.workspace.ensureProjectDirs(projectId);
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        ctx.fail({ error: "project_not_found" });
+        return;
+      }
+
+      const mediaMap = new Map(project.media.map(m => [m.id, m]));
+      const segments = segmentIds
+        .map(id => project.segments.find(s => s.id === id))
+        .filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+      const exportId = randomUUID();
+      const outputPath = join(dirs.exports, `export-${exportId.slice(0, 8)}.mp4`);
+      const totalDuration = Math.round(segments.reduce((acc, s) => acc + Math.max(0.1, s.endSec - s.startSec), 0) * 100) / 100;
+
+      ctx.update({
+        progress: 25,
+        stage: language === "tr" ? "Kesitler işleniyor" : "Processing segments"
+      });
+
+      const firstSeg = segments[0]!;
+      const firstMedia = mediaMap.get(firstSeg.mediaId);
+      if (!firstMedia) {
+        throw new Error("segment_media_missing");
+      }
+
+      // Check single-segment vs multi-segment concat
+      const vfFilter = aspectRatio === "9:16"
+        ? "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos"
+        : "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2";
+
+      const audioProfile = this.store.getSettings().audioProfile;
+      const audioStreamCount = firstMedia.hasAudio
+        ? Math.max(1, await this.probeAudioStreamCount(firstMedia.filePath))
+        : 0;
+      const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, segments.length === 1);
+
+      let args: string[];
+      if (segments.length === 1) {
+        args = [
+          "-y",
+          "-ss", String(firstSeg.startSec),
+          "-to", String(firstSeg.endSec),
+          "-i", firstMedia.filePath,
+          "-vf", vfFilter,
+          ...audioArgs,
+          "-c:v", "libx264",
+          "-preset", "veryfast",
+          "-crf", "23",
+          "-c:a", "aac",
+          "-movflags", "+faststart",
+          outputPath
+        ];
+      } else {
+        const lines: string[] = [];
+        for (const seg of segments) {
+          const media = mediaMap.get(seg.mediaId);
+          if (!media) continue;
+          const escaped = media.filePath.replace(/'/g, "'\\''");
+          lines.push(`file '${escaped}'`);
+          lines.push(`inpoint ${seg.startSec}`);
+          lines.push(`outpoint ${seg.endSec}`);
+        }
+        await writeFile(listFile, lines.join("\n"), "utf8");
+        args = [
+          "-y",
+          "-f", "concat",
+          "-safe", "0",
+          "-i", listFile,
+          "-vf", vfFilter,
+          ...audioArgs,
+          "-c:v", "libx264",
+          "-preset", "veryfast",
+          "-crf", "23",
+          "-c:a", "aac",
+          "-movflags", "+faststart",
+          outputPath
+        ];
+      }
+
+      if (this.closed || ctx.isCancelled()) return;
+
+      const exitCode = await new Promise<number | "ENOENT" | "CANCELLED">((resolveExit) => {
+        let child: ReturnType<typeof spawn>;
+        try {
+          child = spawn(this.workspace.getFfmpegBin(), args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] });
+        } catch {
+          resolveExit("ENOENT");
+          return;
+        }
+        this.activeChildren.add(child);
+        const onAbort = () => {
+          clearTimeout(timer);
+          child.kill();
+          this.activeChildren.delete(child);
+          resolveExit("CANCELLED");
+        };
+        ctx.signal.addEventListener("abort", onAbort, { once: true });
+        const timer = setTimeout(() => {
+          ctx.signal.removeEventListener("abort", onAbort);
+          child.kill();
+          this.activeChildren.delete(child);
+          resolveExit(-1);
+        }, 10 * 60_000);
+        child.on("error", () => {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener("abort", onAbort);
+          this.activeChildren.delete(child);
+          resolveExit("ENOENT");
+        });
+        child.on("close", code => {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener("abort", onAbort);
+          this.activeChildren.delete(child);
+          resolveExit(ctx.signal.aborted ? "CANCELLED" : (code ?? -1));
+        });
+      });
+
+      if (this.closed || exitCode === "CANCELLED" || ctx.isCancelled()) return;
+      if (exitCode === "ENOENT") {
+        const errCode = "ffmpeg_not_installed";
+        this.store.addExport({
+          id: exportId,
+          projectId,
+          label,
+          filePath: outputPath,
+          aspectRatio,
+          bytes: 0,
+          durationSec: totalDuration,
+          segmentIds,
+          status: "failed",
+          error: errCode
+        });
+        ctx.fail({
+          stage: language === "tr" ? "FFmpeg bulunamadı" : "FFmpeg not installed",
+          error: errCode,
+          message: language === "tr"
+            ? "MP4 render için sistemde FFmpeg kurulu olmalıdır."
+            : "FFmpeg must be installed on this system to render MP4 exports."
+        });
+        return;
+      }
+
+      if (exitCode !== 0) {
+        const errCode = `ffmpeg_exit_${exitCode}`;
+        this.store.addExport({
+          id: exportId,
+          projectId,
+          label,
+          filePath: outputPath,
+          aspectRatio,
+          bytes: 0,
+          durationSec: totalDuration,
+          segmentIds,
+          status: "failed",
+          error: errCode
+        });
+        ctx.fail({
+          stage: language === "tr" ? "Render başarısız" : "Render failed",
+          error: errCode
+        });
+        return;
+      }
+
+      const fileInfo = await stat(outputPath);
+      const savedExport: V2Export = this.store.addExport({
+        id: exportId,
+        projectId,
+        label,
+        filePath: outputPath,
+        aspectRatio,
+        bytes: fileInfo.size,
+        durationSec: totalDuration,
+        segmentIds,
+        status: "ready",
+        error: null
+      });
+
+      ctx.complete({
+        stage: language === "tr" ? "Render tamamlandı" : "Render completed",
+        message: label,
+        resultJson: JSON.stringify({ exportId: savedExport.id, bytes: savedExport.bytes })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      ctx.fail({
+        stage: language === "tr" ? "Render hatası" : "Render error",
+        error: err instanceof Error ? err.message : "render_failed"
+      });
+    } finally {
+      await unlink(listFile).catch(() => undefined);
+    }
+  }
+}

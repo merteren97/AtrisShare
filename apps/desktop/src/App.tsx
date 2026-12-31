@@ -1,314 +1,1326 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowUpRight, BrainCircuit, Check, ChevronRight, CircleAlert, Database, Clapperboard, FolderKanban, HardDrive,
-  CalendarClock, Send, LoaderCircle, NotebookPen, Plus, RefreshCw, Scissors, Search, Settings2, ShieldCheck, UsersRound, X } from "lucide-react";
-import type { WorkspaceAccount, WorkspaceContext, WorkspaceMemory, WorkspaceProject } from "../../../packages/domain/src/workspace.js";
-import { ApiError, request } from "./api";
-import { dictionaries, kindKeys, type Language, type TextKey } from "./i18n";
-import { useWorkspace } from "./use-workspace";
-import { Accounts, accountStatusKey, PlatformIcon } from "./Accounts";
-import { Titlebar } from "./Titlebar";
-import { Studio } from "./Studio";
-import { SocialPanel } from "./SocialPanel";
-import { QueuePanel } from "./QueuePanel";
-import { NativeSettings } from "./NativeSettings";
-import { MemoryExport } from "./MemoryExport";
-import { AppUpdater } from "./AppUpdater";
-import { ProjectCard, ProjectDialog, ProjectMenu, ProjectTrash, type ProjectAction, type ProjectDialogValue } from "./ProjectActions";
-import { notifyDue, onNativeOpenQueue } from "./native-desktop";
-import type { Occurrence } from "../../../packages/domain/src/scheduling.js";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "framer-motion";
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Columns3,
+  Info,
+  LayoutGrid,
+  Loader2,
+  RefreshCw,
+  SlidersHorizontal
+} from "lucide-react";
+import { Topbar } from "./components/Topbar.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
+import { QueueDrawer } from "./components/QueueDrawer.tsx";
+import { SettingsDrawer } from "./components/SettingsDrawer.tsx";
+import { OAuthSetupModal } from "./components/OAuthSetupModal.tsx";
+import { LocalChannelModal } from "./components/LocalChannelModal.tsx";
+import { ChannelHubView } from "./views/ChannelHubView.tsx";
+import { ChannelDraftsView } from "./views/ChannelDraftsView.tsx";
+import { StudioView } from "./views/StudioView.tsx";
+import { dictionaries } from "./i18n.ts";
+import {
+  activateRevision,
+  bootstrapRuntime,
+  cancelQueueJob,
+  checkYouTubeChannel,
+  connectYouTubeChannel,
+  createLocalYouTubeChannel,
+  createProject,
+  createRevision,
+  deleteMedia,
+  deleteProject,
+  deleteRevision,
+  disconnectYouTubeChannel,
+  generateAiEdit,
+  generatePackagePart,
+  getAiProviders,
+  getAppVersion,
+  getProject,
+  getProjectJobs,
+  getQueue,
+  getSettings,
+  getYouTubeHub,
+  importMediaPaths,
+  installNativeUpdate,
+  isTauri,
+  listProjects,
+  listenUpdateProgress,
+  pickVideoFilesBrowser,
+  pickVideoFilesNative,
+  pickWorkspaceFolder,
+  prepareNativeUpdate,
+  publishProjectExports,
+  renderProjectExport,
+  retryQueueJob,
+  saveYouTubeClientJson,
+  selectYouTubeChannel,
+  updateProject,
+  updateQueueLimits,
+  updateSettings,
+  uploadMediaFile
+} from "./lib/api.ts";
+import type {
+  AiProviderId,
+  AiProvidersResponse,
+  AppSettings,
+  AppStage,
+  AspectRatio,
+  DraftFilter,
+  JobItem,
+  Language,
+  PaceMode,
+  PackageAiTarget,
+  ProjectDetail,
+  ProjectFormat,
+  ProjectSummary,
+  QueueState,
+  RevisionPreset,
+  RevisionTargetType,
+  StudioLayoutMode,
+  StudioStep,
+  ThemeMode,
+  TimelineSegment,
+  ToastMessage,
+  UpdateStatus,
+  YouTubeHubState,
+  YouTubePackage
+} from "./lib/types.ts";
 
-type Page = "studio" | "social" | "queue" | "workspace" | "memory" | "accounts" | "settings";
-type Modal = { type: "project" } | { type: "memory" | "delete"; entry: WorkspaceMemory | null };
-const platformNames = { youtube: "YouTube", x: "X", tiktok: "TikTok", linkedin: "LinkedIn", local: "Local" };
-const nav = [{ id: "studio", icon: Clapperboard }, { id: "social", icon: Send }, { id: "queue", icon: CalendarClock }, { id: "workspace", icon: FolderKanban }, { id: "memory", icon: BrainCircuit },
-  { id: "accounts", icon: UsersRound }, { id: "settings", icon: Settings2 }] as const;
+function resolveTheme(mode: ThemeMode): "dark" | "light" {
+  if (mode === "system") {
+    return typeof window !== "undefined" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+  return mode;
+}
 
-function preference(key: string, fallback: string): string {
-  try { return localStorage.getItem(key) ?? fallback; } catch { return fallback; }
-}
-function remember(key: string, value: string): void {
-  try { localStorage.setItem(key, value); } catch { /* Preferences remain available in memory. */ }
-}
-function Empty({ icon, title, description, action }: { icon: ReactNode; title: string; description: string; action?: ReactNode }) {
-  return <div className="empty-state"><span className="empty-icon">{icon}</span><h2>{title}</h2><p>{description}</p>{action}</div>;
-}
-function MemoryCard({ entry, t, date, onEdit, onDelete }: {
-  entry: WorkspaceMemory; t: (key: TextKey) => string; date: (value: string) => string;
-  onEdit: (entry: WorkspaceMemory) => void; onDelete: (entry: WorkspaceMemory) => void;
-}) {
-  return <article className="memory-card">
-    <div className="memory-card-top"><span className="category-label">{t(kindKeys[entry.kind])}</span>
-      <span className={`badge ${entry.reviewState === "confirmed" ? "positive" : "suggested"}`}>{entry.reviewState === "confirmed" && <Check size={11} />}{t(entry.reviewState)}</span></div>
-    <p className="note-content">{entry.text}</p>
-    <div className="memory-meta"><span>{t("manual")} · {date(entry.updatedAt)}</span><span>{t("revision")} {entry.revision}</span></div>
-    <details className="provenance"><summary>{t("source")}</summary><span>{entry.provenance.sourceId}</span><time dateTime={entry.provenance.recordedAt}>{date(entry.provenance.recordedAt)}</time></details>
-    <div className="card-actions"><button className="text-button" onClick={() => onEdit(entry)}>{t("edit")}</button>
-      <button className="text-button danger-text" onClick={() => onDelete(entry)}>{t("delete")}</button></div>
-  </article>;
-}
+const EMPTY_QUEUE: QueueState = {
+  limits: { maxHeavy: 1, maxLight: 4 },
+  running: [],
+  queued: [],
+  recent: []
+};
 
 export function App() {
-  const [language, setLanguage] = useState<Language>(() => preference("atris-share-language", "tr") === "en" ? "en" : "tr");
-  const [theme, setTheme] = useState(() => preference("atris-share-theme", "dark") === "light" ? "light" : "dark");
-  const [page, setPage] = useState<Page>("studio");
-  const [studioTab, setStudioTab] = useState<"media" | "publishing">("media");
-  const [modal, setModal] = useState<Modal | null>(null);
-  const [projectDialog, setProjectDialog] = useState<ProjectDialogValue | null>(null);
-  const [projectView, setProjectView] = useState<"active" | "trashed">("active");
-  const [trashVersion, setTrashVersion] = useState(0);
-  const [pending, setPending] = useState(false);
-  const [formError, setFormError] = useState<unknown>(null);
-  const [notice, setNotice] = useState<TextKey | null>(null);
-  const [search, setSearch] = useState("");
-  const [category, setCategory] = useState("");
-  const [review, setReview] = useState("");
-  const [dueReviews, setDueReviews] = useState<Occurrence[]>([]);
-  const dueRef = useRef<Occurrence[]>([]);
-  const returnFocus = useRef<HTMLElement | null>(null);
-  const ws = useWorkspace();
-  const t = (key: TextKey) => dictionaries[language][key];
-  const state = ws.snapshot;
-  const context = state?.context ?? null;
-  const account = state?.accounts.find(item => item.id === context?.accountId);
-  const project = state?.projects.find(item => item.id === context?.projectId);
-  const openQueue = useRef(() => {});
-  openQueue.current = () => {
-    const due = dueRef.current[0];
-    if (due) void ws.chooseContext(due.context).then(() => setPage("queue"));
-    else setPage("queue");
-  };
-  const date = (value: string) => new Intl.DateTimeFormat(language === "tr" ? "tr-TR" : "en-GB", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
-  const errorText = (error: unknown) => {
-    if (error instanceof ApiError) {
-      if (error.code === "revision_conflict") return t("revisionConflict");
-      if (error.code === "invalid_input") return t("invalidInput");
-      if (error.code === "project_not_found") return t("projectUnavailable");
-      if (["context_not_found", "memory_not_found", "context_required"].includes(error.code)) return t("missingContext");
-      if (["unauthorized", "connection_failed", "invalid_runtime"].includes(error.code)) return t("connectionError");
-      const youtubeErrors: Record<string, TextKey> = {
-        youtube_no_channel: "youtubeNoChannel", youtube_token_failed: "youtubeTokenFailed",
-        youtube_not_configured: "youtubeSetupHelp", vault_unavailable: "youtubeVaultRequired", youtube_missing_scope: "youtubeMissingScope",
-        youtube_channel_mismatch: "youtubeChannelMismatch", youtube_identity_mismatch: "youtubeIdentityMismatch", youtube_reauth_required: "youtubeReauthHelp",
-        youtube_consent_denied: "youtubeConsentDenied", youtube_session_expired: "youtubeExpired", youtube_refresh_missing: "youtubeRefreshMissing",
-        youtube_access_denied: "youtubeAccessDenied", youtube_revoke_failed: "youtubeRevokeFailed", youtube_already_connected: "youtubeAlreadyConnected",
-        youtube_session_active: "youtubeSessionActive", connection_conflict: "youtubeConnectionConflict", youtube_session_not_found: "youtubeExpired"
-      };
-      if (youtubeErrors[error.code]) return t(youtubeErrors[error.code]!);
-      if (error.code.startsWith("youtube_")) return t("youtubeOperationFailed");
-      return t("operationFailed");
-    }
-    return t("connectionError");
-  };
-  useEffect(() => { document.documentElement.dataset.theme = theme; remember("atris-share-theme", theme); }, [theme]);
-  useEffect(() => { document.documentElement.lang = language; remember("atris-share-language", language); }, [language]);
-  useEffect(() => {
-    document.getElementById("main-content")?.scrollTo({ top: 0 });
-  }, [page]);
-  useEffect(() => {
-    const abort = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
-      try {
-        const occurrences: Occurrence[] = []; let next: { dueAt: string; id: string } | null = null;
-        do {
-          const q: string = next ? `?${new URLSearchParams({ afterId: next.id, afterDueAt: next.dueAt })}` : "";
-          const page: { occurrences: Occurrence[]; next: { dueAt: string; id: string } | null } = await request(`/api/queue/notifications${q}`, "GET", undefined, abort.signal);
-          occurrences.push(...page.occurrences); next = page.next;
-        } while (next && !abort.signal.aborted);
-        const result = { occurrences };
-        if (abort.signal.aborted) return;
-        dueRef.current = result.occurrences; setDueReviews(result.occurrences);
-        for (const o of result.occurrences) {
-          if (abort.signal.aborted) break;
-          await notifyDue({ id: `${o.context.accountId}:${o.id}`, title: "AtrisShare", body: language === "tr" ? "Zamanlanmış bir içerik inceleme kutusunda onayını bekliyor." : "A scheduled item is waiting for your approval in the review inbox." });
-        }
-      } catch { /* Inbox/queue remains authoritative when optional reminders fail. */ }
-      finally { if (!abort.signal.aborted) timer = setTimeout(() => { void poll(); }, 5000); }
-    };
-    void poll();
-    return () => { abort.abort(); if (timer) clearTimeout(timer); };
-  }, [language]);
-  useEffect(() => {
-    let dispose: (() => void) | undefined, cancelled = false;
-    void onNativeOpenQueue(() => openQueue.current()).then(fn => { if (cancelled) fn(); else dispose = fn; });
-    return () => { cancelled = true; dispose?.(); };
+  const [bootState, setBootState] = useState<"loading" | "ready" | "error">("loading");
+  const [bootError, setBootError] = useState<string | null>(null);
+
+  const [stage, setStage] = useState<AppStage>("hub");
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [draftFilter, setDraftFilter] = useState<DraftFilter>("all");
+  const [studioStep, setStudioStep] = useState<StudioStep>(2);
+  const [layoutMode, setLayoutMode] = useState<StudioLayoutMode>("balanced");
+
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [aiProviders, setAiProviders] = useState<AiProvidersResponse | null>(null);
+  const [aiProvidersLoading, setAiProvidersLoading] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>("dark");
+  const [language, setLanguage] = useState<Language>("tr");
+
+  const [hub, setHub] = useState<YouTubeHubState | null>(null);
+  const [oauthModalOpen, setOauthModalOpen] = useState(false);
+  const [localChannelModalOpen, setLocalChannelModalOpen] = useState(false);
+  const [queueDrawerOpen, setQueueDrawerOpen] = useState(false);
+  const [settingsDrawerOpen, setSettingsDrawerOpen] = useState(false);
+  const [settingsHighlightUpdates, setSettingsHighlightUpdates] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>({
+    state: "idle",
+    currentVersion: "1.0.0",
+    nextVersion: null,
+    downloaded: 0,
+    total: null,
+    error: null
+  });
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+
+  const [allProjects, setAllProjects] = useState<ProjectSummary[]>([]);
+  const [channelProjects, setChannelProjects] = useState<ProjectSummary[]>([]);
+  const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
+  const [projectJobs, setProjectJobs] = useState<JobItem[]>([]);
+  const [titleDraft, setTitleDraft] = useState("");
+
+  const [queue, setQueue] = useState<QueueState>(EMPTY_QUEUE);
+  const [updatingLimit, setUpdatingLimit] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastSeq = useRef(0);
+  const startupUpdateCheckedRef = useRef(false);
+
+  const dict = dictionaries[language];
+  const resolvedTheme = useMemo(() => resolveTheme(themeMode), [themeMode]);
+
+  const notify = useCallback((kind: ToastMessage["kind"], text: string) => {
+    const id = ++toastSeq.current;
+    setToasts((prev) => [...prev.slice(-3), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
   }, []);
+
   useEffect(() => {
-    setModal(null); setProjectDialog(null); setSearch(""); setCategory(""); setReview("");
-  }, [context?.accountId, context?.projectId]);
-  useEffect(() => { setProjectView("active"); }, [context?.accountId]);
+    const root = document.documentElement;
+    root.classList.toggle("dark", resolvedTheme === "dark");
+    root.setAttribute("data-theme", resolvedTheme);
+    root.setAttribute("lang", language);
+  }, [resolvedTheme, language]);
+
   useEffect(() => {
-    if (!notice) return;
-    const timeout = setTimeout(() => setNotice(null), 4500);
-    return () => clearTimeout(timeout);
-  }, [notice]);
-  function open(value: Modal) { returnFocus.current = document.activeElement as HTMLElement | null; setFormError(null); setModal(value); }
-  async function mutate(action: () => Promise<void>, message: TextKey) {
-    if (pending) return;
-    setPending(true); setFormError(null);
-    try { await action(); setModal(null); setNotice(message); await ws.refresh(); }
-    catch (error) { setFormError(error); }
-    finally { setPending(false); }
-  }
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const data = new FormData(event.currentTarget);
-    const text = (key: string) => String(data.get(key) ?? "");
-    if (modal?.type === "project") {
-      const target = text("accountId");
-      void mutate(async () => {
-        const owner = target === "local" ? state?.accounts.find(a => a.platform === "local") ?? await request<WorkspaceAccount>("/api/accounts", "POST", { displayName: t("personalWorkspace"), platform: "local" }) : state?.accounts.find(a => a.id === target);
-        if (!owner) throw new ApiError("context_not_found");
-        const created = await request<WorkspaceProject>("/api/projects", "POST", { accountId: owner.id, name: text("name"), description: text("description") });
-        await request("/api/context", "PUT", { accountId: owner.id, projectId: created.id });
-        setStudioTab("media"); setPage("studio");
-      }, "projectCreated");
-    } else if (modal?.type === "memory" && context) {
-      const entry = modal.entry;
-      const scope = context;
-      void mutate(async () => {
-        const input = { context: scope, text: text("text"), kind: text("kind"), reviewState: text("reviewState") };
-        await request(entry ? `/api/memory/${entry.id}` : "/api/memory", entry ? "PATCH" : "POST",
-          entry ? { ...input, expectedRevision: entry.revision } : input);
-      }, "noteSaved");
-    } else if (modal?.type === "delete" && context && modal.entry) {
-      const entry = modal.entry;
-      const scope = context;
-      void mutate(async () => {
-        await request(`/api/memory/${entry.id}`, "DELETE", { context: scope, expectedRevision: entry.revision });
-      }, "noteDeleted");
+    setTitleDraft(activeProject?.title ?? "");
+  }, [activeProject?.id, activeProject?.title]);
+
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const refreshQueue = useCallback(async () => {
+    try {
+      const next = await getQueue();
+      setQueue(next);
+      return next;
+    } catch {
+      return null;
     }
-  }
-  const addMemory = <button className="button primary" disabled={!context || ws.loading} onClick={() => open({ type: "memory", entry: null })}><Plus size={16} />{t("newMemory")}</button>;
-  const addProject = <button className="button primary" disabled={ws.loading || !state} onClick={() => open({ type: "project" })}><Plus size={16} />{t("newProject")}</button>;
-  const addAccount = <button className="button primary" disabled={ws.loading || !state} onClick={() => setPage("accounts")}><Plus size={16} />{t("connectAccount")}</button>;
-  const visibleMemory = ws.memory.filter(entry => (!category || entry.kind === category) && (!review || entry.reviewState === review) &&
-    entry.text.toLocaleLowerCase(language).includes(search.toLocaleLowerCase(language)));
-  function scopeLabel(scope: WorkspaceContext) { return state?.projects.find(p => p.id === scope.projectId)?.name ?? t("accountScope"); }
-  const memoryCard = (entry: WorkspaceMemory) => <MemoryCard key={entry.id} entry={entry} t={t} date={date}
-    onEdit={value => open({ type: "memory", entry: value })} onDelete={value => open({ type: "delete", entry: value })} />;
-  const modalTitle = modal?.type === "project" ? t("newProject") : modal?.type === "delete" ? t("deleteTitle") : modal?.type === "memory" && modal.entry ? t("edit") : t("newMemory");
-  function openProject(item: WorkspaceProject) {
-    void ws.chooseContext({ accountId: item.accountId, projectId: item.id }); setStudioTab("media"); setPage("studio");
-  }
-  function projectAction(action: ProjectAction, item: WorkspaceProject, trigger: HTMLElement | null) {
-    setProjectDialog({ action, project: item, trigger });
-  }
-  const projectCards = <div className="project-grid">{state?.projects.map(item => <ProjectCard key={item.id} project={item} t={t}
-    selected={project?.id === item.id} disabled={ws.loading} onOpen={openProject} onAction={projectAction} />)}</div>;
-  const projectSelector = <label className="project-select"><span>{t("project")}</span><select aria-label={t("project")} value={context?.projectId ?? ""} disabled={!context || ws.loading}
-    onChange={event => { if (context) void ws.chooseContext({ accountId: context.accountId, projectId: event.target.value || null }); }}>
-    <option value="">{t("accountScope")}</option>{state?.projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>;
+  }, []);
 
-  return <div className="desktop-shell"><Titlebar language={language} /><AppUpdater language={language} /><div className="app-shell">
-    <aside className="sidebar" aria-label="AtrisShare">
-      <button className="button sidebar-create" disabled={ws.loading || !state} title={t("newProject")} onClick={() => open({ type: "project" })}><Plus size={16} /><span>{t("newProject")}</span></button>
-      <div className="sidebar-label">{t("studioLabel")}</div>
-      <nav aria-label={t("workspace")}>{nav.map(item => <button key={item.id} className={`nav-item ${page === item.id ? "active" : ""}`} aria-current={page === item.id ? "page" : undefined}
-        title={t(item.id)} onClick={() => { if (item.id === "studio") setStudioTab("media"); setPage(item.id); }}><item.icon size={18} /><span>{t(item.id)}</span>{item.id === "memory" && <small>{ws.memory.length}</small>}</button>)}</nav>
-      <a className="hub-link" href="https://atrishub.com" target="_blank" rel="noreferrer">AtrisHub <ArrowUpRight size={14} /></a>
-    </aside>
+  const refreshProjects = useCallback(async (channelId?: string | null) => {
+    const all = await listProjects();
+    setAllProjects(all);
+    const target = channelId !== undefined ? channelId : selectedChannelId;
+    if (target) {
+      try {
+        const filtered = await listProjects(target);
+        setChannelProjects(filtered);
+      } catch {
+        setChannelProjects(all.filter((p) => p.channelId === target));
+      }
+    } else {
+      setChannelProjects(all.filter((p) => !p.channelId));
+    }
+  }, [selectedChannelId]);
 
-    <div className="main-shell">
-      <header className="topbar"><div className="breadcrumb">AtrisShare <ChevronRight size={14} /><strong>{t(page)}</strong></div>
-        <div className="topbar-right"><span className={`connection ${ws.error ? "offline" : ""}`}><span />{ws.error ? t("retry") : t("saved")}</span>
-          <button className="icon-button" aria-label={t("retry")} title={t("retry")} disabled={ws.loading} onClick={() => { void ws.refresh(true); }}><RefreshCw size={16} className={ws.loading ? "spinning" : ""} /></button></div></header>
+  const refreshHub = useCallback(async () => {
+    const data = await getYouTubeHub();
+    setHub(data);
+    return data;
+  }, []);
 
-      {page !== "accounts" && page !== "settings" && <div className="context-bar" aria-label={t("scopeDescription")}>
-        <label><span>{t("account")}</span><div className="context-select">{account && <PlatformIcon platform={account.platform} />}<select aria-label={t("account")} value={context?.accountId ?? ""} disabled={!state?.accounts.length || ws.loading}
-          onChange={event => { void ws.chooseContext({ accountId: event.target.value, projectId: null }); }}>
-          {!state?.accounts.length && <option value="">{t("noAccount")}</option>}{state?.accounts.map(item => <option key={item.id} value={item.id}>{item.displayName}</option>)}</select>{account && <span className={`badge ${account.status === "connected" ? "positive" : "demo-badge"}`}>{t(accountStatusKey(account))}</span>}</div></label>
-        <span className="context-divider" />
-        {project ? <ProjectMenu header project={project} t={t} disabled={ws.loading} onOpen={openProject} onAction={projectAction}>{projectSelector}</ProjectMenu> : projectSelector}
-        {context && <button className="text-button context-new" disabled={ws.loading || !state} onClick={() => open({ type: "project" })}><Plus size={14} />{t("newProject")}</button>}
-        <div className="context-saved"><Database size={13} /><span>{t("local")}</span></div>
-      </div>}
+  const refreshAiProviders = useCallback(async () => {
+    setAiProvidersLoading(true);
+    try {
+      const data = await getAiProviders();
+      setAiProviders(data);
+      return data;
+    } catch {
+      return null;
+    } finally {
+      setAiProvidersLoading(false);
+    }
+  }, []);
 
-      <main id="main-content" data-page={page} aria-busy={ws.loading}>
-        {!!dueReviews.length && <div className="queue-reminder" role="status"><CalendarClock size={17} /><span>{language === "tr" ? `${dueReviews.length} zamanlanmış içerik onay bekliyor.` : `${dueReviews.length} scheduled items await approval.`}</span><button className="text-button" onClick={() => openQueue.current()}>{t("queue")}<ChevronRight size={14} /></button></div>}
-        {!!ws.error && <div className="error-banner" role="alert"><CircleAlert size={17} /><span>{errorText(ws.error)}</span><button className="text-button" onClick={() => { void ws.refresh(true); }}>{t("retry")}</button></div>}
-        {ws.loading && !state ? <div className="loading-state" role="status"><LoaderCircle className="spinning" />{t("loading")}</div> : state && <>
-          {page === "studio" && (context && account && context.projectId ? <Studio key={`${context.accountId}:${context.projectId}`} context={context} account={account} language={language} errorText={errorText} initialTab={studioTab} projectName={project?.name ?? ""} /> : <>
-            <div className="page-heading"><div><p className="eyebrow">{t("studioLabel")}</p><h1>{t("editorStartTitle")}</h1><p>{t("editorStartHelp")}</p></div></div>
-            <section className="editor-launch panel"><span className="editor-launch-icon"><Scissors size={28} strokeWidth={1.5} /></span><div><h2>{t("startEditing")}</h2><p>{t("localProjectHelp")}</p></div><button className="button primary" onClick={() => open({ type: "project" })}><Plus size={16} />{t("newProject")}</button></section>
-            {!!state.projects.length && <section className="section"><div className="section-heading"><h2>{t("recentProjects")}</h2><span className="count">{state.projects.length}</span></div>{projectCards}</section>}
-            <div className="workflow-links">{([{ icon: Scissors, title: "workflowEdit", help: "workflowEditHelp", action: () => open({ type: "project" }) }, { icon: UsersRound, title: "workflowConnect", help: "workflowConnectHelp", action: () => setPage("accounts") }, { icon: CalendarClock, title: "workflowPublish", help: "workflowPublishHelp", action: () => setPage("queue") }] as const).map((item, index) => <button key={item.title} onClick={item.action}><span className="workflow-number">0{index + 1}</span><item.icon size={19} /><strong>{t(item.title)}</strong><span>{t(item.help)}</span><ChevronRight size={15} /></button>)}</div>
-          </>)}
-          {page === "social" && <SocialPanel mode="compose" language={language} context={context} onOpenAccounts={() => setPage("accounts")} onAccountsChanged={() => { void ws.refresh(); }} />}
-          {page === "queue" && (context?.projectId ? <QueuePanel context={context} language={language} onReview={(kind, target) => { void ws.chooseContext(target).then(() => { setStudioTab("publishing"); setPage(kind === "youtube" ? "studio" : "social"); }); }} /> : <div className="panel"><Empty icon={<CalendarClock size={26} />} title={t("chooseStudioProject")} description={t("queueStartHelp")} action={account ? addProject : <button className="button primary" onClick={() => setPage("accounts")}>{t("accounts")}</button>} /></div>)}
-          {page === "workspace" && <>
-            <div className="page-heading"><div><p className="eyebrow">{t("workspace")}</p><h1>{t("homeTitle")}</h1><p>{t("homeDescription")}</p></div>{addProject}</div>
-            {!account ? <div className="panel welcome"><Empty icon={<FolderKanban size={30} />} title={t("welcomeTitle")} description={t("welcomeDescription")} action={addProject} /></div> : <>
-              <div className="target-strip"><PlatformIcon platform={account.platform} /><div><strong>{account.displayName}</strong><p>{t(account.platform === "local" ? "localAccountNotice" : account.status === "demo" ? "demoNotice" : account.platform !== "youtube" ? account.status === "connected" ? "connectedAccountNotice" : "disconnectedAccountNotice" : account.status === "connected" ? "youtubeAccountNotice" : "youtubeDisconnectedNotice")}</p></div><span className={`badge ${account.status === "connected" ? "positive" : "suggested"}`}>{platformNames[account.platform]} · {t(accountStatusKey(account))}</span></div>
-              <section className="section"><div className="section-heading"><div><h2>{t("projects")} <span className="count">{state.projects.length}</span></h2><p>{t("projectsDescription")}</p></div></div>
-                <div className="project-view-switch" role="group" aria-label={t("projects")}><button className={`button ${projectView === "active" ? "subtle" : "secondary"}`} aria-pressed={projectView === "active"} onClick={() => setProjectView("active")}>{t("activeProjects")}</button><button className={`button ${projectView === "trashed" ? "subtle" : "secondary"}`} aria-pressed={projectView === "trashed"} onClick={() => setProjectView("trashed")}>{t("projectTrash")}</button></div>
-                {projectView === "trashed" ? <ProjectTrash key={account.id} accountId={account.id} t={t} date={date} errorText={errorText} version={trashVersion}
-                  onRestore={(item, trigger) => projectAction("restore", item, trigger)} /> : state.projects.length ? projectCards
-                  : <div className="panel"><Empty icon={<FolderKanban size={24} />} title={t("noProjects")} description={t("noProjectsDescription")} action={addProject} /></div>}
-              </section>
-              <section className="section"><div className="section-heading"><div><h2>{t("recentMemory")}</h2><p>{scopeLabel(context!)}</p></div><button className="text-button" onClick={() => setPage("memory")}>{t("viewAll")}<ArrowUpRight size={14} /></button></div>
-                {ws.memory.length ? <div className="memory-grid">{ws.memory.slice(0, 3).map(memoryCard)}</div> : <div className="inline-empty"><BrainCircuit size={20} /><span>{t("memoryEmpty")}</span><button className="text-button" onClick={() => open({ type: "memory", entry: null })}>{t("newMemory")}<Plus size={14} /></button></div>}
-              </section>
-            </>}
-          </>}
+  const loadAll = useCallback(async () => {
+    setBootState("loading");
+    setBootError(null);
+    try {
+      await bootstrapRuntime();
+      const [loadedSettings, loadedHub, loadedProjects] = await Promise.all([
+        getSettings(),
+        getYouTubeHub(),
+        listProjects()
+      ]);
+      setSettings(loadedSettings);
+      setThemeMode(loadedSettings.theme || "dark");
+      setLanguage(loadedSettings.language === "en" ? "en" : "tr");
+      setHub(loadedHub);
+      setAllProjects(loadedProjects);
+      setChannelProjects(loadedProjects);
+      void refreshQueue();
+      void refreshAiProviders();
+      setBootState("ready");
+    } catch (err) {
+      setBootError(err instanceof Error ? err.message : dict.errors.bootstrapFailed);
+      setBootState("error");
+    }
+  }, [dict.errors.bootstrapFailed, refreshAiProviders, refreshQueue]);
 
-          {page === "memory" && <>
-            <div className="page-heading"><div><p className="eyebrow">{t("memory")}</p><h1>{t("memoryTitle")}</h1><p>{t("memoryDescription")}</p></div><div className="studio-heading-actions">{context && <MemoryExport context={context} language={language} />}{addMemory}</div></div>
-            <div className="memory-toolbar"><label className="search-field"><Search size={16} /><input aria-label={t("searchLabel")} placeholder={t("search")} value={search} onChange={event => setSearch(event.target.value)} /></label>
-              <select aria-label={t("category")} value={category} onChange={event => setCategory(event.target.value)}><option value="">{t("allKinds")}</option>{Object.entries(kindKeys).map(([value, key]) => <option key={value} value={value}>{t(key)}</option>)}</select>
-              <select aria-label={t("state")} value={review} onChange={event => setReview(event.target.value)}><option value="">{t("allStates")}</option><option value="confirmed">{t("confirmed")}</option><option value="suggested">{t("suggested")}</option></select></div>
-            <div className="list-caption"><span>{context ? `${account?.displayName} / ${scopeLabel(context)}` : t("noAccount")}</span><span>{visibleMemory.length} {t("records")}</span></div>
-            {ws.loading ? <div className="loading-state" role="status"><LoaderCircle className="spinning" />{t("loading")}</div> : visibleMemory.length ? <div className="memory-grid">{visibleMemory.map(memoryCard)}</div>
-              : <div className="panel"><Empty icon={<BrainCircuit size={27} />} title={ws.memory.length ? t("noResults") : t("memoryEmpty")} description={t("memoryEmptyDescription")} action={context ? addMemory : addAccount} /></div>}
-          </>}
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
 
-          {page === "accounts" && <Accounts language={language} accounts={state.accounts} selectedId={account?.id} vaultAvailable={state.vault.available} loading={ws.loading}
-            t={t} errorText={errorText} refresh={ws.refresh} choose={accountId => { void ws.chooseContext({ accountId, projectId: null }); }} />}
+  const handleCheckUpdates = useCallback(
+    async (silent = false) => {
+      setUpdateStatus((prev) => {
+        if (prev.state === "downloading" || prev.state === "checking") return prev;
+        if (prev.state === "ready" && silent) return prev;
+        return {
+          ...prev,
+          state: silent ? prev.state : "checking",
+          downloaded: 0,
+          total: null,
+          error: null
+        };
+      });
+      const result = await prepareNativeUpdate();
+      setUpdateStatus((prev) => {
+        switch (result.status) {
+          case "ready":
+            return {
+              ...prev,
+              state: "ready",
+              nextVersion: result.version,
+              error: null
+            };
+          case "up_to_date":
+            return {
+              ...prev,
+              state: "up_to_date",
+              nextVersion: null,
+              downloaded: 0,
+              total: null,
+              error: null
+            };
+          case "development":
+            return {
+              ...prev,
+              state: "development",
+              nextVersion: null,
+              error: null
+            };
+          case "package_manager":
+            return {
+              ...prev,
+              state: "package_manager",
+              nextVersion: null,
+              error: null
+            };
+          case "busy":
+            return silent
+              ? prev
+              : {
+                  ...prev,
+                  state: prev.state === "checking" ? "idle" : prev.state,
+                  error: "update_busy"
+                };
+          case "error":
+            return {
+              ...prev,
+              state: "error",
+              error: result.error
+            };
+        }
+      });
+      if (!silent) {
+        if (result.status === "ready") {
+          notify("success", `v${result.version} ${dict.settings.updateStatusReady}`);
+        } else if (result.status === "up_to_date") {
+          notify("info", dict.settings.updateStatusUpToDate);
+        } else if (result.status === "busy") {
+          notify("info", dict.settings.updateErrorBusy);
+        } else if (result.status === "error") {
+          notify(
+            "error",
+            result.error === "update_download_failed"
+              ? dict.settings.updateErrorDownload
+              : dict.settings.updateErrorGeneric
+          );
+        }
+      }
+    },
+    [
+      dict.settings.updateErrorBusy,
+      dict.settings.updateErrorDownload,
+      dict.settings.updateErrorGeneric,
+      dict.settings.updateStatusReady,
+      dict.settings.updateStatusUpToDate,
+      notify
+    ]
+  );
 
-          {page === "settings" && <div className="settings-page">
-            <div className="page-heading"><div><p className="eyebrow">{t("settings")}</p><h1>{t("settingsTitle")}</h1><p>{t("settingsDescription")}</p></div><span className="version">v{state.version}</span></div>
-            <div className="settings-stack">
-            <section className="settings-panel panel"><header className="native-settings__heading"><Settings2 size={18} aria-hidden="true" /><div><h2>{t("appearance")}</h2><p>{t("appearanceHelp")}</p></div></header>
-              <div className="setting-row"><label htmlFor="theme">{t("theme")}</label><select id="theme" value={theme} onChange={event => setTheme(event.target.value)}><option value="dark">{t("dark")}</option><option value="light">{t("light")}</option></select></div>
-              <div className="setting-row"><label htmlFor="language">{t("language")}</label><select id="language" value={language} onChange={event => setLanguage(event.target.value as Language)}><option value="tr">Türkçe</option><option value="en">English</option></select></div></section>
-            <NativeSettings language={language} />
-            <section className="settings-panel panel"><header className="native-settings__heading"><HardDrive size={18} aria-hidden="true" /><div><h2>{t("storage")}</h2><p>{t("storageHelp")}</p></div></header>
-              <div className="setting-row data-row"><span>{t("dataDirectory")}</span><code>{state.dataDirectory}</code></div>
-              <div className="setting-row"><span>{t("database")}</span><span>SQLite · WAL</span></div>
-              <div className="setting-row"><div><span>{t("vault")}</span><p>{t("vaultDescription")}</p></div><span className="vault-status"><ShieldCheck size={15} />{state.vault.available ? t("vaultReady") : t("vaultUnavailable")}</span></div>
-              <div className="setting-row"><div><span>{t("session")}</span><p>{t("sessionDescription")}</p></div><span className="badge positive">{t("local")}</span></div></section>
-            <section className="settings-panel panel"><header className="native-settings__heading"><NotebookPen size={18} aria-hidden="true" /><div><h2>{t("audit")}</h2><p>{t("auditDescription")}</p></div></header>
-              {ws.audit.length ? <ul className="audit-list">{ws.audit.map(event => <li key={event.id}><span className="audit-dot" /><span>{event.action in dictionaries[language] ? t(event.action as TextKey) : event.action}</span><time dateTime={event.recordedAt}>{date(event.recordedAt)}</time></li>)}</ul> : <p className="section-note">{t("noAudit")}</p>}</section>
-            </div>
-          </div>}
-        </>}
-      </main>
-      <footer className="statusbar"><span><span className={`status-dot ${ws.error ? "offline-dot" : ""}`} />{ws.error ? t("connectionError") : ws.loading ? t("loading") : t("connected")}</span><span>{account?.displayName ?? "AtrisShare"}{context && <> / {scopeLabel(context)}</>}</span></footer>
+  const handleInstallUpdate = useCallback(async () => {
+    setInstallingUpdate(true);
+    try {
+      await installNativeUpdate();
+    } catch (err) {
+      const code =
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+            ? err.message
+            : "update_install_failed";
+      setUpdateStatus((prev) => ({
+        ...prev,
+        state: "error",
+        error: code
+      }));
+      notify(
+        "error",
+        code === "update_busy"
+          ? dict.settings.updateErrorBusy
+          : dict.settings.updateErrorInstall
+      );
+      setInstallingUpdate(false);
+    }
+  }, [dict.settings.updateErrorBusy, dict.settings.updateErrorInstall, notify]);
+
+  // Load app version, subscribe to native update progress, and run silent check on Tauri startup
+  useEffect(() => {
+    let active = true;
+    const unlisten = listenUpdateProgress(({ downloaded, total }) => {
+      if (!active) return;
+      setUpdateStatus((prev) => ({
+        ...prev,
+        state: "downloading",
+        downloaded,
+        total,
+        error: null
+      }));
+    });
+    void getAppVersion().then((version) => {
+      if (!active) return;
+      setUpdateStatus((prev) => ({ ...prev, currentVersion: version }));
+    });
+    if (isTauri() && !startupUpdateCheckedRef.current) {
+      startupUpdateCheckedRef.current = true;
+      void handleCheckUpdates(true);
+    }
+    return () => {
+      active = false;
+      unlisten();
+    };
+  }, [handleCheckUpdates]);
+
+  // Poll global smart queue (faster while drawer is open or jobs active)
+  const activeJobCount = queue.running.length + queue.queued.length;
+  useEffect(() => {
+    if (bootState !== "ready") return;
+    const intervalMs = queueDrawerOpen || activeJobCount > 0 ? 1200 : 4000;
+    const timer = window.setInterval(async () => {
+      const prevActive = activeJobCount;
+      const next = await refreshQueue();
+      if (activeProject) {
+        try {
+          const pj = await getProjectJobs(activeProject.id);
+          setProjectJobs(pj);
+        } catch {
+          // ignore
+        }
+      }
+      if (next && prevActive > 0 && next.running.length + next.queued.length < prevActive) {
+        if (activeProject) {
+          try {
+            const updated = await getProject(activeProject.id);
+            setActiveProject(updated);
+          } catch {
+            // ignore
+          }
+        }
+        void refreshProjects();
+      }
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [bootState, queueDrawerOpen, activeJobCount, activeProject, refreshQueue, refreshProjects]);
+
+  const handleUpdateSettings = async (patch: Partial<AppSettings>) => {
+    if (patch.theme) setThemeMode(patch.theme);
+    if (patch.language) setLanguage(patch.language);
+    try {
+      const updated = await updateSettings(patch);
+      setSettings(updated);
+      if (patch.aiProvider !== undefined || patch.aiModel !== undefined) {
+        setAiProviders((prev) =>
+          prev
+            ? {
+                ...prev,
+                activeProvider: (updated.aiProvider as AiProviderId) || prev.activeProvider,
+                activeModel: updated.aiModel ?? null
+              }
+            : prev
+        );
+        notify("success", dict.aiSelector.saved);
+      } else {
+        notify("success", dict.settings.saved);
+      }
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleSelectAiProvider = (provider: AiProviderId, model: string | null) => {
+    void handleUpdateSettings({ aiProvider: provider, aiModel: model });
+  };
+
+  const handleChangeWorkspace = async () => {
+    try {
+      const picked = await pickWorkspaceFolder(settings?.workspaceRoot);
+      if (!picked) return;
+      await handleUpdateSettings({ workspaceRoot: picked });
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleEnterChannel = async (channelId: string | null) => {
+    setSelectedChannelId(channelId);
+    setDraftFilter("all");
+    if (channelId) {
+      try {
+        const updatedHub = await selectYouTubeChannel(channelId);
+        setHub(updatedHub);
+      } catch {
+        // continue into drafts
+      }
+    }
+    await refreshProjects(channelId);
+    setStage("drafts");
+  };
+
+  const handleCreateLocalChannel = async (payload: { title: string; handle?: string }) => {
+    const updatedHub = await createLocalYouTubeChannel(payload);
+    setHub(updatedHub);
+    notify("success", dict.hub.channelCreated);
+  };
+
+  const handleOpenProject = async (projectId: string) => {
+    try {
+      const [detail, pj] = await Promise.all([
+        getProject(projectId),
+        getProjectJobs(projectId)
+      ]);
+      setActiveProject(detail);
+      setProjectJobs(pj);
+      setStudioStep(detail.media.length > 0 ? 2 : 1);
+      setStage("studio");
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleCreateProject = async (title?: string) => {
+    setBusyAction("create");
+    try {
+      const name =
+        title ??
+        `${language === "tr" ? "Video Taslağı" : "Video Draft"} ${allProjects.length + 1}`;
+      const created = await createProject({
+        title: name,
+        format: "shorts",
+        channelId: selectedChannelId
+      });
+      await refreshProjects(selectedChannelId);
+      setActiveProject(created);
+      setProjectJobs([]);
+      setStudioStep(1);
+      setStage("studio");
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteProject = async (projectId: string) => {
+    if (!window.confirm(dict.drafts.confirmDeleteDraft)) return;
+    try {
+      await deleteProject(projectId);
+      if (activeProject?.id === projectId) {
+        setActiveProject(null);
+        setProjectJobs([]);
+        setStage("drafts");
+      }
+      await refreshProjects(selectedChannelId);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const importFilesIntoProject = async (projectId: string, files: File[]) => {
+    setBusyAction("upload");
+    try {
+      for (const file of files) {
+        await uploadMediaFile(projectId, file);
+      }
+      const [updated, pj] = await Promise.all([
+        getProject(projectId),
+        getProjectJobs(projectId)
+      ]);
+      setActiveProject(updated);
+      setProjectJobs(pj);
+      await refreshProjects(selectedChannelId);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleQuickImportFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    const baseName = files[0]?.name.replace(/\.[^.]+$/, "") || "Video";
+    setBusyAction("create");
+    try {
+      const created = await createProject({
+        title: baseName,
+        format: "shorts",
+        channelId: selectedChannelId
+      });
+      await importFilesIntoProject(created.id, files);
+      setStudioStep(2);
+      setStage("studio");
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleQuickPickVideos = async () => {
+    const nativePaths = await pickVideoFilesNative();
+    if (nativePaths !== null) {
+      if (nativePaths.length === 0) return;
+      const firstName =
+        nativePaths[0]?.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "Video";
+      setBusyAction("create");
+      try {
+        const created = await createProject({
+          title: firstName,
+          format: "shorts",
+          channelId: selectedChannelId
+        });
+        await importMediaPaths(created.id, nativePaths, settings?.importMode ?? "copy");
+        const updated = await getProject(created.id);
+        setActiveProject(updated);
+        setProjectJobs([]);
+        await refreshProjects(selectedChannelId);
+        setStudioStep(2);
+        setStage("studio");
+      } catch (err) {
+        notify("error", err instanceof Error ? err.message : dict.errors.generic);
+      } finally {
+        setBusyAction(null);
+      }
+      return;
+    }
+    const files = await pickVideoFilesBrowser();
+    if (files.length > 0) await handleQuickImportFiles(files);
+  };
+
+  const handleStudioPickVideos = async () => {
+    if (!activeProject) return;
+    const nativePaths = await pickVideoFilesNative();
+    if (nativePaths !== null) {
+      if (nativePaths.length === 0) return;
+      setBusyAction("upload");
+      try {
+        await importMediaPaths(activeProject.id, nativePaths, settings?.importMode ?? "copy");
+        const updated = await getProject(activeProject.id);
+        setActiveProject(updated);
+        await refreshProjects(selectedChannelId);
+      } catch (err) {
+        notify("error", err instanceof Error ? err.message : dict.errors.generic);
+      } finally {
+        setBusyAction(null);
+      }
+      return;
+    }
+    const files = await pickVideoFilesBrowser();
+    if (files.length > 0) await importFilesIntoProject(activeProject.id, files);
+  };
+
+  const handleUpdateProject = async (
+    patch: Partial<{
+      title: string;
+      format: ProjectFormat;
+      pace: PaceMode;
+      targetClips: number;
+      segments: TimelineSegment[];
+      youtubePackage: YouTubePackage;
+    }>
+  ) => {
+    if (!activeProject) return;
+    try {
+      const updated = await updateProject(activeProject.id, patch);
+      setActiveProject(updated);
+      await refreshProjects(selectedChannelId);
+      notify("success", dict.studio.saved);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleTitleCommit = async () => {
+    if (!activeProject) return;
+    const trimmed = titleDraft.trim();
+    if (!trimmed) {
+      setTitleDraft(activeProject.title);
+      return;
+    }
+    if (trimmed !== activeProject.title) {
+      await handleUpdateProject({ title: trimmed });
+    }
+  };
+
+  const handleGenerateAi = async (payload: {
+    format: ProjectFormat;
+    targetClips: number;
+    pace: PaceMode;
+  }) => {
+    if (!activeProject) return;
+    setBusyAction("ai");
+    try {
+      await generateAiEdit(activeProject.id, { ...payload, language });
+      const [pj] = await Promise.all([getProjectJobs(activeProject.id), refreshQueue()]);
+      setProjectJobs(pj);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleGeneratePackagePart = async (payload: {
+    target: PackageAiTarget;
+    brief?: string;
+  }) => {
+    if (!activeProject) return;
+    setBusyAction(`package-${payload.target}`);
+    try {
+      await generatePackagePart(activeProject.id, payload);
+      const [pj] = await Promise.all([getProjectJobs(activeProject.id), refreshQueue()]);
+      setProjectJobs(pj);
+      notify("info", dict.studio.step3.aiQueued);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRender = async (payload: {
+    segmentIds: string[];
+    aspectRatio: AspectRatio;
+    label: string;
+  }) => {
+    if (!activeProject) return;
+    setBusyAction("render");
+    try {
+      await renderProjectExport(activeProject.id, payload);
+      const [updated, pj] = await Promise.all([
+        getProject(activeProject.id),
+        getProjectJobs(activeProject.id),
+        refreshQueue()
+      ]);
+      setActiveProject(updated);
+      setProjectJobs(pj);
+      await refreshProjects(selectedChannelId);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handlePublish = async (payload: {
+    exportIds: string[];
+    channelId: string;
+    approved: boolean;
+  }) => {
+    if (!activeProject) return;
+    setBusyAction("publish");
+    try {
+      const res = await publishProjectExports(activeProject.id, payload);
+      const [pj] = await Promise.all([getProjectJobs(activeProject.id), refreshQueue()]);
+      setProjectJobs(pj);
+      if (res.message) notify("info", res.message);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCreateRevision = async (payload: {
+    targetType: RevisionTargetType;
+    targetId: string;
+    instruction?: string;
+    preset?: RevisionPreset | null;
+    timestampSec?: number | null;
+  }) => {
+    if (!activeProject) return;
+    setBusyAction("revise");
+    try {
+      await createRevision(activeProject.id, payload);
+      const [pj] = await Promise.all([getProjectJobs(activeProject.id), refreshQueue()]);
+      setProjectJobs(pj);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleActivateRevision = async (revisionId: string) => {
+    if (!activeProject) return;
+    setBusyAction("revise-switch");
+    try {
+      const updated = await activateRevision(activeProject.id, revisionId);
+      setActiveProject(updated);
+      notify("success", dict.studio.revision.switchSuccess);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDeleteRevision = async (revisionId: string) => {
+    if (!activeProject) return;
+    setBusyAction("revise-delete");
+    try {
+      await deleteRevision(activeProject.id, revisionId);
+      const updated = await getProject(activeProject.id);
+      setActiveProject(updated);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleChangeHeavyLimit = async (maxHeavy: number) => {
+    setUpdatingLimit(true);
+    try {
+      await updateQueueLimits({ maxHeavy });
+      await refreshQueue();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setUpdatingLimit(false);
+    }
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    try {
+      await cancelQueueJob(jobId);
+      await refreshQueue();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleRetryJob = async (jobId: string) => {
+    try {
+      await retryQueueJob(jobId);
+      await refreshQueue();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const activeChannel =
+    hub?.channels.find((c) => c.id === (selectedChannelId ?? hub.activeChannelId)) ??
+    hub?.channels[0] ??
+    null;
+
+  /* ── Topbar Slots per Stage ── */
+  const activeChannelChip = activeChannel ? (
+    <div className="hidden min-w-0 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/80 pl-1 pr-2.5 py-0.5 lg:flex">
+      <span className="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[9.5px] font-bold text-[var(--accent)]">
+        {activeChannel.avatarUrl ? (
+          <img
+            src={activeChannel.avatarUrl}
+            alt=""
+            className="h-5 w-5 rounded-full object-cover"
+          />
+        ) : (
+          activeChannel.title
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((w) => w[0]?.toUpperCase() ?? "")
+            .join("") || "YT"
+        )}
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 h-2 w-2 rounded-full border border-[var(--bg-elevated)] ${
+            activeChannel.status === "connected" ? "bg-emerald-500" : "bg-amber-500"
+          }`}
+        />
+      </span>
+      <span className="max-w-[128px] truncate text-[12px] font-semibold text-[var(--text-primary)]">
+        {activeChannel.title}
+      </span>
     </div>
-    <div className="notice-region" role="status" aria-live="polite">{notice && <div className="toast"><Check size={17} />{t(notice)}</div>}</div>
-    {projectDialog && <ProjectDialog value={projectDialog} t={t} date={date} errorText={errorText} onClose={() => setProjectDialog(null)}
-      onSave={async (item, action, fields) => {
-        await ws.changeProject(item, action, fields); setProjectDialog(null); setTrashVersion(n => n + 1);
-        setNotice(action === "trash" ? "projectTrashed" : action === "restore" ? "projectRestored" : "projectSaved");
-      }} />}
-    <Dialog.Root open={modal !== null} onOpenChange={value => { if (!value && !pending) setModal(null); }}>
-      <Dialog.Portal><Dialog.Overlay className="dialog-overlay" /><Dialog.Content className="dialog-content" aria-describedby="dialog-description" onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onPointerDownOutside={event => { if (pending) event.preventDefault(); }}
-        onCloseAutoFocus={event => {
-          event.preventDefault();
-          const target = returnFocus.current?.isConnected ? returnFocus.current : document.querySelector<HTMLElement>('.nav-item[aria-current="page"]');
-          target?.focus();
-        }}>
-        <Dialog.Title>{modalTitle}</Dialog.Title><Dialog.Description id="dialog-description">{modal?.type === "project" ? t("localProjectHelp") : modal?.type === "delete" ? t("deleteDescription") : t("memoryFormDescription")}</Dialog.Description>
-        <Dialog.Close className="icon-button dialog-close" aria-label={t("close")} disabled={pending}><X size={18} /></Dialog.Close>
-        {context && modal?.type !== "project" && <div className="form-scope"><span className="status-dot" />{account?.displayName} / {scopeLabel(context)}</div>}
-        <form onSubmit={submit} key={`${modal?.type}-${modal && "entry" in modal ? modal.entry?.id ?? "new" : "new"}`}>
-          {modal?.type === "project" && <><label className="form-field">{t("name")}<input name="name" placeholder={t("projectPlaceholder")} required maxLength={100} autoComplete="off" /></label><label className="form-field">{t("projectTarget")}<select name="accountId" defaultValue={account?.status === "connected" ? account.id : "local"}><option value="local">{t("projectLocal")}</option>{state?.accounts.filter(a => a.status === "connected").map(a => <option key={a.id} value={a.id}>{platformNames[a.platform]} · {a.displayName}</option>)}</select></label><label className="form-field">{t("description")}<textarea name="description" rows={2} maxLength={500} /></label></>}
-          {modal?.type === "memory" && <><div className="form-columns"><label className="form-field">{t("category")}<select name="kind" defaultValue={modal.entry?.kind ?? "brand-voice"}>{Object.entries(kindKeys).map(([value, key]) => <option key={value} value={value}>{t(key)}</option>)}</select></label><label className="form-field">{t("state")}<select name="reviewState" defaultValue={modal.entry?.reviewState ?? "confirmed"}><option value="confirmed">{t("confirmed")}</option><option value="suggested">{t("suggested")}</option></select></label></div><label className="form-field">{t("noteText")}<textarea name="text" required maxLength={4000} rows={6} defaultValue={modal.entry?.text ?? ""} placeholder={t("notePlaceholder")} /></label><p className="field-help">{t("noteHelp")}</p></>}
-          {modal?.type === "delete" && <blockquote className="delete-preview">{modal.entry?.text}</blockquote>}
-          {!!formError && <p role="alert" className="form-error">{errorText(formError)}</p>}
-          <div className="dialog-actions"><button className="button secondary" type="button" disabled={pending} onClick={() => setModal(null)}>{t("cancel")}</button><button className={`button ${modal?.type === "delete" ? "danger" : "primary"}`} disabled={pending} type="submit">{pending && <LoaderCircle size={15} className="spinning" />}{pending ? t("saving") : modal?.type === "delete" ? t("delete") : modal?.type === "project" ? t("newProject") : t("save")}</button></div>
-        </form>
-      </Dialog.Content></Dialog.Portal>
-    </Dialog.Root>
-  </div></div>;
+  ) : null;
+
+  const topbarLeft =
+    stage === "drafts" ? (
+      <div className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setStage("hub")}
+          className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+        >
+          <ArrowLeft className="h-3 w-3" />
+          <span className="hidden sm:inline">{dict.drafts.backToChannels}</span>
+        </button>
+        {hub && hub.channels.length > 0 ? (
+          <select
+            value={selectedChannelId ?? ""}
+            onChange={(e) => void handleEnterChannel(e.target.value || null)}
+            className="min-w-0 max-w-[180px] truncate rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1 text-[12px] font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+          >
+            {hub.channels.map((ch) => (
+              <option key={ch.id} value={ch.id}>
+                {ch.title}
+              </option>
+            ))}
+            <option value="">{dict.drafts.unassigned}</option>
+          </select>
+        ) : (
+          <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+            {dict.drafts.unassigned}
+          </span>
+        )}
+      </div>
+    ) : stage === "studio" && activeProject ? (
+      <div className="flex min-w-0 items-center gap-2">
+        <button
+          type="button"
+          onClick={() => setStage("drafts")}
+          className="flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+        >
+          <ArrowLeft className="h-3 w-3" />
+          <span className="hidden lg:inline">{dict.studio.backDrafts}</span>
+        </button>
+        {activeChannelChip}
+        <input
+          type="text"
+          value={titleDraft}
+          onChange={(e) => setTitleDraft(e.target.value)}
+          onBlur={() => void handleTitleCommit()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.currentTarget.blur();
+            }
+          }}
+          className="min-w-0 w-full max-w-[110px] truncate rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-[12.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-subtle)] focus:border-[var(--accent)] focus:bg-[var(--bg-elevated)] focus:outline-none lg:max-w-[200px]"
+        />
+      </div>
+    ) : undefined;
+
+  const topbarCenter =
+    stage === "drafts" ? (
+      <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+        {(["all", "drafts", "ready"] as DraftFilter[]).map((f) => {
+          const active = draftFilter === f;
+          const count =
+            f === "all"
+              ? channelProjects.length
+              : f === "ready"
+                ? channelProjects.filter((p) => p.exportCount > 0).length
+                : channelProjects.filter((p) => p.exportCount === 0).length;
+          return (
+            <button
+              key={f}
+              type="button"
+              onClick={() => setDraftFilter(f)}
+              className={`relative rounded-full px-3 py-1 text-[11.5px] font-semibold tabular-nums transition-colors ${
+                active ? "text-[var(--text-primary)]" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {active && (
+                <motion.span
+                  layoutId="draft-filter-pill"
+                  className="absolute inset-0 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] shadow-sm"
+                  transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                />
+              )}
+              <span className="relative z-10">
+                {dict.drafts.filters[f]} · {count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    ) : stage === "studio" ? (
+      <nav className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 [scrollbar-width:none]">
+        {([1, 2, 3, 4] as StudioStep[]).map((s) => {
+          const active = studioStep === s;
+          return (
+            <button
+              key={s}
+              type="button"
+              onClick={() => setStudioStep(s)}
+              className={`relative whitespace-nowrap rounded-full px-2 py-1 text-[11px] font-semibold transition-colors lg:px-3 lg:text-[11.5px] ${
+                active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {active && (
+                <motion.span
+                  layoutId="studio-step-pill"
+                  className="absolute inset-0 rounded-full btn-crimson"
+                  transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                />
+              )}
+              <span className="relative z-10">{dict.studio.steps[s]}</span>
+            </button>
+          );
+        })}
+      </nav>
+    ) : undefined;
+
+  const topbarRightExtra =
+    stage === "studio" && studioStep === 2 ? (
+      <div className="hidden items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5 xl:flex">
+        {(
+          [
+            ["balanced", dict.studio.layouts.balanced, Columns3],
+            ["gallery", dict.studio.layouts.gallery, LayoutGrid],
+            ["timeline", dict.studio.layouts.timeline, SlidersHorizontal]
+          ] as const
+        ).map(([mode, label, Icon]) => {
+          const active = layoutMode === mode;
+          return (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setLayoutMode(mode)}
+              className={`flex h-6.5 w-6.5 items-center justify-center rounded-md transition-colors ${
+                active
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-strong)]"
+                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+              title={label}
+              aria-label={label}
+            >
+              <Icon className="h-3.5 w-3.5" />
+            </button>
+          );
+        })}
+      </div>
+    ) : undefined;
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="app-canvas flex h-dvh w-full flex-col overflow-hidden text-[var(--text-primary)]">
+        <Topbar
+          dict={dict}
+          resolvedTheme={resolvedTheme}
+          language={language}
+          activeJobCount={activeJobCount}
+          aiProviders={aiProviders}
+          activeAiProvider={settings?.aiProvider ?? "auto"}
+          activeAiModel={settings?.aiModel ?? null}
+          aiProvidersLoading={aiProvidersLoading}
+          updateStatus={updateStatus}
+          left={topbarLeft}
+          center={topbarCenter}
+          rightExtra={topbarRightExtra}
+          onRefreshAiProviders={() => void refreshAiProviders()}
+          onSelectAiProvider={handleSelectAiProvider}
+          onOpenQueue={() => setQueueDrawerOpen(true)}
+          onOpenSettings={() => {
+            setSettingsHighlightUpdates(false);
+            setSettingsDrawerOpen(true);
+          }}
+          onOpenUpdate={() => {
+            setSettingsHighlightUpdates(true);
+            setSettingsDrawerOpen(true);
+          }}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+          onToggleTheme={() =>
+            void handleUpdateSettings({ theme: resolvedTheme === "dark" ? "light" : "dark" })
+          }
+          onToggleLanguage={() =>
+            void handleUpdateSettings({ language: language === "tr" ? "en" : "tr" })
+          }
+        />
+
+        {bootState === "loading" ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-[var(--text-secondary)]">
+            <Loader2 className="h-6 w-6 animate-spin text-[var(--accent)]" />
+            <span className="text-[13px]">{dict.status.loading}</span>
+          </div>
+        ) : bootState === "error" ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertCircle className="h-8 w-8 text-[var(--accent)]" />
+            <p className="text-[14px] font-medium text-[var(--text-primary)]">
+              {dict.errors.bootstrapFailed}
+            </p>
+            {bootError && (
+              <p className="max-w-md font-mono text-[12px] text-[var(--text-muted)]">{bootError}</p>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadAll()}
+              className="mt-2 flex items-center gap-1.5 rounded-lg bg-[var(--accent)] px-4 py-2 text-[13px] font-medium text-white hover:bg-[var(--accent-hover)]"
+            >
+              <RefreshCw className="h-4 w-4" />
+              {dict.errors.retry}
+            </button>
+          </div>
+        ) : (
+          <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            <AnimatePresence mode="wait" initial={false}>
+              {stage === "hub" && (
+                <motion.div
+                  key="stage-hub"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16 }}
+                  className="flex flex-1 min-h-0 flex-col overflow-hidden"
+                >
+                  <ChannelHubView
+                    dict={dict}
+                    language={language}
+                    settings={settings}
+                    hub={hub}
+                    projects={allProjects}
+                    busyAction={busyAction}
+                    onEnterChannel={(id) => void handleEnterChannel(id)}
+                    onCheckChannel={(id) => {
+                      setBusyAction("check");
+                      void checkYouTubeChannel(id)
+                        .then((updated) => {
+                          setHub(updated);
+                          void refreshQueue();
+                        })
+                        .catch((err) =>
+                          notify("error", err instanceof Error ? err.message : dict.errors.generic)
+                        )
+                        .finally(() => setBusyAction(null));
+                    }}
+                    onDisconnectChannel={(id) => {
+                      void disconnectYouTubeChannel(id)
+                        .then((updated) => setHub(updated))
+                        .catch((err) =>
+                          notify("error", err instanceof Error ? err.message : dict.errors.generic)
+                        );
+                    }}
+                    onOpenLocalChannelModal={() => setLocalChannelModalOpen(true)}
+                    onConnectYouTube={() => {
+                      if (!hub?.clientConfigured) {
+                        setOauthModalOpen(true);
+                        return;
+                      }
+                      setBusyAction("connect");
+                      void connectYouTubeChannel()
+                        .then((res) => {
+                          if (res.authUrl) {
+                            window.open(res.authUrl, "_blank", "noopener,noreferrer");
+                            notify("info", dict.oauth.connectWindowOpened);
+                          } else if (res.message) {
+                            notify("info", res.message);
+                          }
+                          return refreshHub();
+                        })
+                        .catch((err) =>
+                          notify("error", err instanceof Error ? err.message : dict.errors.generic)
+                        )
+                        .finally(() => setBusyAction(null));
+                    }}
+                    onOpenOAuthModal={() => setOauthModalOpen(true)}
+                    onChangeWorkspace={() => void handleChangeWorkspace()}
+                  />
+                </motion.div>
+              )}
+
+              {stage === "drafts" && (
+                <motion.div
+                  key="stage-drafts"
+                  initial={{ opacity: 0, x: 14 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: -14 }}
+                  transition={{ duration: 0.16 }}
+                  className="flex flex-1 min-h-0 flex-col overflow-hidden"
+                >
+                  <ChannelDraftsView
+                    dict={dict}
+                    language={language}
+                    filter={draftFilter}
+                    projects={channelProjects}
+                    busyAction={busyAction}
+                    onQuickImportFiles={(files) => void handleQuickImportFiles(files)}
+                    onQuickPickVideos={() => void handleQuickPickVideos()}
+                    onCreateDraft={() => void handleCreateProject()}
+                    onOpenProject={(id) => void handleOpenProject(id)}
+                    onDeleteProject={(id) => void handleDeleteProject(id)}
+                  />
+                </motion.div>
+              )}
+
+              {stage === "studio" && activeProject && (
+                <motion.div
+                  key="stage-studio"
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.14 }}
+                  className="flex flex-1 min-h-0 flex-col overflow-hidden"
+                >
+                  <StudioView
+                    dict={dict}
+                    language={language}
+                    settings={settings}
+                    project={activeProject}
+                    siblingProjects={channelProjects.filter((p) => p.id !== activeProject.id)}
+                    jobs={projectJobs}
+                    activeChannel={activeChannel}
+                    step={studioStep}
+                    layoutMode={layoutMode}
+                    busyAction={busyAction}
+                    onStepChange={setStudioStep}
+                    onUpdateProject={handleUpdateProject}
+                    onProjectUpdated={(updated) => {
+                      setActiveProject(updated);
+                      void refreshProjects(selectedChannelId);
+                    }}
+                    onUploadFiles={async (files) => {
+                      await importFilesIntoProject(activeProject.id, files);
+                    }}
+                    onPickVideos={handleStudioPickVideos}
+                    onDeleteMedia={async (mediaId) => {
+                      try {
+                        await deleteMedia(activeProject.id, mediaId);
+                        const updated = await getProject(activeProject.id);
+                        setActiveProject(updated);
+                        await refreshProjects(selectedChannelId);
+                      } catch (err) {
+                        notify("error", err instanceof Error ? err.message : dict.errors.generic);
+                      }
+                    }}
+                    onGenerateAi={handleGenerateAi}
+                    onGeneratePackagePart={handleGeneratePackagePart}
+                    onRender={handleRender}
+                    onPublish={handlePublish}
+                    onCreateRevision={handleCreateRevision}
+                    onActivateRevision={handleActivateRevision}
+                    onDeleteRevision={handleDeleteRevision}
+                    onNotify={notify}
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </main>
+        )}
+
+        {/* Command Palette (Ctrl+K / Cmd+K) */}
+        <CommandPalette
+          dict={dict}
+          open={commandPaletteOpen}
+          resolvedTheme={resolvedTheme}
+          hasActiveProject={Boolean(activeProject)}
+          onClose={() => setCommandPaletteOpen(false)}
+          onGoHub={() => setStage("hub")}
+          onGoDrafts={() => setStage("drafts")}
+          onGoStep={(step) => {
+            if (activeProject) {
+              setStudioStep(step);
+              setStage("studio");
+            }
+          }}
+          onOpenQueue={() => setQueueDrawerOpen(true)}
+          onOpenSettings={() => setSettingsDrawerOpen(true)}
+          onToggleTheme={() =>
+            void handleUpdateSettings({ theme: resolvedTheme === "dark" ? "light" : "dark" })
+          }
+          onToggleLanguage={() =>
+            void handleUpdateSettings({ language: language === "tr" ? "en" : "tr" })
+          }
+        />
+
+        {/* Slide-over Smart Queue Drawer */}
+        <QueueDrawer
+          dict={dict}
+          language={language}
+          open={queueDrawerOpen}
+          queue={queue}
+          updatingLimit={updatingLimit}
+          onClose={() => setQueueDrawerOpen(false)}
+          onChangeHeavyLimit={(val) => void handleChangeHeavyLimit(val)}
+          onCancelJob={(id) => void handleCancelJob(id)}
+          onRetryJob={(id) => void handleRetryJob(id)}
+        />
+
+        {/* Slide-over Settings Drawer */}
+        <SettingsDrawer
+          dict={dict}
+          open={settingsDrawerOpen}
+          settings={settings}
+          hub={hub}
+          updateStatus={updateStatus}
+          installingUpdate={installingUpdate}
+          highlightUpdates={settingsHighlightUpdates}
+          onClose={() => {
+            setSettingsDrawerOpen(false);
+            setSettingsHighlightUpdates(false);
+          }}
+          onChangeWorkspace={() => void handleChangeWorkspace()}
+          onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
+          onOpenOAuthModal={() => setOauthModalOpen(true)}
+          onCheckUpdates={() => void handleCheckUpdates(false)}
+          onInstallUpdate={() => void handleInstallUpdate()}
+        />
+
+        {/* Modals */}
+        <OAuthSetupModal
+          dict={dict}
+          open={oauthModalOpen}
+          onOpenChange={setOauthModalOpen}
+          onSave={async (clientJson) => {
+            await saveYouTubeClientJson(clientJson);
+            await refreshHub();
+            notify("success", dict.oauth.saved);
+          }}
+        />
+
+        <LocalChannelModal
+          dict={dict}
+          open={localChannelModalOpen}
+          onOpenChange={setLocalChannelModalOpen}
+          onCreate={handleCreateLocalChannel}
+        />
+
+        {/* Toast notifications */}
+        {toasts.length > 0 && (
+          <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex flex-col gap-2">
+            {toasts.map((toast) => (
+              <div
+                key={toast.id}
+                className={`flex items-center gap-2 rounded-lg border px-3.5 py-2.5 text-[12px] font-medium shadow-lg backdrop-blur-sm ${
+                  toast.kind === "error"
+                    ? "border-red-500/40 bg-red-950/90 text-red-100"
+                    : toast.kind === "success"
+                      ? "border-emerald-500/40 bg-emerald-950/90 text-emerald-100"
+                      : "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                }`}
+              >
+                {toast.kind === "error" ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+                ) : toast.kind === "success" ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <Info className="h-4 w-4 shrink-0 text-[var(--accent)]" />
+                )}
+                <span>{toast.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </MotionConfig>
+  );
 }

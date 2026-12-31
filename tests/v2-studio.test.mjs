@@ -1,0 +1,1120 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it, afterEach } from "node:test";
+import { startApi } from "../dist/services/local-api/src/server.js";
+import { V2Store } from "../dist/services/local-api/src/v2/store.js";
+import { SmartJobQueue } from "../dist/services/local-api/src/v2/queue.js";
+import { YouTubeHubService } from "../dist/services/local-api/src/v2/youtube-hub.js";
+
+function createMemoryVault() {
+  const map = new Map();
+  return {
+    status: { available: true, provider: "windows-dpapi" },
+    async get(ref) { return map.get(ref) ?? null; },
+    async set(ref, secret) { map.set(ref, secret); },
+    async delete(ref) { map.delete(ref); }
+  };
+}
+
+async function createTempDir() {
+  return mkdtemp(join(tmpdir(), "atris-v2-test-"));
+}
+
+async function request(origin, token, method, path, body, extraHeaders = {}) {
+  const headers = {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(body !== undefined && !(body instanceof Uint8Array) ? { "Content-Type": "application/json" } : {}),
+    ...extraHeaders
+  };
+  const res = await fetch(`${origin}${path}`, {
+    method,
+    headers,
+    body: body === undefined
+      ? undefined
+      : (body instanceof Uint8Array ? body : JSON.stringify(body))
+  });
+  return res;
+}
+
+describe("AtrisShare v2 backend API", () => {
+  const cleanups = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop();
+      await fn();
+    }
+  });
+
+  async function boot() {
+    const dir = await createTempDir();
+    const api = await startApi({
+      dataDirectory: dir,
+      credentialVault: createMemoryVault()
+    });
+    cleanups.push(async () => {
+      await api.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    return { dir, ...api };
+  }
+
+  it("reads and updates v2 settings with isolated workspace root", async () => {
+    const { dir, origin, token } = await boot();
+
+    const getRes = await request(origin, token, "GET", "/api/v2/settings");
+    assert.equal(getRes.status, 200);
+    const initial = await getRes.json();
+    assert.equal(initial.importMode, "copy");
+    assert.equal(initial.theme, "dark");
+    assert.equal(initial.language, "tr");
+    assert.equal(initial.aiProvider, "auto");
+    assert.equal(initial.workspaceRoot, join(dir, "workspace"));
+
+    const patchRes = await request(origin, token, "PATCH", "/api/v2/settings", {
+      importMode: "move",
+      theme: "light",
+      language: "en",
+      aiProvider: "local"
+    });
+    assert.equal(patchRes.status, 200);
+    const updated = await patchRes.json();
+    assert.equal(updated.importMode, "move");
+    assert.equal(updated.theme, "light");
+    assert.equal(updated.language, "en");
+    assert.equal(updated.aiProvider, "local");
+  });
+
+  it("supports project CRUD lifecycle and media copy/move/upload + 206 range streaming", async () => {
+    const { dir, origin, token } = await boot();
+
+    // Create project
+    const createRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Shorts Deneme",
+      format: "shorts"
+    });
+    assert.equal(createRes.status, 201);
+    const project = await createRes.json();
+    assert.equal(project.aspectRatio, "9:16");
+    assert.equal(project.youtubePackage.isShorts, true);
+
+    // Prepare source files
+    const srcCopy = join(dir, "sample-copy.mp4");
+    const srcMove = join(dir, "sample-move.webm");
+    const contentCopy = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+    const contentMove = Buffer.from("WEBM_BINARY_PAYLOAD_DATA_12345");
+    await writeFile(srcCopy, contentCopy);
+    await writeFile(srcMove, contentMove);
+
+    // Import copy mode
+    const copyRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [srcCopy],
+      mode: "copy"
+    });
+    assert.equal(copyRes.status, 201);
+    const copyData = await copyRes.json();
+    assert.equal(copyData.media.length, 1);
+    const media1 = copyData.media[0];
+    assert.equal(media1.mimeType, "video/mp4");
+    assert.equal(media1.bytes, contentCopy.length);
+    // Original still exists on copy
+    assert.deepEqual(await readFile(srcCopy), contentCopy);
+
+    // Import move mode
+    const moveRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [srcMove],
+      mode: "move"
+    });
+    assert.equal(moveRes.status, 201);
+    const media2 = (await moveRes.json()).media[0];
+    assert.equal(media2.mimeType, "video/webm");
+    // Original removed on move
+    await assert.rejects(() => readFile(srcMove));
+
+    // Raw binary upload
+    const uploadBytes = Buffer.from("RAW_UPLOAD_TEST_BYTES");
+    const uploadRes = await request(
+      origin,
+      token,
+      "POST",
+      `/api/v2/projects/${project.id}/media/upload?filename=drag-drop.mov`,
+      uploadBytes,
+      { "Content-Type": "application/octet-stream" }
+    );
+    assert.equal(uploadRes.status, 201);
+    const media3 = await uploadRes.json();
+    assert.equal(media3.mimeType, "video/quicktime");
+    assert.equal(media3.bytes, uploadBytes.length);
+
+    // 206 Partial Content range streaming via ?token= query param (for <video>)
+    const rangeRes = await fetch(
+      `${origin}/api/v2/projects/${project.id}/media/${media1.id}/stream?token=${encodeURIComponent(token)}`,
+      { headers: { Range: "bytes=0-9" } }
+    );
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get("content-type"), "video/mp4");
+    assert.equal(rangeRes.headers.get("accept-ranges"), "bytes");
+    assert.equal(rangeRes.headers.get("content-range"), `bytes 0-9/${contentCopy.length}`);
+    assert.equal(await rangeRes.text(), "0123456789");
+
+    // Bad token rejected on stream
+    const badAuthRes = await fetch(
+      `${origin}/api/v2/projects/${project.id}/media/${media1.id}/stream?token=invalid_token`
+    );
+    assert.equal(badAuthRes.status, 401);
+
+    // Invalid range returns 416
+    const badRangeRes = await fetch(
+      `${origin}/api/v2/projects/${project.id}/media/${media1.id}/stream?token=${encodeURIComponent(token)}`,
+      { headers: { Range: "bytes=9999-10000" } }
+    );
+    assert.equal(badRangeRes.status, 416);
+
+    // Delete media item
+    const delMediaRes = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/media/${media3.id}`);
+    assert.equal(delMediaRes.status, 200);
+
+    // List projects shows counts
+    const listRes = await request(origin, token, "GET", "/api/v2/projects");
+    const list = await listRes.json();
+    assert.equal(list.projects.length, 1);
+    assert.equal(list.projects[0].mediaCount, 2);
+
+    // Delete project
+    const delProjRes = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}`);
+    assert.equal(delProjRes.status, 200);
+    const getDeleted = await request(origin, token, "GET", `/api/v2/projects/${project.id}`);
+    assert.equal(getDeleted.status, 404);
+  });
+
+  it("extracts video thumbnails, exposes coverMediaId/hasThumbnail, and serves /thumb with ?token= auth", async () => {
+    const { dir, origin, token } = await boot();
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Thumb Test",
+      format: "shorts"
+    })).json();
+
+    // 1. Dummy non-video bytes import cleanly without crashing, with hasThumbnail=false and 404 /thumb
+    const dummyPath = join(dir, "dummy.mp4");
+    await writeFile(dummyPath, Buffer.from("NOT_A_REAL_VIDEO_FILE"));
+    const dummyRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [dummyPath],
+      mode: "copy"
+    });
+    assert.equal(dummyRes.status, 201);
+    const dummyMedia = (await dummyRes.json()).media[0];
+    assert.equal(dummyMedia.hasThumbnail, false);
+
+    const listDummy = await (await request(origin, token, "GET", "/api/v2/projects")).json();
+    assert.equal(listDummy.projects[0].coverMediaId, dummyMedia.id);
+    assert.equal(listDummy.projects[0].coverHasThumbnail, false);
+
+    const thumb404 = await fetch(
+      `${origin}/api/v2/projects/${project.id}/media/${dummyMedia.id}/thumb?token=${encodeURIComponent(token)}`
+    );
+    assert.equal(thumb404.status, 404);
+
+    // Bad token rejected on /thumb
+    const thumb401 = await fetch(
+      `${origin}/api/v2/projects/${project.id}/media/${dummyMedia.id}/thumb?token=invalid_token`
+    );
+    assert.equal(thumb401.status, 401);
+
+    // 2. If ffmpeg is available, generate a short real mp4 and verify JPEG extraction + 200 /thumb
+    const realVideoPath = join(dir, "real-sample.mp4");
+    const ff = spawnSync("ffmpeg", [
+      "-y",
+      "-f", "lavfi",
+      "-i", "testsrc=size=320x180:rate=15:duration=1",
+      "-c:v", "libx264",
+      "-pix_fmt", "yuv420p",
+      realVideoPath
+    ], { windowsHide: true, stdio: "ignore" });
+
+    if (ff.status === 0) {
+      // Remove dummy so real video becomes coverMediaId
+      await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/media/${dummyMedia.id}`);
+      const realRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+        paths: [realVideoPath],
+        mode: "copy"
+      });
+      assert.equal(realRes.status, 201);
+      const realMedia = (await realRes.json()).media[0];
+      assert.equal(realMedia.hasThumbnail, true);
+
+      const listReal = await (await request(origin, token, "GET", "/api/v2/projects")).json();
+      assert.equal(listReal.projects[0].coverMediaId, realMedia.id);
+      assert.equal(listReal.projects[0].coverHasThumbnail, true);
+
+      const thumb200 = await fetch(
+        `${origin}/api/v2/projects/${project.id}/media/${realMedia.id}/thumb?token=${encodeURIComponent(token)}`
+      );
+      assert.equal(thumb200.status, 200);
+      assert.equal(thumb200.headers.get("content-type"), "image/jpeg");
+      assert.equal(thumb200.headers.get("cache-control"), "private, max-age=3600");
+      const jpegBytes = Buffer.from(await thumb200.arrayBuffer());
+      assert.ok(jpegBytes.length > 100);
+      assert.equal(jpegBytes[0], 0xff);
+      assert.equal(jpegBytes[1], 0xd8);
+      assert.equal(jpegBytes[2], 0xff);
+    }
+  });
+
+  it("runs background AI generation producing segments and Turkish YouTube SEO package", async () => {
+    const { dir, origin, token } = await boot();
+
+    const createRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Oyun Anları",
+      format: "shorts"
+    });
+    const project = await createRes.json();
+
+    const src = join(dir, "gameplay.mp4");
+    await writeFile(src, Buffer.from("FAKE_VIDEO_DATA_FOR_AI"));
+    await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, { paths: [src] });
+
+    const genRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/ai/generate`, {
+      format: "shorts",
+      targetClips: 3,
+      pacing: "fast",
+      language: "tr"
+    });
+    assert.equal(genRes.status, 202);
+    const initialJob = await genRes.json();
+    assert.equal(initialJob.kind, "ai_generate");
+
+    // Poll until completed
+    let completedJob = null;
+    for (let i = 0; i < 40; i++) {
+      const jobsRes = await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`);
+      const { jobs } = await jobsRes.json();
+      const job = jobs.find(j => j.id === initialJob.id);
+      if (job && (job.status === "completed" || job.status === "failed")) {
+        completedJob = job;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.ok(completedJob, "AI job should complete");
+    assert.equal(completedJob.status, "completed");
+    assert.equal(completedJob.progress, 100);
+
+    // Check project now has 3 segments + SEO package + thumbnail
+    const detailRes = await request(origin, token, "GET", `/api/v2/projects/${project.id}`);
+    const detail = await detailRes.json();
+    assert.equal(detail.segments.length, 3);
+    assert.equal(detail.segments[0].aspectRatio, "9:16");
+    assert.equal(detail.segments[0].included, true);
+    assert.ok(detail.segments[0].hookScore >= 60);
+    assert.ok(detail.youtubePackage.title.includes("#Shorts"));
+    assert.ok(detail.youtubePackage.thumbnailDataUrl?.startsWith("data:image/svg+xml;base64,"));
+
+    // Update segments via PATCH
+    const updatedSegs = detail.segments.map((s, idx) => ({
+      id: s.id,
+      mediaId: s.mediaId,
+      label: idx === 0 ? "Özel Giriş" : s.label,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      aspectRatio: s.aspectRatio,
+      hookScore: s.hookScore,
+      included: idx !== 2,
+      orderIndex: idx
+    }));
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: updatedSegs
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.segments[0].label, "Özel Giriş");
+    assert.equal(patched.segments[2].included, false);
+
+    // Render returns a tracked job (never crashes even if ffmpeg is absent)
+    const renderRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/render`, {
+      aspectRatio: "9:16",
+      label: "Test Short"
+    });
+    assert.equal(renderRes.status, 202);
+    const renderJob = await renderRes.json();
+    assert.equal(renderJob.kind, "render");
+  });
+
+  it("handles YouTube Hub client config, PKCE OAuth connect URL, and strict publish guards", async () => {
+    const { origin, token } = await boot();
+
+    // Initially unconfigured
+    const hubRes1 = await request(origin, token, "GET", "/api/v2/youtube/hub");
+    assert.equal(hubRes1.status, 200);
+    const hub1 = await hubRes1.json();
+    assert.equal(hub1.clientConfigured, false);
+    assert.equal(hub1.channels.length, 0);
+
+    // Save raw Google Desktop OAuth JSON
+    const clientRes = await request(origin, token, "POST", "/api/v2/youtube/client", {
+      installed: {
+        client_id: "123456789-abcdef.apps.googleusercontent.com",
+        client_secret: "GOCSPX-testsecret123"
+      }
+    });
+    assert.equal(clientRes.status, 200);
+    assert.equal((await clientRes.json()).clientConfigured, true);
+
+    // Hub reflects configured client
+    const hub2 = await (await request(origin, token, "GET", "/api/v2/youtube/hub")).json();
+    assert.equal(hub2.clientConfigured, true);
+
+    // Connect returns PKCE S256 authUrl + state
+    const connectRes = await request(origin, token, "POST", "/api/v2/youtube/connect", {});
+    assert.equal(connectRes.status, 200);
+    const connect = await connectRes.json();
+    assert.ok(connect.state.length >= 16);
+    const authUrl = new URL(connect.authUrl);
+    assert.equal(authUrl.origin, "https://accounts.google.com");
+    assert.equal(authUrl.searchParams.get("code_challenge_method"), "S256");
+    assert.ok(authUrl.searchParams.get("code_challenge"));
+    assert.equal(authUrl.searchParams.get("redirect_uri"), `${origin}/oauth/youtube/callback`);
+
+    // Create project and verify publish guards
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", { title: "Publish Test" })).json();
+
+    const noApproval = await request(origin, token, "POST", `/api/v2/projects/${project.id}/publish`, {
+      approved: false
+    });
+    assert.equal(noApproval.status, 400);
+    assert.equal((await noApproval.json()).error, "approval_required");
+
+    const noChannel = await request(origin, token, "POST", `/api/v2/projects/${project.id}/publish`, {
+      approved: true
+    });
+    assert.equal(noChannel.status, 400);
+    assert.equal((await noChannel.json()).error, "no_active_youtube_channel");
+  });
+
+  it("supports multi-channel local workspaces and project filtering by channelId", async () => {
+    const { origin, token } = await boot();
+
+    // Create two local channels
+    const ch1Res = await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Oyun Kanalı",
+      handle: "oyunkanal"
+    });
+    assert.equal(ch1Res.status, 201);
+    const ch1 = await ch1Res.json();
+    assert.ok(ch1.id.startsWith("local:"));
+    assert.equal(ch1.handle, "@oyunkanal");
+    assert.equal(ch1.status, "disconnected");
+
+    const ch2Res = await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Teknoloji Kanalı",
+      handle: "@teknoloji"
+    });
+    assert.equal(ch2Res.status, 201);
+    const ch2 = await ch2Res.json();
+    assert.equal(ch2.handle, "@teknoloji");
+
+    // Hub lists both channels; first created became activeChannelId
+    const hub = await (await request(origin, token, "GET", "/api/v2/youtube/hub")).json();
+    assert.equal(hub.channels.length, 2);
+    assert.equal(hub.activeChannelId, ch1.id);
+
+    // Create projects assigned to ch1, ch2, and unassigned
+    const p1 = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Ch1 Draft",
+      format: "shorts",
+      channelId: ch1.id
+    })).json();
+    const p2 = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Ch2 Draft",
+      format: "long",
+      channelId: ch2.id
+    })).json();
+    const pUnassigned = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Ortak Taslak",
+      format: "shorts",
+      channelId: null
+    })).json();
+
+    assert.equal(p1.channelId, ch1.id);
+    assert.equal(p2.channelId, ch2.id);
+    assert.equal(pUnassigned.channelId, null);
+
+    const all = await (await request(origin, token, "GET", "/api/v2/projects")).json();
+    assert.equal(all.projects.length, 3);
+
+    const filteredCh1 = await (await request(origin, token, "GET", `/api/v2/projects?channelId=${encodeURIComponent(ch1.id)}`)).json();
+    assert.equal(filteredCh1.projects.length, 1);
+    assert.equal(filteredCh1.projects[0].id, p1.id);
+
+    const filteredCh2 = await (await request(origin, token, "GET", `/api/v2/projects?channelId=${encodeURIComponent(ch2.id)}`)).json();
+    assert.equal(filteredCh2.projects.length, 1);
+    assert.equal(filteredCh2.projects[0].id, p2.id);
+
+    const filteredUnassigned = await (await request(origin, token, "GET", "/api/v2/projects?channelId=unassigned")).json();
+    assert.equal(filteredUnassigned.projects.length, 1);
+    assert.equal(filteredUnassigned.projects[0].id, pUnassigned.id);
+
+    // Channel check runs through Smart Queue as a light job
+    const checkRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch1.id)}/check`, {});
+    assert.equal(checkRes.status, 200);
+    const checked = await checkRes.json();
+    assert.ok(checked.lastCheckedAt);
+
+    const queueRes = await request(origin, token, "GET", "/api/v2/queue");
+    assert.equal(queueRes.status, 200);
+    const snapshot = await queueRes.json();
+    assert.equal(snapshot.limits.maxHeavy, 1);
+    assert.equal(snapshot.limits.maxLight, 4);
+    assert.ok(snapshot.recent.some(j => j.kind === "channel_check" && j.resourceClass === "light" && j.conflictKey === `channel:${ch1.id}:check`));
+  });
+
+  it("enforces heavy/light concurrency limits, conflict locking, pump-on-complete, cancel, and retry", async () => {
+    const dir = await createTempDir();
+    const store = new V2Store(join(dir, "queue-test.sqlite"), join(dir, "ws"));
+    const queue = new SmartJobQueue(store);
+    cleanups.push(async () => {
+      await queue.close();
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const p1 = store.createProject({ title: "Proje A", format: "shorts" });
+    const p2 = store.createProject({ title: "Proje B", format: "shorts" });
+
+    const deferred = () => {
+      let resolve;
+      const promise = new Promise(r => { resolve = r; });
+      return { promise, resolve };
+    };
+
+    // 1. Two non-conflicting light jobs run in parallel
+    const l1 = deferred();
+    const l2 = deferred();
+    const lightJob1 = queue.enqueue(
+      { projectId: p1.id, projectTitle: p1.title, kind: "probe", resourceClass: "light", conflictKey: `channel:c1:check`, stage: "probe 1" },
+      async (ctx) => { await l1.promise; ctx.complete({ stage: "done" }); }
+    );
+    const lightJob2 = queue.enqueue(
+      { projectId: p2.id, projectTitle: p2.title, kind: "probe", resourceClass: "light", conflictKey: `channel:c2:check`, stage: "probe 2" },
+      async (ctx) => { await l2.promise; ctx.complete({ stage: "done" }); }
+    );
+    assert.equal(lightJob1.status, "running");
+    assert.equal(lightJob2.status, "running");
+    assert.equal(lightJob1.queueReason, null);
+    assert.equal(lightJob2.queueReason, null);
+    l1.resolve();
+    l2.resolve();
+
+    // 2. Heavy job 1 starts; Heavy job 2 (same conflictKey) waits with project_conflict;
+    //    Heavy job 3 (different project) waits with resource_limit (maxHeavy=1)
+    const h1 = deferred();
+    const h2 = deferred();
+    const h3 = deferred();
+
+    const heavyJob1 = queue.enqueue(
+      { projectId: p1.id, projectTitle: p1.title, kind: "render", resourceClass: "heavy", conflictKey: `project:${p1.id}:render`, stage: "render A1" },
+      async (ctx) => { await h1.promise; if (!ctx.isCancelled()) ctx.complete({ stage: "done" }); }
+    );
+    const heavyConflict = queue.enqueue(
+      { projectId: p1.id, projectTitle: p1.title, kind: "render", resourceClass: "heavy", conflictKey: `project:${p1.id}:render`, stage: "render A2" },
+      async (ctx) => { await h2.promise; if (!ctx.isCancelled()) ctx.complete({ stage: "done" }); }
+    );
+    const heavyLimit = queue.enqueue(
+      { projectId: p2.id, projectTitle: p2.title, kind: "render", resourceClass: "heavy", conflictKey: `project:${p2.id}:render`, stage: "render B1" },
+      async (ctx) => { await h3.promise; if (!ctx.isCancelled()) ctx.complete({ stage: "done" }); }
+    );
+
+    assert.equal(heavyJob1.status, "running");
+    assert.equal(heavyConflict.status, "queued");
+    assert.equal(heavyConflict.queueReason, "project_conflict");
+    assert.equal(heavyLimit.status, "queued");
+    assert.equal(heavyLimit.queueReason, "resource_limit");
+
+    // 3. Raising maxHeavy to 2 immediately pumps heavyLimit (different conflictKey) while heavyConflict STILL waits!
+    const snapAfterLimit = queue.updateLimits({ maxHeavy: 2 });
+    assert.equal(snapAfterLimit.limits.maxHeavy, 2);
+    assert.equal(store.getJob(heavyLimit.id).status, "running");
+    assert.equal(store.getJob(heavyConflict.id).status, "queued");
+    assert.equal(store.getJob(heavyConflict.id).queueReason, "project_conflict");
+
+    // 4. Cancelling heavyJob1 immediately frees the conflict lock and starts heavyConflict
+    const cancelled = queue.cancel(heavyJob1.id);
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal(store.getJob(heavyConflict.id).status, "running");
+    assert.equal(store.getJob(heavyConflict.id).queueReason, null);
+
+    h1.resolve();
+    h2.resolve();
+    h3.resolve();
+    await new Promise(r => setTimeout(r, 30));
+
+    assert.equal(store.getJob(heavyConflict.id).status, "completed");
+    assert.equal(store.getJob(heavyLimit.id).status, "completed");
+  });
+
+  it("exposes GET/PATCH /api/v2/queue, cancel, and retry endpoints", async () => {
+    const { dir, origin, token } = await boot();
+
+    const p1 = await (await request(origin, token, "POST", "/api/v2/projects", { title: "Queue Proj 1", format: "shorts" })).json();
+    const p2 = await (await request(origin, token, "POST", "/api/v2/projects", { title: "Queue Proj 2", format: "shorts" })).json();
+
+    const src1 = join(dir, "q1.mp4");
+    const src2 = join(dir, "q2.mp4");
+    await writeFile(src1, Buffer.from("VIDEO_1"));
+    await writeFile(src2, Buffer.from("VIDEO_2"));
+    await request(origin, token, "POST", `/api/v2/projects/${p1.id}/media/import-paths`, { paths: [src1] });
+    await request(origin, token, "POST", `/api/v2/projects/${p2.id}/media/import-paths`, { paths: [src2] });
+
+    // Start two AI jobs on the same project -> second should queue with project_conflict
+    const j1 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2 })).json();
+    const j2 = await (await request(origin, token, "POST", `/api/v2/projects/${p1.id}/ai/generate`, { targetClips: 2 })).json();
+    assert.equal(j1.status, "running");
+    assert.equal(j1.resourceClass, "heavy");
+    assert.equal(j1.conflictKey, `project:${p1.id}:ai`);
+    assert.equal(j2.status, "queued");
+    assert.equal(j2.queueReason, "project_conflict");
+
+    // Start an AI job on p2 -> queued with resource_limit (maxHeavy=1)
+    const j3 = await (await request(origin, token, "POST", `/api/v2/projects/${p2.id}/ai/generate`, { targetClips: 2 })).json();
+    assert.equal(j3.status, "queued");
+    assert.equal(j3.queueReason, "resource_limit");
+
+    // PATCH queue limits
+    const patchLimitsRes = await request(origin, token, "PATCH", "/api/v2/queue/limits", { maxHeavy: 2, maxLight: 6 });
+    assert.equal(patchLimitsRes.status, 200);
+    const updatedSnap = await patchLimitsRes.json();
+    assert.equal(updatedSnap.limits.maxHeavy, 2);
+    assert.equal(updatedSnap.limits.maxLight, 6);
+    assert.ok(updatedSnap.running.some(j => j.id === j3.id), "raising maxHeavy should immediately start j3");
+
+    // Cancel j2 (queued) and retry it
+    const cancelRes = await request(origin, token, "POST", `/api/v2/queue/${j2.id}/cancel`, {});
+    assert.equal(cancelRes.status, 200);
+    const cancelledJob = await cancelRes.json();
+    assert.equal(cancelledJob.status, "cancelled");
+
+    const retryRes = await request(origin, token, "POST", `/api/v2/queue/${j2.id}/retry`, {});
+    assert.equal(retryRes.status, 202);
+    const retriedJob = await retryRes.json();
+    assert.notEqual(retriedJob.id, j2.id);
+    assert.equal(retriedJob.kind, "ai_generate");
+    assert.equal(retriedJob.projectId, p1.id);
+  });
+
+  it("discovers AI providers/models and persists aiProvider + aiModel in settings", async () => {
+    const { origin, token } = await boot();
+
+    const initialSettings = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+    assert.equal(initialSettings.aiProvider, "auto");
+    assert.equal(initialSettings.aiModel, null);
+
+    const providersRes = await request(origin, token, "GET", "/api/v2/ai/providers");
+    assert.equal(providersRes.status, 200);
+    const discovered = await providersRes.json();
+    assert.equal(discovered.activeProvider, "auto");
+    assert.equal(discovered.activeModel, null);
+    assert.ok(Array.isArray(discovered.providers));
+    const byId = new Map(discovered.providers.map(p => [p.id, p]));
+    assert.equal(byId.get("auto")?.available, true);
+    assert.equal(byId.get("local")?.available, true);
+    for (const id of ["agy", "codex", "opencode"]) {
+      const p = byId.get(id);
+      assert.ok(p, `provider ${id} should be present`);
+      assert.equal(typeof p.available, "boolean");
+      assert.ok(Array.isArray(p.models));
+    }
+
+    const patchRes = await request(origin, token, "PATCH", "/api/v2/settings", {
+      aiProvider: "codex",
+      aiModel: "gpt-5-codex"
+    });
+    assert.equal(patchRes.status, 200);
+    const updated = await patchRes.json();
+    assert.equal(updated.aiProvider, "codex");
+    assert.equal(updated.aiModel, "gpt-5-codex");
+
+    const afterDiscovered = await (await request(origin, token, "GET", "/api/v2/ai/providers")).json();
+    assert.equal(afterDiscovered.activeProvider, "codex");
+    assert.equal(afterDiscovered.activeModel, "gpt-5-codex");
+
+    const clearModel = await (await request(origin, token, "PATCH", "/api/v2/settings", {
+      aiModel: null
+    })).json();
+    assert.equal(clearModel.aiModel, null);
+  });
+
+  it("supports non-destructive revision lifecycle (v1 snapshot -> v2 -> v3 -> activate v1 -> delete)", async () => {
+    const { dir, origin, token } = await boot();
+
+    const waitForJob = async (projectId, jobId) => {
+      for (let i = 0; i < 40; i++) {
+        const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${projectId}/jobs`)).json();
+        const found = jobs.find(j => j.id === jobId);
+        if (found && (found.status === "completed" || found.status === "failed" || found.status === "cancelled")) {
+          return found;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return null;
+    };
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Revizyon Test",
+      format: "long"
+    })).json();
+
+    const src = join(dir, "rev-src.mp4");
+    await writeFile(src, Buffer.from("REV_SOURCE_BYTES"));
+    const imp = await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [src]
+    })).json();
+    const mediaId = imp.media[0].id;
+
+    // Seed a segment directly via PATCH
+    const seeded = await (await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [{
+        mediaId,
+        label: "Ana Kesit",
+        startSec: 0,
+        endSec: 20,
+        aspectRatio: "16:9",
+        hookScore: 76,
+        included: true,
+        orderIndex: 0
+      }]
+    })).json();
+    const segId = seeded.segments[0].id;
+    assert.equal(seeded.revisions.length, 0);
+
+    // 1. First revision creates v1 snapshot + v2 (tighter_hook)
+    const rev1Res = await request(origin, token, "POST", `/api/v2/projects/${project.id}/revisions`, {
+      targetType: "short",
+      targetId: segId,
+      preset: "tighter_hook",
+      instruction: "Girişi sıkılaştır",
+      timestampSec: 1.5
+    });
+    assert.equal(rev1Res.status, 202);
+    const { job: job1 } = await rev1Res.json();
+    assert.equal(job1.kind, "revise");
+    assert.equal(job1.resourceClass, "heavy");
+    assert.equal(job1.conflictKey, `project:${project.id}:revise:${segId}`);
+
+    const done1 = await waitForJob(project.id, job1.id);
+    assert.equal(done1?.status, "completed");
+
+    const afterV2 = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterV2.revisions.length, 2);
+    const v1 = afterV2.revisions.find(r => r.versionNumber === 1);
+    const v2 = afterV2.revisions.find(r => r.versionNumber === 2);
+    assert.ok(v1 && v2);
+    assert.equal(v1.isActive, false);
+    assert.equal(v2.isActive, true);
+    assert.equal(v1.startSec, 0);
+    assert.equal(v1.endSec, 20);
+    assert.equal(v1.aspectRatio, "16:9");
+    assert.ok(v2.startSec > 0, "tighter_hook should trim startSec");
+    assert.ok(v2.hookScore > v1.hookScore, "tighter_hook should raise hookScore");
+    assert.equal(afterV2.segments[0].startSec, v2.startSec);
+    assert.equal(afterV2.segments[0].hookScore, v2.hookScore);
+
+    // 2. Second revision creates v3 (reframe_9_16)
+    const rev2Res = await request(origin, token, "POST", `/api/v2/projects/${project.id}/revisions`, {
+      targetType: "short",
+      targetId: segId,
+      preset: "reframe_9_16"
+    });
+    assert.equal(rev2Res.status, 202);
+    const { job: job2 } = await rev2Res.json();
+    const done2 = await waitForJob(project.id, job2.id);
+    assert.equal(done2?.status, "completed");
+
+    const afterV3 = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterV3.revisions.length, 3);
+    const v3 = afterV3.revisions.find(r => r.versionNumber === 3);
+    assert.ok(v3);
+    assert.equal(v3.isActive, true);
+    assert.equal(v3.aspectRatio, "9:16");
+    assert.equal(afterV3.segments[0].aspectRatio, "9:16");
+
+    // 3. Activate v1 -> segment reverts back to original bounds/aspect/hookScore
+    const actRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/revisions/${v1.id}/activate`, {});
+    assert.equal(actRes.status, 200);
+    const afterAct = await actRes.json();
+    assert.equal(afterAct.revisions.find(r => r.id === v1.id)?.isActive, true);
+    assert.equal(afterAct.revisions.find(r => r.id === v3.id)?.isActive, false);
+    assert.equal(afterAct.segments[0].startSec, 0);
+    assert.equal(afterAct.segments[0].endSec, 20);
+    assert.equal(afterAct.segments[0].aspectRatio, "16:9");
+    assert.equal(afterAct.segments[0].hookScore, 76);
+
+    // 4. Delete active v1 -> auto-activates highest remaining (v3)
+    const delV1 = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/revisions/${v1.id}`);
+    assert.equal(delV1.status, 200);
+    assert.deepEqual(await delV1.json(), { ok: true });
+
+    const afterDelV1 = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterDelV1.revisions.length, 2);
+    assert.equal(afterDelV1.revisions.find(r => r.id === v3.id)?.isActive, true);
+    assert.equal(afterDelV1.segments[0].aspectRatio, "9:16");
+
+    // 5. Delete v2 -> only v3 remains; deleting v3 must be refused
+    const delV2 = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/revisions/${v2.id}`);
+    assert.equal(delV2.status, 200);
+
+    const delLast = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/revisions/${v3.id}`);
+    assert.equal(delLast.status, 400);
+    assert.equal((await delLast.json()).error, "cannot_delete_last_revision");
+  });
+
+  it("regenerates YouTube package per section (titles, description, thumbnails, all) via package_ai queue jobs", async () => {
+    const { dir, origin, token } = await boot();
+
+    const waitForJob = async (projectId, jobId) => {
+      for (let i = 0; i < 40; i++) {
+        const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${projectId}/jobs`)).json();
+        const found = jobs.find(j => j.id === jobId);
+        if (found && (found.status === "completed" || found.status === "failed" || found.status === "cancelled")) {
+          return found;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return null;
+    };
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Kurgu Rehberi",
+      format: "long"
+    })).json();
+    assert.deepEqual(project.youtubePackage.titleOptions, []);
+    assert.deepEqual(project.youtubePackage.thumbnailOptions, []);
+    assert.deepEqual(project.youtubePackage.playlistIds, []);
+    assert.equal(project.youtubePackage.pinnedComment, "");
+
+    const src = join(dir, "pkg-src.mp4");
+    await writeFile(src, Buffer.from("PKG_VIDEO_BYTES"));
+    const imp = await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [src]
+    })).json();
+    const mediaId = imp.media[0].id;
+
+    await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [
+        { mediaId, label: "Giriş Kancası", startSec: 0, endSec: 15, aspectRatio: "16:9", hookScore: 90, included: true, orderIndex: 0 },
+        { mediaId, label: "Ana Taktik", startSec: 65, endSec: 120, aspectRatio: "16:9", hookScore: 86, included: true, orderIndex: 1 },
+        { mediaId, label: "Kesilen Bölüm", startSec: 120, endSec: 140, aspectRatio: "16:9", hookScore: 60, included: false, orderIndex: 2 }
+      ]
+    });
+
+    // 1. Titles only
+    const titlesRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/package/generate`, {
+      target: "titles",
+      brief: "hızlı tempo"
+    });
+    assert.equal(titlesRes.status, 202);
+    const { job: titlesJob } = await titlesRes.json();
+    assert.equal(titlesJob.kind, "package_ai");
+    assert.equal(titlesJob.resourceClass, "light");
+    assert.equal(titlesJob.conflictKey, `project:${project.id}:package`);
+    const titlesDone = await waitForJob(project.id, titlesJob.id);
+    assert.equal(titlesDone?.status, "completed");
+
+    const afterTitles = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterTitles.youtubePackage.titleOptions.length, 4);
+    assert.equal(afterTitles.youtubePackage.title, afterTitles.youtubePackage.titleOptions[0]);
+    assert.equal(afterTitles.youtubePackage.thumbnailOptions.length, 0);
+
+    // 2. Description only (with chapter timestamps from included segments only)
+    const descRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/package/generate`, {
+      target: "description",
+      brief: "yeni başlayanlar için"
+    });
+    assert.equal(descRes.status, 202);
+    const { job: descJob } = await descRes.json();
+    assert.equal((await waitForJob(project.id, descJob.id))?.status, "completed");
+
+    const afterDesc = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.ok(afterDesc.youtubePackage.description.includes("00:00 Giriş Kancası"));
+    assert.ok(afterDesc.youtubePackage.description.includes("01:05 Ana Taktik"));
+    assert.ok(!afterDesc.youtubePackage.description.includes("Kesilen Bölüm"));
+    assert.ok(afterDesc.youtubePackage.tags.length >= 3);
+    assert.ok(afterDesc.youtubePackage.pinnedComment.length > 10);
+
+    // 3. Thumbnails only (3 SVG variants)
+    const thumbRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/package/generate`, {
+      target: "thumbnails",
+      brief: "yüksek kontrast"
+    });
+    assert.equal(thumbRes.status, 202);
+    const { job: thumbJob } = await thumbRes.json();
+    assert.equal((await waitForJob(project.id, thumbJob.id))?.status, "completed");
+
+    const afterThumbs = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterThumbs.youtubePackage.thumbnailOptions.length, 3);
+    const labels = afterThumbs.youtubePackage.thumbnailOptions.map(t => t.label);
+    assert.deepEqual(labels, ["Broadcast Crimson", "High-Contrast Split", "Minimal Studio"]);
+    for (const opt of afterThumbs.youtubePackage.thumbnailOptions) {
+      assert.ok(opt.dataUrl.startsWith("data:image/svg+xml;base64,"));
+    }
+    assert.equal(afterThumbs.youtubePackage.thumbnailDataUrl, afterThumbs.youtubePackage.thumbnailOptions[0].dataUrl);
+
+    // 4. All in English
+    await request(origin, token, "PATCH", "/api/v2/settings", { language: "en" });
+    const allRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/package/generate`, {
+      target: "all",
+      brief: "fast workflow"
+    });
+    assert.equal(allRes.status, 202);
+    const { job: allJob } = await allRes.json();
+    assert.equal((await waitForJob(project.id, allJob.id))?.status, "completed");
+
+    const afterAll = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(afterAll.youtubePackage.titleOptions.length, 4);
+    assert.equal(afterAll.youtubePackage.thumbnailOptions.length, 3);
+    assert.ok(afterAll.youtubePackage.description.includes("Chapters:"));
+    assert.ok(afterAll.youtubePackage.pinnedComment.includes("fast workflow"));
+  });
+
+  it("seeds starter playlists for local channels, supports adding playlists, persists playlistIds, and caches live YouTube playlists", async () => {
+    const { origin, token } = await boot();
+
+    // Local channel gets 3 TR starter playlists on first GET
+    const chTr = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Türkçe Kanal",
+      handle: "trkanal"
+    })).json();
+    const listTrRes = await request(origin, token, "GET", `/api/v2/youtube/channels/${encodeURIComponent(chTr.id)}/playlists`);
+    assert.equal(listTrRes.status, 200);
+    const listTr = (await listTrRes.json()).playlists;
+    assert.equal(listTr.length, 3);
+    assert.deepEqual(listTr.map(p => p.title), ["Shorts Serisi", "Ana Bölümler", "Öne Çıkanlar"]);
+
+    // Add a custom playlist
+    const createRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(chTr.id)}/playlists`, {
+      title: "Sezon 2 Özel",
+      privacy: "unlisted"
+    });
+    assert.equal(createRes.status, 201);
+    const createdPl = await createRes.json();
+    assert.equal(createdPl.title, "Sezon 2 Özel");
+    assert.equal(createdPl.privacy, "unlisted");
+    assert.equal(createdPl.channelId, chTr.id);
+
+    // Subsequent GET returns 4 playlists (no re-seeding)
+    const afterAdd = (await (await request(origin, token, "GET", `/api/v2/youtube/channels/${encodeURIComponent(chTr.id)}/playlists`)).json()).playlists;
+    assert.equal(afterAdd.length, 4);
+
+    // Switch language to EN and verify starter playlists for a new local channel
+    await request(origin, token, "PATCH", "/api/v2/settings", { language: "en" });
+    const chEn = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "English Channel"
+    })).json();
+    const listEn = (await (await request(origin, token, "GET", `/api/v2/youtube/channels/${encodeURIComponent(chEn.id)}/playlists`)).json()).playlists;
+    assert.deepEqual(listEn.map(p => p.title), ["Shorts Series", "Main Episodes", "Highlights"]);
+
+    // Save playlistIds on project's youtubePackage via PATCH
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Playlist Save Test",
+      format: "shorts"
+    })).json();
+    const nextPkg = {
+      ...project.youtubePackage,
+      playlistIds: [listTr[0].id, createdPl.id]
+    };
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      youtubePackage: nextPkg
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.deepEqual(patched.youtubePackage.playlistIds, [listTr[0].id, createdPl.id]);
+
+    // Direct unit check: live OAuth playlist fetch & graceful offline fallback
+    const dir = await createTempDir();
+    const store = new V2Store(join(dir, "pl-live.sqlite"), join(dir, "ws"));
+    const vault = createMemoryVault();
+    let shouldFail = false;
+    const hub = new YouTubeHubService(store, vault, async (url) => {
+      assert.ok(String(url).includes("googleapis.com/youtube/v3/playlists"));
+      if (shouldFail) throw new Error("network_down");
+      return new Response(JSON.stringify({
+        items: [
+          { id: "PL_LIVE_1", snippet: { title: "Live Uploads" }, status: { privacyStatus: "public" }, contentDetails: { itemCount: 12 } }
+        ]
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    cleanups.push(async () => {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const vaultRef = "account:11111111-1111-4111-8111-111111111111";
+    await vault.set(vaultRef, JSON.stringify({
+      accessToken: "mock-token",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      scopes: ["https://www.googleapis.com/auth/youtube.readonly"]
+    }));
+    store.upsertChannel({
+      id: "UC_LIVE_TEST",
+      title: "Live Channel",
+      handle: "@live",
+      avatarUrl: null,
+      subscriberCount: 100,
+      videoCount: 5,
+      status: "connected",
+      permissions: { read: true, analytics: false, upload: true, thumbnails: true },
+      vaultRef,
+      lastCheckedAt: null,
+      tokenExpiresAt: null
+    });
+
+    const livePlaylists = await hub.listChannelPlaylists("UC_LIVE_TEST");
+    assert.equal(livePlaylists.length, 1);
+    assert.equal(livePlaylists[0].id, "PL_LIVE_1");
+    assert.equal(livePlaylists[0].title, "Live Uploads");
+    assert.equal(livePlaylists[0].itemCount, 12);
+
+    // Offline fallback returns cached playlists
+    shouldFail = true;
+    const cachedPlaylists = await hub.listChannelPlaylists("UC_LIVE_TEST");
+    assert.equal(cachedPlaylists.length, 1);
+    assert.equal(cachedPlaylists[0].id, "PL_LIVE_1");
+  });
+
+  it("persists audioProfile setting and validates enum values", async () => {
+    const { origin, token } = await boot();
+
+    const initial = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+    assert.equal(initial.audioProfile, "auto");
+
+    for (const profile of ["single", "obs_game_discord_mic", "obs_discord_game_mic", "auto"]) {
+      const patchRes = await request(origin, token, "PATCH", "/api/v2/settings", { audioProfile: profile });
+      assert.equal(patchRes.status, 200);
+      const updated = await patchRes.json();
+      assert.equal(updated.audioProfile, profile);
+
+      const reloaded = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+      assert.equal(reloaded.audioProfile, profile);
+    }
+
+    const badRes = await request(origin, token, "PATCH", "/api/v2/settings", { audioProfile: "invalid_profile" });
+    assert.equal(badRes.status, 400);
+  });
+
+  it("persists extended YouTubePackage compliance & related fields with backward compatibility", async () => {
+    const { origin, token } = await boot();
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Compliance Test",
+      format: "shorts"
+    })).json();
+    assert.equal(project.youtubePackage.madeForKids, false);
+    assert.equal(project.youtubePackage.containsSyntheticMedia, false);
+    assert.equal(project.youtubePackage.defaultLanguage, "tr");
+    assert.equal(project.youtubePackage.thumbnailBrief, "");
+    assert.equal(project.youtubePackage.relatedVideoId, null);
+    assert.equal(project.youtubePackage.relatedVideoTitle, "");
+
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      youtubePackage: {
+        ...project.youtubePackage,
+        madeForKids: true,
+        containsSyntheticMedia: true,
+        defaultLanguage: "en",
+        thumbnailBrief: "Bold yellow text, close-up face",
+        relatedVideoId: "dQw4w9WgXcQ",
+        relatedVideoTitle: "Full Episode #12"
+      }
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.youtubePackage.madeForKids, true);
+    assert.equal(patched.youtubePackage.containsSyntheticMedia, true);
+    assert.equal(patched.youtubePackage.defaultLanguage, "en");
+    assert.equal(patched.youtubePackage.thumbnailBrief, "Bold yellow text, close-up face");
+    assert.equal(patched.youtubePackage.relatedVideoId, "dQw4w9WgXcQ");
+    assert.equal(patched.youtubePackage.relatedVideoTitle, "Full Episode #12");
+  });
+
+  it("handles POST /thumbnail/upload (valid PNG + invalid rejection) and POST /thumbnail/capture", async () => {
+    const { dir, origin, token } = await boot();
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Thumbnail Upload & Capture",
+      format: "long"
+    })).json();
+
+    // Minimal valid 1x1 PNG
+    const validPngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    const uploadRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/thumbnail/upload`, {
+      dataUrl: validPngDataUrl,
+      label: "Custom Cover"
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploadData = await uploadRes.json();
+    assert.equal(uploadData.thumbnail.style, "custom");
+    assert.equal(uploadData.thumbnail.label, "Custom Cover");
+    assert.equal(uploadData.thumbnail.dataUrl, validPngDataUrl);
+    assert.equal(uploadData.project.youtubePackage.thumbnailDataUrl, validPngDataUrl);
+    assert.equal(uploadData.project.youtubePackage.thumbnailOptions.length, 1);
+
+    // Invalid MIME type rejected with 400
+    const badMime = await request(origin, token, "POST", `/api/v2/projects/${project.id}/thumbnail/upload`, {
+      dataUrl: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="
+    });
+    assert.equal(badMime.status, 400);
+
+    // Malformed data URL rejected with 400
+    const badUrl = await request(origin, token, "POST", `/api/v2/projects/${project.id}/thumbnail/upload`, {
+      dataUrl: "https://example.com/image.png"
+    });
+    assert.equal(badUrl.status, 400);
+
+    // Capture with missing media returns 404
+    const missingMedia = await request(origin, token, "POST", `/api/v2/projects/${project.id}/thumbnail/capture`, {
+      mediaId: "nonexistent-media-id",
+      timestampSec: 0
+    });
+    assert.equal(missingMedia.status, 404);
+
+    // Real FFmpeg MP4 frame capture
+    const realVideoPath = join(dir, "capture-sample.mp4");
+    const ff = spawnSync("ffmpeg", [
+      "-y",
+      "-f", "lavfi",
+      "-i", "testsrc=size=320x180:rate=15:duration=2",
+      "-c:v", "libx264",
+      "-pix_fmt", "yuv420p",
+      realVideoPath
+    ], { windowsHide: true, stdio: "ignore" });
+
+    if (ff.status === 0) {
+      const imp = await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+        paths: [realVideoPath],
+        mode: "copy"
+      })).json();
+      const mediaId = imp.media[0].id;
+
+      const capRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/thumbnail/capture`, {
+        mediaId,
+        timestampSec: 0.75
+      });
+      assert.equal(capRes.status, 201);
+      const capData = await capRes.json();
+      assert.equal(capData.thumbnail.style, "frame");
+      assert.ok(capData.thumbnail.dataUrl.startsWith("data:image/jpeg;base64,"));
+      assert.equal(capData.project.youtubePackage.thumbnailDataUrl, capData.thumbnail.dataUrl);
+      assert.equal(capData.project.youtubePackage.thumbnailOptions.length, 2);
+
+      // Verify decoded payload starts with JPEG SOI marker
+      const base64Body = capData.thumbnail.dataUrl.slice("data:image/jpeg;base64,".length);
+      const jpegBytes = Buffer.from(base64Body, "base64");
+      assert.ok(jpegBytes.length > 100);
+      assert.equal(jpegBytes[0], 0xff);
+      assert.equal(jpegBytes[1], 0xd8);
+      assert.equal(jpegBytes[2], 0xff);
+    }
+  });
+});

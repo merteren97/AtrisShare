@@ -1,0 +1,540 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync, statSync } from "node:fs";
+import { copyFile, mkdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { basename, extname, join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { WorkspaceError } from "../../../../packages/storage/src/config.js";
+import type { V2Store } from "./store.js";
+import type { ImportMode, ThumbnailOption, V2Media, V2ProjectDetail } from "./types.js";
+
+const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_CUSTOM_THUMB_BYTES = 4 * 1024 * 1024; // 4 MiB
+const CUSTOM_THUMB_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/;
+
+const MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".wmv": "video/x-ms-wmv"
+};
+
+export interface ProbeMetadata {
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+}
+
+export function mimeTypeForPath(filePath: string): string {
+  const ext = extname(filePath).toLowerCase();
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+function sanitizeFilename(raw: string): string {
+  const base = basename(raw).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim();
+  const ext = extname(base).toLowerCase();
+  const stem = base.slice(0, base.length - ext.length).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "media";
+  const safeExt = ext.replace(/[^a-z0-9.]/g, "").slice(0, 12) || ".mp4";
+  return `${stem}-${randomUUID().slice(0, 8)}${safeExt}`;
+}
+
+export interface ProjectDirs {
+  root: string;
+  source: string;
+  exports: string;
+  thumbs: string;
+}
+
+export class WorkspaceManager {
+  private ffprobePath: string | null = null;
+  private ffmpegPath: string | null = null;
+
+  constructor(private readonly store: V2Store, toolPaths: { ffmpegPath?: string | null | undefined; ffprobePath?: string | null | undefined } = {}) {
+    this.ffmpegPath = toolPaths.ffmpegPath ?? null;
+    this.ffprobePath = toolPaths.ffprobePath ?? null;
+  }
+
+  getFfmpegBin(): string {
+    return this.ffmpegPath || "ffmpeg";
+  }
+
+  getFfprobeBin(): string {
+    return this.ffprobePath || "ffprobe";
+  }
+
+  getProjectDirs(projectId: string): ProjectDirs {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(projectId)) {
+      throw new WorkspaceError(400, "invalid_project_id");
+    }
+    const workspaceRoot = resolve(this.store.getSettings().workspaceRoot);
+    const root = join(workspaceRoot, "projects", projectId);
+    return {
+      root,
+      source: join(root, "source"),
+      exports: join(root, "exports"),
+      thumbs: join(root, "thumbs")
+    };
+  }
+
+  getThumbPath(projectId: string, mediaId: string): string {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(mediaId)) {
+      throw new WorkspaceError(400, "invalid_media_id");
+    }
+    return join(this.getProjectDirs(projectId).thumbs, `${mediaId}.jpg`);
+  }
+
+  private runFfmpegThumbnail(inputPath: string, outputPath: string, seekSec: number): Promise<boolean> {
+    return new Promise(resolveThumb => {
+      const args = [
+        "-y",
+        "-ss", String(seekSec),
+        "-i", inputPath,
+        "-vframes", "1",
+        "-vf", "scale=480:-2",
+        "-q:v", "4",
+        outputPath
+      ];
+      let child;
+      try {
+        child = spawn(this.getFfmpegBin(), args, { windowsHide: true, stdio: "ignore" });
+      } catch {
+        resolveThumb(false);
+        return;
+      }
+      const timer = setTimeout(() => {
+        child.kill();
+        resolveThumb(false);
+      }, 10_000);
+      child.on("error", () => {
+        clearTimeout(timer);
+        resolveThumb(false);
+      });
+      child.on("close", code => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          resolveThumb(false);
+          return;
+        }
+        try {
+          resolveThumb(existsSync(outputPath) && statSync(outputPath).size > 0);
+        } catch {
+          resolveThumb(false);
+        }
+      });
+    });
+  }
+
+  async extractThumbnail(projectId: string, sourceFilePath: string, mediaId: string): Promise<string | null> {
+    const thumbPath = this.getThumbPath(projectId, mediaId);
+    const okAtHalf = await this.runFfmpegThumbnail(sourceFilePath, thumbPath, 0.5);
+    if (okAtHalf) return thumbPath;
+
+    const okAtStart = await this.runFfmpegThumbnail(sourceFilePath, thumbPath, 0);
+    if (okAtStart) return thumbPath;
+
+    await this.removeMediaFile(thumbPath);
+    return null;
+  }
+
+  private appendThumbnailOption(
+    project: V2ProjectDetail,
+    thumbnail: ThumbnailOption
+  ): V2ProjectDetail {
+    const currentOpts = project.youtubePackage.thumbnailOptions;
+    const nextOpts = currentOpts.length >= 12
+      ? [...currentOpts.slice(currentOpts.length - 11), thumbnail]
+      : [...currentOpts, thumbnail];
+    const nextPkg = {
+      ...project.youtubePackage,
+      thumbnailOptions: nextOpts,
+      thumbnailDataUrl: thumbnail.dataUrl
+    };
+    return this.store.updateProject(project.id, { youtubePackage: nextPkg })!;
+  }
+
+  saveCustomThumbnail(
+    projectId: string,
+    dataUrl: string,
+    label?: string
+  ): { thumbnail: ThumbnailOption; project: V2ProjectDetail } {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const trimmed = dataUrl.trim();
+    const match = CUSTOM_THUMB_DATA_URL_RE.exec(trimmed);
+    if (!match || !match[2]) {
+      throw new WorkspaceError(400, "invalid_thumbnail_data_url");
+    }
+    const decoded = Buffer.from(match[2], "base64");
+    if (decoded.length === 0) {
+      throw new WorkspaceError(400, "invalid_thumbnail_data_url");
+    }
+    if (decoded.length > MAX_CUSTOM_THUMB_BYTES) {
+      throw new WorkspaceError(400, "thumbnail_too_large");
+    }
+
+    const thumbnail: ThumbnailOption = {
+      id: `thumb-${randomUUID().slice(0, 8)}`,
+      label: label?.trim().slice(0, 100) || "Custom Thumbnail",
+      style: "custom",
+      dataUrl: trimmed
+    };
+
+    const updated = this.appendThumbnailOption(project, thumbnail);
+    return { thumbnail, project: updated };
+  }
+
+  async capturePlayheadThumbnail(
+    projectId: string,
+    mediaId: string,
+    timestampSec: number
+  ): Promise<{ thumbnail: ThumbnailOption; project: V2ProjectDetail }> {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const media = this.store.getMedia(projectId, mediaId);
+    if (!media) throw new WorkspaceError(404, "media_not_found");
+    if (!existsSync(media.filePath)) throw new WorkspaceError(404, "media_file_missing");
+
+    const dirs = await this.ensureProjectDirs(projectId);
+    const safeSec = Math.max(0, Number.isFinite(timestampSec) ? timestampSec : 0);
+    const tempOut = join(dirs.thumbs, `capture-${randomUUID().slice(0, 8)}.jpg`);
+
+    try {
+      const result = await new Promise<"ok" | "enoent" | "failed">(resolveCapture => {
+        const args = [
+          "-y",
+          "-ss", String(safeSec),
+          "-i", media.filePath,
+          "-vframes", "1",
+          "-vf", "scale=1280:-2",
+          "-q:v", "3",
+          tempOut
+        ];
+        let child;
+        try {
+          child = spawn(this.getFfmpegBin(), args, { windowsHide: true, stdio: "ignore" });
+        } catch {
+          resolveCapture("enoent");
+          return;
+        }
+        const timer = setTimeout(() => {
+          child.kill();
+          resolveCapture("failed");
+        }, 15_000);
+        child.on("error", (err: NodeJS.ErrnoException) => {
+          clearTimeout(timer);
+          resolveCapture(err.code === "ENOENT" ? "enoent" : "failed");
+        });
+        child.on("close", code => {
+          clearTimeout(timer);
+          if (code === 0 && existsSync(tempOut)) {
+            try {
+              resolveCapture(statSync(tempOut).size > 0 ? "ok" : "failed");
+              return;
+            } catch {
+              resolveCapture("failed");
+              return;
+            }
+          }
+          resolveCapture("failed");
+        });
+      });
+
+      if (result === "enoent") {
+        throw new WorkspaceError(500, "ffmpeg_not_installed");
+      }
+      if (result !== "ok") {
+        throw new WorkspaceError(500, "frame_capture_failed");
+      }
+
+      const jpegBuf = await readFile(tempOut);
+      if (jpegBuf.length > MAX_CUSTOM_THUMB_BYTES) {
+        throw new WorkspaceError(400, "thumbnail_too_large");
+      }
+      const dataUrl = `data:image/jpeg;base64,${jpegBuf.toString("base64")}`;
+      const mins = Math.floor(safeSec / 60);
+      const secs = Math.floor(safeSec % 60);
+      const timeLabel = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+
+      const thumbnail: ThumbnailOption = {
+        id: `thumb-${randomUUID().slice(0, 8)}`,
+        label: `Frame ${timeLabel}`,
+        style: "frame",
+        dataUrl
+      };
+
+      const updated = this.appendThumbnailOption(project, thumbnail);
+      return { thumbnail, project: updated };
+    } finally {
+      await unlink(tempOut).catch(() => undefined);
+    }
+  }
+
+  async ensureProjectDirs(projectId: string): Promise<ProjectDirs> {
+    const dirs = this.getProjectDirs(projectId);
+    await Promise.all([
+      mkdir(dirs.source, { recursive: true }),
+      mkdir(dirs.exports, { recursive: true }),
+      mkdir(dirs.thumbs, { recursive: true })
+    ]);
+    return dirs;
+  }
+
+  async removeProjectDirs(projectId: string): Promise<void> {
+    try {
+      const dirs = this.getProjectDirs(projectId);
+      if (existsSync(dirs.root)) {
+        await rm(dirs.root, { recursive: true, force: true });
+      }
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+
+  async probeMedia(filePath: string): Promise<ProbeMetadata> {
+    const fallback: ProbeMetadata = {
+      durationSec: 15,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true
+    };
+    return new Promise(resolveProbe => {
+      const args = [
+        "-v", "error",
+        "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate",
+        "-of", "json",
+        filePath
+      ];
+      let child;
+      try {
+        child = spawn(this.getFfprobeBin(), args, { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+      } catch {
+        resolveProbe(fallback);
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const timer = setTimeout(() => { child.kill(); resolveProbe(fallback); }, 8_000);
+      child.on("error", () => { clearTimeout(timer); resolveProbe(fallback); });
+      child.stdout.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total < 1024 * 1024) chunks.push(chunk);
+      });
+      child.on("close", code => {
+        clearTimeout(timer);
+        if (code !== 0) { resolveProbe(fallback); return; }
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            format?: { duration?: string };
+            streams?: Array<{ codec_type?: string; width?: number; height?: number; r_frame_rate?: string }>;
+          };
+          const streams = parsed.streams ?? [];
+          const video = streams.find(s => s.codec_type === "video");
+          const audio = streams.find(s => s.codec_type === "audio");
+          const rawDuration = Number(parsed.format?.duration ?? 0);
+          let fps = 30;
+          if (video?.r_frame_rate) {
+            const [num, den] = video.r_frame_rate.split("/").map(Number);
+            if (num && den && den > 0) fps = Math.round((num / den) * 100) / 100;
+          }
+          resolveProbe({
+            durationSec: Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration * 100) / 100 : fallback.durationSec,
+            width: video?.width && video.width > 0 ? video.width : fallback.width,
+            height: video?.height && video.height > 0 ? video.height : fallback.height,
+            fps: Number.isFinite(fps) && fps > 0 ? fps : fallback.fps,
+            hasAudio: Boolean(audio)
+          });
+        } catch {
+          resolveProbe(fallback);
+        }
+      });
+    });
+  }
+
+  async importLocalPaths(projectId: string, paths: string[], modeOverride?: ImportMode): Promise<V2Media[]> {
+    if (!this.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    const mode = modeOverride ?? this.store.getSettings().importMode;
+    const dirs = await this.ensureProjectDirs(projectId);
+    const results: V2Media[] = [];
+
+    for (const rawPath of paths) {
+      const sourcePath = resolve(rawPath);
+      let info;
+      try {
+        info = await stat(sourcePath);
+      } catch {
+        throw new WorkspaceError(400, "source_file_not_found");
+      }
+      if (!info.isFile()) throw new WorkspaceError(400, "source_not_a_file");
+
+      const originalName = basename(sourcePath);
+      const filename = sanitizeFilename(originalName);
+      const destPath = join(dirs.source, filename);
+
+      if (mode === "move") {
+        try {
+          await rename(sourcePath, destPath);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+            await copyFile(sourcePath, destPath);
+            await unlink(sourcePath);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        await copyFile(sourcePath, destPath);
+      }
+
+      const finalStat = await stat(destPath);
+      const probe = await this.probeMedia(destPath);
+      const mediaId = randomUUID();
+      const thumbPath = await this.extractThumbnail(projectId, destPath, mediaId);
+      const media = this.store.addMedia({
+        id: mediaId,
+        projectId,
+        filename,
+        originalName,
+        filePath: destPath,
+        mimeType: mimeTypeForPath(destPath),
+        bytes: finalStat.size,
+        durationSec: probe.durationSec,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        hasAudio: probe.hasAudio,
+        thumbPath
+      });
+      results.push(media);
+    }
+
+    return results;
+  }
+
+  async importRawUpload(projectId: string, rawFilename: string, stream: IncomingMessage): Promise<V2Media> {
+    if (!this.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    const declaredLength = Number(stream.headers["content-length"] ?? 0);
+    if (declaredLength > MAX_UPLOAD_BYTES) throw new WorkspaceError(413, "body_too_large");
+
+    const dirs = await this.ensureProjectDirs(projectId);
+    const originalName = basename(rawFilename || "upload.mp4");
+    const filename = sanitizeFilename(originalName);
+    const destPath = join(dirs.source, filename);
+    const tempPath = `${destPath}.part`;
+
+    let written = 0;
+    const out = createWriteStream(tempPath, { flags: "w" });
+    try {
+      stream.on("data", (chunk: Buffer) => {
+        written += chunk.length;
+        if (written > MAX_UPLOAD_BYTES) {
+          stream.destroy(new WorkspaceError(413, "body_too_large"));
+        }
+      });
+      await pipeline(stream, out);
+      await rename(tempPath, destPath);
+    } catch (err) {
+      await unlink(tempPath).catch(() => undefined);
+      if (err instanceof WorkspaceError) throw err;
+      throw new WorkspaceError(500, "upload_failed");
+    }
+
+    const finalStat = await stat(destPath);
+    const probe = await this.probeMedia(destPath);
+    const mediaId = randomUUID();
+    const thumbPath = await this.extractThumbnail(projectId, destPath, mediaId);
+    return this.store.addMedia({
+      id: mediaId,
+      projectId,
+      filename,
+      originalName,
+      filePath: destPath,
+      mimeType: mimeTypeForPath(destPath),
+      bytes: finalStat.size,
+      durationSec: probe.durationSec,
+      width: probe.width,
+      height: probe.height,
+      fps: probe.fps,
+      hasAudio: probe.hasAudio,
+      thumbPath
+    });
+  }
+
+  async removeMediaFile(filePath: string): Promise<void> {
+    try {
+      if (existsSync(filePath)) await unlink(filePath);
+    } catch {
+      // Ignore missing/locked files on delete
+    }
+  }
+}
+
+export function streamMediaRange(req: IncomingMessage, res: ServerResponse, filePath: string, mimeTypeOverride?: string): void {
+  if (!existsSync(filePath)) {
+    throw new WorkspaceError(404, "media_file_missing");
+  }
+  const fileStat = statSync(filePath);
+  const fileSize = fileStat.size;
+  const contentType = mimeTypeOverride ?? mimeTypeForPath(filePath);
+  const range = req.headers.range;
+
+  if (!range) {
+    res.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": fileSize,
+      "Accept-Ranges": "bytes",
+      "Cache-Control": "no-store"
+    });
+    createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+  if (!match) {
+    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+    res.end();
+    return;
+  }
+
+  const startStr = match[1] ?? "";
+  const endStr = match[2] ?? "";
+  let start = 0;
+  let end = fileSize - 1;
+
+  if (startStr === "" && endStr !== "") {
+    const suffix = Number(endStr);
+    if (!Number.isFinite(suffix) || suffix <= 0) {
+      res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+      res.end();
+      return;
+    }
+    start = Math.max(0, fileSize - suffix);
+  } else {
+    start = startStr ? Number(startStr) : 0;
+    end = endStr ? Math.min(Number(endStr), fileSize - 1) : fileSize - 1;
+  }
+
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || start >= fileSize) {
+    res.writeHead(416, { "Content-Range": `bytes */${fileSize}` });
+    res.end();
+    return;
+  }
+
+  const chunkSize = end - start + 1;
+  res.writeHead(206, {
+    "Content-Type": contentType,
+    "Content-Length": chunkSize,
+    "Content-Range": `bytes ${start}-${end}/${fileSize}`,
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-store"
+  });
+  createReadStream(filePath, { start, end }).pipe(res);
+}

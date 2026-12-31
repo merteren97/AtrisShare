@@ -1,0 +1,829 @@
+import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type {
+  AiProvidersResponse,
+  AppSettings,
+  AspectRatio,
+  ChannelPlaylist,
+  ExportItem,
+  ImportMode,
+  JobItem,
+  MediaItem,
+  PaceMode,
+  PackageAiTarget,
+  PrepareNativeUpdateResult,
+  ProjectDetail,
+  ProjectFormat,
+  ProjectSummary,
+  QueueLimits,
+  QueueReason,
+  QueueState,
+  ResourceClass,
+  RevisionPreset,
+  RevisionTargetType,
+  ThumbnailOption,
+  TimelineSegment,
+  UpdateProgressPayload,
+  V2Revision,
+  YouTubeHubState,
+  YouTubePackage
+} from "./types.ts";
+
+interface RuntimeConfig {
+  origin: string;
+  token: string;
+}
+
+let runtimeConfig: RuntimeConfig | null = null;
+let bootstrapPromise: Promise<RuntimeConfig> | null = null;
+
+export function isTauri(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function bootstrapRuntime(): Promise<RuntimeConfig> {
+  if (runtimeConfig) return runtimeConfig;
+  if (bootstrapPromise) return bootstrapPromise;
+  bootstrapPromise = (async () => {
+    let config: RuntimeConfig;
+    if (isTauri()) {
+      config = await invoke<RuntimeConfig>("runtime_config");
+    } else {
+      const response = await fetch("/__atris/bootstrap", {
+        method: "GET",
+        headers: { "x-atris-bootstrap": "1" },
+        cache: "no-store"
+      });
+      if (!response.ok) {
+        throw new Error(`Bootstrap failed (${response.status})`);
+      }
+      config = (await response.json()) as RuntimeConfig;
+    }
+    if (!config.origin || !config.token) {
+      throw new Error("Invalid runtime configuration");
+    }
+    runtimeConfig = config;
+    return config;
+  })();
+  try {
+    return await bootstrapPromise;
+  } catch (err) {
+    bootstrapPromise = null;
+    throw err;
+  }
+}
+
+async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const cfg = await bootstrapRuntime();
+  const headers = new Headers(init.headers);
+  headers.set("Authorization", `Bearer ${cfg.token}`);
+  if (init.body && !(init.body instanceof ArrayBuffer) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const response = await fetch(`${cfg.origin}${path}`, {
+    ...init,
+    headers,
+    cache: "no-store"
+  });
+  if (!response.ok) {
+    let message = `HTTP ${response.status}`;
+    try {
+      const payload = (await response.json()) as { error?: string; message?: string };
+      message = payload.message || payload.error || message;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new Error(message);
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return (await response.json()) as T;
+}
+
+export function getMediaStreamUrl(projectId: string, mediaId: string): string {
+  if (!runtimeConfig) return "";
+  const encodedToken = encodeURIComponent(runtimeConfig.token);
+  return `${runtimeConfig.origin}/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/stream?token=${encodedToken}`;
+}
+
+export function getMediaThumbUrl(projectId: string, mediaId: string): string {
+  if (!runtimeConfig) return "";
+  const encodedToken = encodeURIComponent(runtimeConfig.token);
+  return `${runtimeConfig.origin}/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/thumb?token=${encodedToken}`;
+}
+
+/* ── Window & Native Dialog Bridges ── */
+export async function windowMinimize(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await getCurrentWindow().minimize();
+  } catch {
+    // ignore outside desktop
+  }
+}
+
+export async function windowToggleMaximize(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await getCurrentWindow().toggleMaximize();
+  } catch {
+    // ignore outside desktop
+  }
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await getCurrentWindow().close();
+  } catch {
+    // ignore outside desktop
+  }
+}
+
+export async function windowStartDragging(): Promise<void> {
+  if (!isTauri()) return;
+  try {
+    await getCurrentWindow().startDragging();
+  } catch {
+    // ignore outside desktop
+  }
+}
+
+export async function pickWorkspaceFolder(currentPath?: string): Promise<string | null> {
+  if (isTauri()) {
+    const picked = await invoke<string | null>("native_pick_workspace_folder");
+    return picked ?? null;
+  }
+  const entered = window.prompt("Workspace folder path:", currentPath ?? "");
+  return entered && entered.trim() ? entered.trim() : null;
+}
+
+export async function pickVideoFilesNative(): Promise<string[] | null> {
+  if (isTauri()) {
+    const paths = await invoke<string[]>("native_pick_video_files");
+    return Array.isArray(paths) ? paths : [];
+  }
+  return null;
+}
+
+/* ── Native Updater Bridges ── */
+const FALLBACK_APP_VERSION = "1.0.0";
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauri()) return FALLBACK_APP_VERSION;
+  try {
+    const version = await getVersion();
+    return typeof version === "string" && version.trim() ? version.trim() : FALLBACK_APP_VERSION;
+  } catch {
+    return FALLBACK_APP_VERSION;
+  }
+}
+
+function extractUpdaterErrorCode(err: unknown): string {
+  if (typeof err === "string") return err.trim();
+  if (err instanceof Error) return err.message.trim();
+  return "update_failed";
+}
+
+export async function prepareNativeUpdate(): Promise<PrepareNativeUpdateResult> {
+  if (!isTauri()) {
+    return { status: "development" };
+  }
+  try {
+    const version = await invoke<string | null>("native_prepare_update");
+    if (typeof version === "string" && version.trim()) {
+      return { status: "ready", version: version.trim() };
+    }
+    return { status: "up_to_date" };
+  } catch (err) {
+    const code = extractUpdaterErrorCode(err);
+    if (code === "update_development") return { status: "development" };
+    if (code === "update_package_manager") return { status: "package_manager" };
+    if (code === "update_busy") return { status: "busy" };
+    if (code === "update_download_failed") {
+      return { status: "error", error: "update_download_failed" };
+    }
+    if (code === "update_failed") {
+      return { status: "error", error: "update_failed" };
+    }
+    return { status: "error", error: code || "update_failed" };
+  }
+}
+
+export async function installNativeUpdate(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke<void>("native_install_update");
+}
+
+export function listenUpdateProgress(cb: (payload: UpdateProgressPayload) => void): () => void {
+  if (!isTauri()) return () => {};
+  let active = true;
+  let unlisten: (() => void) | null = null;
+  void listen<UpdateProgressPayload>("atris-share://update-progress", (event) => {
+    if (!active || !event.payload) return;
+    const downloaded = typeof event.payload.downloaded === "number" ? event.payload.downloaded : 0;
+    const total = typeof event.payload.total === "number" ? event.payload.total : null;
+    cb({ downloaded, total });
+  })
+    .then((fn) => {
+      if (!active) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    })
+    .catch(() => {
+      // ignore outside native event bridge
+    });
+  return () => {
+    active = false;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+  };
+}
+
+export function pickVideoFilesBrowser(): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.accept = "video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v";
+    input.style.display = "none";
+    input.onchange = () => {
+      const files = input.files ? Array.from(input.files) : [];
+      input.remove();
+      resolve(files);
+    };
+    input.oncancel = () => {
+      input.remove();
+      resolve([]);
+    };
+    document.body.appendChild(input);
+    input.click();
+  });
+}
+
+/* ── Settings API ── */
+export async function getSettings(): Promise<AppSettings> {
+  return apiRequest<AppSettings>("/api/v2/settings");
+}
+
+export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
+  return apiRequest<AppSettings>("/api/v2/settings", {
+    method: "PATCH",
+    body: JSON.stringify(patch)
+  });
+}
+
+/* ── Response Normalizers (Backend v2 -> Frontend) ── */
+function normalizeMedia(raw: MediaItem & { bytes?: number }): MediaItem {
+  return {
+    ...raw,
+    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0)
+  };
+}
+
+function normalizeExport(raw: ExportItem & { bytes?: number }): ExportItem {
+  return {
+    ...raw,
+    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0)
+  };
+}
+
+type RawJob = JobItem & {
+  kind?: string;
+  resource_class?: ResourceClass;
+  conflict_key?: string | null;
+  queue_reason?: QueueReason;
+  project_title?: string | null;
+  channel_id?: string | null;
+};
+
+function normalizeJob(raw: RawJob): JobItem {
+  return {
+    ...raw,
+    type: raw.type ?? raw.kind ?? "ai_generate",
+    resourceClass: raw.resourceClass ?? raw.resource_class ?? "heavy",
+    conflictKey: raw.conflictKey ?? raw.conflict_key ?? null,
+    queueReason: raw.queueReason ?? raw.queue_reason ?? null,
+    projectTitle: raw.projectTitle ?? raw.project_title ?? null,
+    channelId: raw.channelId ?? raw.channel_id ?? null
+  };
+}
+
+type RawRevision = V2Revision & {
+  project_id?: string;
+  target_type?: RevisionTargetType;
+  target_id?: string;
+  version_number?: number;
+  timestamp_sec?: number | null;
+  start_sec?: number | null;
+  end_sec?: number | null;
+  aspect_ratio?: AspectRatio;
+  hook_score?: number;
+  is_active?: boolean | number;
+  created_at?: string;
+};
+
+function normalizeRevision(raw: RawRevision): V2Revision {
+  return {
+    id: raw.id,
+    projectId: raw.projectId ?? raw.project_id ?? "",
+    targetType: raw.targetType ?? raw.target_type ?? "video",
+    targetId: raw.targetId ?? raw.target_id ?? "",
+    versionNumber: raw.versionNumber ?? raw.version_number ?? 1,
+    label: raw.label,
+    instruction: raw.instruction ?? "",
+    preset: raw.preset ?? null,
+    timestampSec: raw.timestampSec ?? raw.timestamp_sec ?? null,
+    startSec: raw.startSec ?? raw.start_sec ?? null,
+    endSec: raw.endSec ?? raw.end_sec ?? null,
+    aspectRatio: raw.aspectRatio ?? raw.aspect_ratio ?? "9:16",
+    hookScore: raw.hookScore ?? raw.hook_score ?? 80,
+    isActive: Boolean(raw.isActive ?? raw.is_active),
+    createdAt: raw.createdAt ?? raw.created_at ?? ""
+  };
+}
+
+function normalizePackage(raw?: Partial<YouTubePackage> | null): YouTubePackage {
+  return {
+    title: raw?.title ?? "",
+    description: raw?.description ?? "",
+    tags: Array.isArray(raw?.tags) ? raw.tags : [],
+    isShorts: Boolean(raw?.isShorts),
+    privacyStatus: raw?.privacyStatus ?? "private",
+    publishAt: raw?.publishAt ?? null,
+    categoryId: raw?.categoryId ?? "22",
+    madeForKids: Boolean(raw?.madeForKids),
+    containsSyntheticMedia: Boolean(raw?.containsSyntheticMedia),
+    defaultLanguage: typeof raw?.defaultLanguage === "string" && raw.defaultLanguage ? raw.defaultLanguage : "tr",
+    thumbnailBrief: typeof raw?.thumbnailBrief === "string" ? raw.thumbnailBrief : "",
+    relatedVideoId: typeof raw?.relatedVideoId === "string" ? raw.relatedVideoId : null,
+    relatedVideoTitle: typeof raw?.relatedVideoTitle === "string" ? raw.relatedVideoTitle : "",
+    thumbnailDataUrl: raw?.thumbnailDataUrl ?? null,
+    titleOptions: Array.isArray(raw?.titleOptions) ? raw.titleOptions : [],
+    thumbnailOptions: Array.isArray(raw?.thumbnailOptions) ? raw.thumbnailOptions : [],
+    playlistIds: Array.isArray(raw?.playlistIds) ? raw.playlistIds : [],
+    pinnedComment: typeof raw?.pinnedComment === "string" ? raw.pinnedComment : ""
+  };
+}
+
+function normalizeProject(
+  raw: ProjectDetail & {
+    channel_id?: string | null;
+    media?: Array<MediaItem & { bytes?: number }>;
+    exports?: Array<ExportItem & { bytes?: number }>;
+    revisions?: RawRevision[];
+  }
+): ProjectDetail {
+  return {
+    ...raw,
+    channelId: raw.channelId ?? raw.channel_id ?? null,
+    pace: raw.pace ?? "fast",
+    targetClips: raw.targetClips ?? Math.max(raw.segments?.length ?? 3, 1),
+    media: (raw.media ?? []).map(normalizeMedia),
+    exports: (raw.exports ?? []).map(normalizeExport),
+    segments: raw.segments ?? [],
+    revisions: (raw.revisions ?? []).map(normalizeRevision),
+    youtubePackage: normalizePackage(raw.youtubePackage)
+  };
+}
+
+/* ── YouTube Hub API ── */
+export async function getYouTubeHub(): Promise<YouTubeHubState> {
+  return apiRequest<YouTubeHubState>("/api/v2/youtube/hub");
+}
+
+export async function saveYouTubeClientJson(clientJson: unknown): Promise<{ clientConfigured: boolean }> {
+  return apiRequest<{ clientConfigured: boolean }>("/api/v2/youtube/client", {
+    method: "POST",
+    body: JSON.stringify(clientJson)
+  });
+}
+
+export async function createLocalYouTubeChannel(payload: {
+  title: string;
+  handle?: string;
+}): Promise<YouTubeHubState> {
+  const res = await apiRequest<Partial<YouTubeHubState>>("/api/v2/youtube/channels/local", {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+}
+
+export async function connectYouTubeChannel(): Promise<{ authUrl?: string; state?: string; message?: string }> {
+  return apiRequest<{ authUrl?: string; state?: string; message?: string }>("/api/v2/youtube/connect", {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+}
+
+export async function selectYouTubeChannel(channelId: string): Promise<YouTubeHubState> {
+  const res = await apiRequest<Partial<YouTubeHubState>>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/select`,
+    { method: "POST" }
+  );
+  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+}
+
+export async function checkYouTubeChannel(channelId: string): Promise<YouTubeHubState> {
+  const res = await apiRequest<Partial<YouTubeHubState>>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/check`,
+    { method: "POST" }
+  );
+  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+}
+
+export async function disconnectYouTubeChannel(channelId: string): Promise<YouTubeHubState> {
+  const res = await apiRequest<Partial<YouTubeHubState>>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}`,
+    { method: "DELETE" }
+  );
+  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+}
+
+/* ── Smart Queue API ── */
+export async function getQueue(): Promise<QueueState> {
+  const res = await apiRequest<{
+    limits?: Partial<QueueLimits>;
+    running?: RawJob[];
+    queued?: RawJob[];
+    recent?: RawJob[];
+  }>("/api/v2/queue");
+  return {
+    limits: {
+      maxHeavy: typeof res.limits?.maxHeavy === "number" ? res.limits.maxHeavy : 1,
+      maxLight: typeof res.limits?.maxLight === "number" ? res.limits.maxLight : 4
+    },
+    running: (res.running ?? []).map(normalizeJob),
+    queued: (res.queued ?? []).map(normalizeJob),
+    recent: (res.recent ?? []).map(normalizeJob)
+  };
+}
+
+export async function updateQueueLimits(patch: Partial<QueueLimits>): Promise<QueueLimits> {
+  const res = await apiRequest<{ limits?: QueueLimits } & Partial<QueueLimits>>("/api/v2/queue/limits", {
+    method: "PATCH",
+    body: JSON.stringify(patch)
+  });
+  const limits = res.limits ?? res;
+  return {
+    maxHeavy: typeof limits.maxHeavy === "number" ? limits.maxHeavy : 1,
+    maxLight: typeof limits.maxLight === "number" ? limits.maxLight : 4
+  };
+}
+
+export async function cancelQueueJob(jobId: string): Promise<void> {
+  await apiRequest<unknown>(`/api/v2/queue/${encodeURIComponent(jobId)}/cancel`, {
+    method: "POST"
+  });
+}
+
+export async function retryQueueJob(jobId: string): Promise<void> {
+  await apiRequest<unknown>(`/api/v2/queue/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST"
+  });
+}
+
+/* ── Projects API ── */
+export async function listProjects(channelId?: string | null): Promise<ProjectSummary[]> {
+  const query = channelId ? `?channelId=${encodeURIComponent(channelId)}` : "";
+  const res = await apiRequest<Array<ProjectSummary & { channel_id?: string | null }> | { projects: Array<ProjectSummary & { channel_id?: string | null }> }>(
+    `/api/v2/projects${query}`
+  );
+  const items = Array.isArray(res) ? res : (res.projects ?? []);
+  return items.map((p) => ({
+    ...p,
+    channelId: p.channelId ?? p.channel_id ?? null,
+    coverMediaId: p.coverMediaId ?? null,
+    coverHasThumbnail: Boolean(p.coverHasThumbnail)
+  }));
+}
+
+export async function createProject(payload: {
+  title: string;
+  format?: ProjectFormat;
+  channelId?: string | null;
+}): Promise<ProjectDetail> {
+  const res = await apiRequest<ProjectDetail>("/api/v2/projects", {
+    method: "POST",
+    body: JSON.stringify({
+      title: payload.title,
+      format: payload.format ?? "shorts",
+      ...(payload.channelId ? { channelId: payload.channelId } : {})
+    })
+  });
+  return normalizeProject(res);
+}
+
+export async function getProject(projectId: string): Promise<ProjectDetail> {
+  const res = await apiRequest<ProjectDetail>(`/api/v2/projects/${encodeURIComponent(projectId)}`);
+  return normalizeProject(res);
+}
+
+export async function updateProject(
+  projectId: string,
+  patch: Partial<{
+    title: string;
+    format: ProjectFormat;
+    pace: PaceMode;
+    targetClips: number;
+    channelId: string | null;
+    segments: TimelineSegment[];
+    youtubePackage: YouTubePackage;
+  }>
+): Promise<ProjectDetail> {
+  const wirePatch: Record<string, unknown> = {};
+  if (patch.title !== undefined) wirePatch.title = patch.title;
+  if (patch.format !== undefined) wirePatch.format = patch.format;
+  if (patch.channelId !== undefined) wirePatch.channelId = patch.channelId;
+  if (patch.youtubePackage !== undefined) wirePatch.youtubePackage = patch.youtubePackage;
+  if (patch.segments !== undefined) {
+    wirePatch.segments = patch.segments.map((s) => ({
+      ...(s.id ? { id: s.id } : {}),
+      mediaId: s.mediaId,
+      label: s.label,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      aspectRatio: s.aspectRatio,
+      hookScore: s.hookScore,
+      included: s.included,
+      orderIndex: s.orderIndex
+    }));
+  }
+  const res = await apiRequest<ProjectDetail>(`/api/v2/projects/${encodeURIComponent(projectId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(wirePatch)
+  });
+  return normalizeProject(res);
+}
+
+export async function deleteProject(projectId: string): Promise<void> {
+  await apiRequest<void>(`/api/v2/projects/${encodeURIComponent(projectId)}`, {
+    method: "DELETE"
+  });
+}
+
+/* ── Media API ── */
+export async function importMediaPaths(
+  projectId: string,
+  paths: string[],
+  mode: ImportMode
+): Promise<{ media: MediaItem[] }> {
+  return apiRequest<{ media: MediaItem[] }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/import-paths`,
+    {
+      method: "POST",
+      body: JSON.stringify({ paths, mode })
+    }
+  );
+}
+
+export async function uploadMediaFile(projectId: string, file: File): Promise<MediaItem> {
+  const cfg = await bootstrapRuntime();
+  const buffer = await file.arrayBuffer();
+  const response = await fetch(
+    `${cfg.origin}/api/v2/projects/${encodeURIComponent(projectId)}/media/upload?filename=${encodeURIComponent(file.name)}`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.token}`,
+        "Content-Type": file.type || "application/octet-stream",
+        "x-file-name": encodeURIComponent(file.name)
+      },
+      body: buffer
+    }
+  );
+  if (!response.ok) {
+    let message = `Upload failed (${response.status})`;
+    try {
+      const data = (await response.json()) as { error?: string; message?: string };
+      message = data.message || data.error || message;
+    } catch {
+      // ignore
+    }
+    throw new Error(message);
+  }
+  const data = (await response.json()) as (MediaItem & { bytes?: number }) | { media: MediaItem & { bytes?: number } };
+  return normalizeMedia("media" in data ? data.media : data);
+}
+
+export async function deleteMedia(projectId: string, mediaId: string): Promise<void> {
+  await apiRequest<void>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}`,
+    { method: "DELETE" }
+  );
+}
+
+/* ── AI, Jobs, Render & Publish API ── */
+export async function generateAiEdit(
+  projectId: string,
+  payload: { format: ProjectFormat; targetClips: number; pace: PaceMode; language: "tr" | "en" }
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/ai/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        format: payload.format,
+        targetClips: payload.targetClips,
+        pacing: payload.pace,
+        language: payload.language
+      })
+    }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
+}
+
+export async function getProjectJobs(projectId: string): Promise<JobItem[]> {
+  const res = await apiRequest<RawJob[] | { jobs: RawJob[] }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/jobs`
+  );
+  const list = Array.isArray(res) ? res : (res.jobs ?? []);
+  return list.map(normalizeJob);
+}
+
+export async function renderProjectExport(
+  projectId: string,
+  payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }
+): Promise<{ export?: ExportItem; job?: JobItem }> {
+  const res = await apiRequest<RawJob | { export?: ExportItem; job?: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/render`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  if ("id" in res && typeof res.id === "string") {
+    return { job: normalizeJob(res) };
+  }
+  const wrapped = res as { export?: ExportItem; job?: RawJob };
+  const out: { export?: ExportItem; job?: JobItem } = {};
+  if (wrapped.export) out.export = wrapped.export;
+  if (wrapped.job) out.job = normalizeJob(wrapped.job);
+  return out;
+}
+
+export async function publishProjectExports(
+  projectId: string,
+  payload: { exportIds: string[]; channelId: string; approved: boolean }
+): Promise<{ job?: JobItem; message?: string }> {
+  const res = await apiRequest<RawJob | { job?: RawJob; message?: string }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/publish`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        approved: payload.approved,
+        ...(payload.exportIds[0] ? { exportId: payload.exportIds[0] } : {}),
+        ...(payload.channelId ? { channelId: payload.channelId } : {})
+      })
+    }
+  );
+  if ("id" in res && typeof res.id === "string") {
+    const job = normalizeJob(res);
+    const msg = job.error ?? job.message;
+    return msg ? { job, message: msg } : { job };
+  }
+  const wrapped = res as { job?: RawJob; message?: string };
+  const out: { job?: JobItem; message?: string } = {};
+  if (wrapped.job) out.job = normalizeJob(wrapped.job);
+  if (wrapped.message) out.message = wrapped.message;
+  return out;
+}
+
+/* ── AI Providers & Revisions API ── */
+export async function getAiProviders(): Promise<AiProvidersResponse> {
+  return apiRequest<AiProvidersResponse>("/api/v2/ai/providers");
+}
+
+export async function createRevision(
+  projectId: string,
+  body: {
+    targetType: RevisionTargetType;
+    targetId: string;
+    instruction?: string;
+    preset?: RevisionPreset | null;
+    timestampSec?: number | null;
+  }
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/revisions`,
+    {
+      method: "POST",
+      body: JSON.stringify(body)
+    }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
+}
+
+export async function activateRevision(
+  projectId: string,
+  revisionId: string
+): Promise<ProjectDetail> {
+  const res = await apiRequest<ProjectDetail>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revisionId)}/activate`,
+    { method: "POST" }
+  );
+  return normalizeProject(res);
+}
+
+export async function deleteRevision(
+  projectId: string,
+  revisionId: string
+): Promise<{ ok: boolean }> {
+  return apiRequest<{ ok: boolean }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/revisions/${encodeURIComponent(revisionId)}`,
+    { method: "DELETE" }
+  );
+}
+
+/* ── AI Package & Channel Playlists API ── */
+type RawPlaylist = Partial<ChannelPlaylist> & {
+  channel_id?: string;
+  item_count?: number;
+};
+
+function normalizePlaylist(raw: RawPlaylist): ChannelPlaylist {
+  const privacy = raw.privacy === "unlisted" || raw.privacy === "private" ? raw.privacy : "public";
+  return {
+    id: raw.id ?? "",
+    channelId: raw.channelId ?? raw.channel_id ?? "",
+    title: raw.title ?? "",
+    privacy,
+    itemCount: typeof raw.itemCount === "number" ? raw.itemCount : (raw.item_count ?? 0)
+  };
+}
+
+export async function generatePackagePart(
+  projectId: string,
+  payload: { target: PackageAiTarget; brief?: string }
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/package/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
+}
+
+export async function uploadCustomThumbnail(
+  projectId: string,
+  payload: { dataUrl: string; label?: string }
+): Promise<{ thumbnail: ThumbnailOption; project: ProjectDetail }> {
+  const res = await apiRequest<{ thumbnail: ThumbnailOption; project: ProjectDetail }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/thumbnail/upload`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  return { thumbnail: res.thumbnail, project: normalizeProject(res.project) };
+}
+
+export async function captureVideoThumbnail(
+  projectId: string,
+  payload: { mediaId: string; timestampSec: number }
+): Promise<{ thumbnail: ThumbnailOption; project: ProjectDetail }> {
+  const res = await apiRequest<{ thumbnail: ThumbnailOption; project: ProjectDetail }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/thumbnail/capture`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  return { thumbnail: res.thumbnail, project: normalizeProject(res.project) };
+}
+
+export async function getChannelPlaylists(channelId: string): Promise<ChannelPlaylist[]> {
+  const res = await apiRequest<RawPlaylist[] | { playlists: RawPlaylist[] }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/playlists`
+  );
+  const list = Array.isArray(res) ? res : (res.playlists ?? []);
+  return list.map(normalizePlaylist);
+}
+
+export async function createChannelPlaylist(
+  channelId: string,
+  payload: { title: string; privacy?: "public" | "unlisted" | "private" }
+): Promise<ChannelPlaylist> {
+  const res = await apiRequest<RawPlaylist | { playlist: RawPlaylist }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/playlists`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  const item = "playlist" in res && res.playlist ? res.playlist : (res as RawPlaylist);
+  return normalizePlaylist(item);
+}

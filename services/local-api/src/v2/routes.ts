@@ -1,0 +1,358 @@
+import { createReadStream, existsSync, statSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { WorkspaceError } from "../../../../packages/storage/src/config.js";
+import type { AiEngine } from "./ai-engine.js";
+import { getQueueForStore } from "./queue.js";
+import type { V2Store } from "./store.js";
+import {
+  aiGenerateSchema,
+  createLocalChannelSchema,
+  createPlaylistSchema,
+  createProjectSchema,
+  createRevisionSchema,
+  importPathsSchema,
+  packageGenerateRequestSchema,
+  publishRequestSchema,
+  renderRequestSchema,
+  thumbnailCaptureSchema,
+  thumbnailUploadSchema,
+  updateProjectSchema,
+  updateQueueLimitsSchema,
+  updateSettingsSchema,
+  youtubeClientPayloadSchema
+} from "./types.js";
+import { streamMediaRange, type WorkspaceManager } from "./workspace.js";
+import type { YouTubeHubService } from "./youtube-hub.js";
+
+export interface V2RouteContext {
+  store: V2Store;
+  workspace: WorkspaceManager;
+  aiEngine: AiEngine;
+  youtubeHub: YouTubeHubService;
+  origin: () => string;
+  readJson: (limit?: number) => Promise<unknown>;
+  sendJson: (status: number, payload: unknown) => void;
+}
+
+export async function handleV2Route(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  ctx: V2RouteContext
+): Promise<boolean> {
+  const path = url.pathname;
+  if (!path.startsWith("/api/v2/")) return false;
+
+  const method = req.method ?? "GET";
+
+  // ---- Settings ----
+  if (path === "/api/v2/settings") {
+    if (method === "GET") {
+      ctx.sendJson(200, ctx.store.getSettings());
+      return true;
+    }
+    if (method === "PATCH") {
+      const input = updateSettingsSchema.parse(await ctx.readJson());
+      ctx.sendJson(200, ctx.store.updateSettings(input));
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+
+  // ---- AI Providers & Models ----
+  if (path === "/api/v2/ai/providers" && method === "GET") {
+    ctx.sendJson(200, await ctx.aiEngine.discoverProviders());
+    return true;
+  }
+
+  // ---- Smart Queue ----
+  if (path === "/api/v2/queue" && method === "GET") {
+    const queue = getQueueForStore(ctx.store);
+    ctx.sendJson(200, queue.getSnapshot());
+    return true;
+  }
+  if (path === "/api/v2/queue/limits" && method === "PATCH") {
+    const input = updateQueueLimitsSchema.parse(await ctx.readJson());
+    const queue = getQueueForStore(ctx.store);
+    ctx.sendJson(200, queue.updateLimits(input));
+    return true;
+  }
+  const cancelQueueMatch = /^\/api\/v2\/queue\/([^/]+)\/cancel$/.exec(path);
+  if (cancelQueueMatch && method === "POST") {
+    const queue = getQueueForStore(ctx.store);
+    ctx.sendJson(200, queue.cancel(decodeURIComponent(cancelQueueMatch[1]!)));
+    return true;
+  }
+  const retryQueueMatch = /^\/api\/v2\/queue\/([^/]+)\/retry$/.exec(path);
+  if (retryQueueMatch && method === "POST") {
+    const queue = getQueueForStore(ctx.store);
+    ctx.sendJson(202, queue.retry(decodeURIComponent(retryQueueMatch[1]!)));
+    return true;
+  }
+
+  // ---- YouTube Hub ----
+  if (path === "/api/v2/youtube/hub" && method === "GET") {
+    ctx.sendJson(200, await ctx.youtubeHub.getHub());
+    return true;
+  }
+  if (path === "/api/v2/youtube/channels/local" && method === "POST") {
+    const input = createLocalChannelSchema.parse(await ctx.readJson());
+    ctx.sendJson(201, ctx.youtubeHub.createLocalChannel(input));
+    return true;
+  }
+  if (path === "/api/v2/youtube/client" && method === "POST") {
+    const raw = youtubeClientPayloadSchema.parse(await ctx.readJson());
+    ctx.sendJson(200, await ctx.youtubeHub.saveClient(raw));
+    return true;
+  }
+  if (path === "/api/v2/youtube/connect" && method === "POST") {
+    ctx.sendJson(200, await ctx.youtubeHub.startConnect(ctx.origin()));
+    return true;
+  }
+  const selectChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/select$/.exec(path);
+  if (selectChannelMatch && method === "POST") {
+    ctx.sendJson(200, ctx.youtubeHub.selectChannel(decodeURIComponent(selectChannelMatch[1]!)));
+    return true;
+  }
+  const checkChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/check$/.exec(path);
+  if (checkChannelMatch && method === "POST") {
+    ctx.sendJson(200, await ctx.youtubeHub.checkChannel(decodeURIComponent(checkChannelMatch[1]!)));
+    return true;
+  }
+  const channelPlaylistsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/playlists$/.exec(path);
+  if (channelPlaylistsMatch) {
+    const channelId = decodeURIComponent(channelPlaylistsMatch[1]!);
+    if (method === "GET") {
+      const playlists = await ctx.youtubeHub.listChannelPlaylists(channelId);
+      ctx.sendJson(200, { playlists });
+      return true;
+    }
+    if (method === "POST") {
+      const input = createPlaylistSchema.parse(await ctx.readJson());
+      ctx.sendJson(201, ctx.youtubeHub.createChannelPlaylist(channelId, input));
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+  const deleteChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)$/.exec(path);
+  if (deleteChannelMatch && method === "DELETE") {
+    const deleted = await ctx.youtubeHub.deleteChannel(decodeURIComponent(deleteChannelMatch[1]!));
+    if (!deleted) throw new WorkspaceError(404, "channel_not_found");
+    ctx.sendJson(200, { deleted: true });
+    return true;
+  }
+
+  // ---- Projects ----
+  if (path === "/api/v2/projects") {
+    if (method === "GET") {
+      const channelId = url.searchParams.get("channelId") ?? undefined;
+      ctx.sendJson(200, { projects: ctx.store.listProjects(channelId) });
+      return true;
+    }
+    if (method === "POST") {
+      const input = createProjectSchema.parse(await ctx.readJson());
+      const project = ctx.store.createProject(input);
+      await ctx.workspace.ensureProjectDirs(project.id);
+      ctx.sendJson(201, project);
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+
+  const projectMatch = /^\/api\/v2\/projects\/([^/]+)$/.exec(path);
+  if (projectMatch) {
+    const projectId = decodeURIComponent(projectMatch[1]!);
+    if (method === "GET") {
+      const project = ctx.store.getProject(projectId);
+      if (!project) throw new WorkspaceError(404, "project_not_found");
+      ctx.sendJson(200, project);
+      return true;
+    }
+    if (method === "PATCH") {
+      const input = updateProjectSchema.parse(await ctx.readJson(256 * 1024));
+      const existing = ctx.store.getProject(projectId);
+      if (!existing) throw new WorkspaceError(404, "project_not_found");
+      if (input.segments !== undefined) {
+        ctx.store.replaceSegments(projectId, input.segments);
+      }
+      const updated = ctx.store.updateProject(projectId, {
+        title: input.title,
+        channelId: input.channelId,
+        format: input.format,
+        aspectRatio: input.aspectRatio,
+        youtubePackage: input.youtubePackage
+      });
+      ctx.sendJson(200, updated);
+      return true;
+    }
+    if (method === "DELETE") {
+      const deleted = ctx.store.deleteProject(projectId);
+      if (!deleted) throw new WorkspaceError(404, "project_not_found");
+      await ctx.workspace.removeProjectDirs(projectId);
+      ctx.sendJson(200, { deleted: true });
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+
+  // ---- Media Import / Upload / Delete / Stream ----
+  const importPathsMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/import-paths$/.exec(path);
+  if (importPathsMatch && method === "POST") {
+    const projectId = decodeURIComponent(importPathsMatch[1]!);
+    const input = importPathsSchema.parse(await ctx.readJson(128 * 1024));
+    const media = await ctx.workspace.importLocalPaths(projectId, input.paths, input.mode);
+    ctx.sendJson(201, { media });
+    return true;
+  }
+
+  const uploadMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/upload$/.exec(path);
+  if (uploadMatch && method === "POST") {
+    const projectId = decodeURIComponent(uploadMatch[1]!);
+    const filename = url.searchParams.get("filename") ?? "upload.mp4";
+    const media = await ctx.workspace.importRawUpload(projectId, filename, req);
+    ctx.sendJson(201, media);
+    return true;
+  }
+
+  const streamMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/stream$/.exec(path);
+  if (streamMatch && method === "GET") {
+    const projectId = decodeURIComponent(streamMatch[1]!);
+    const mediaId = decodeURIComponent(streamMatch[2]!);
+    const media = ctx.store.getMedia(projectId, mediaId);
+    if (!media) throw new WorkspaceError(404, "media_not_found");
+    streamMediaRange(req, res, media.filePath, media.mimeType);
+    return true;
+  }
+
+  const thumbMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/thumb$/.exec(path);
+  if (thumbMatch && method === "GET") {
+    const projectId = decodeURIComponent(thumbMatch[1]!);
+    const mediaId = decodeURIComponent(thumbMatch[2]!);
+    const media = ctx.store.getMedia(projectId, mediaId);
+    if (!media) throw new WorkspaceError(404, "media_not_found");
+    const thumbPath = ctx.workspace.getThumbPath(projectId, mediaId);
+    if (!existsSync(thumbPath)) throw new WorkspaceError(404, "thumbnail_not_found");
+    const info = statSync(thumbPath);
+    res.writeHead(200, {
+      "Content-Type": "image/jpeg",
+      "Content-Length": info.size,
+      "Cache-Control": "private, max-age=3600"
+    });
+    createReadStream(thumbPath).pipe(res);
+    return true;
+  }
+
+  const deleteMediaMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)$/.exec(path);
+  if (deleteMediaMatch && method === "DELETE") {
+    const projectId = decodeURIComponent(deleteMediaMatch[1]!);
+    const mediaId = decodeURIComponent(deleteMediaMatch[2]!);
+    const removed = ctx.store.deleteMedia(projectId, mediaId);
+    if (!removed) throw new WorkspaceError(404, "media_not_found");
+    await ctx.workspace.removeMediaFile(removed.filePath);
+    await ctx.workspace.removeMediaFile(ctx.workspace.getThumbPath(projectId, mediaId));
+    ctx.sendJson(200, { deleted: true });
+    return true;
+  }
+
+  // ---- Revisions ----
+  const revisionsMatch = /^\/api\/v2\/projects\/([^/]+)\/revisions$/.exec(path);
+  if (revisionsMatch && method === "POST") {
+    const projectId = decodeURIComponent(revisionsMatch[1]!);
+    const input = createRevisionSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.createRevision(projectId, input);
+    ctx.sendJson(202, { job });
+    return true;
+  }
+
+  const activateRevisionMatch = /^\/api\/v2\/projects\/([^/]+)\/revisions\/([^/]+)\/activate$/.exec(path);
+  if (activateRevisionMatch && method === "POST") {
+    const projectId = decodeURIComponent(activateRevisionMatch[1]!);
+    const revisionId = decodeURIComponent(activateRevisionMatch[2]!);
+    if (!ctx.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    const activated = ctx.store.activateRevision(projectId, revisionId);
+    if (!activated) throw new WorkspaceError(404, "revision_not_found");
+    ctx.sendJson(200, ctx.store.getProject(projectId));
+    return true;
+  }
+
+  const deleteRevisionMatch = /^\/api\/v2\/projects\/([^/]+)\/revisions\/([^/]+)$/.exec(path);
+  if (deleteRevisionMatch && method === "DELETE") {
+    const projectId = decodeURIComponent(deleteRevisionMatch[1]!);
+    const revisionId = decodeURIComponent(deleteRevisionMatch[2]!);
+    if (!ctx.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    const result = ctx.store.deleteRevision(projectId, revisionId);
+    if (!result.deleted) {
+      if (result.error === "last_revision") {
+        throw new WorkspaceError(400, "cannot_delete_last_revision");
+      }
+      throw new WorkspaceError(404, "revision_not_found");
+    }
+    ctx.sendJson(200, { ok: true });
+    return true;
+  }
+
+  // ---- AI Generate / Jobs / Render / Publish ----
+  const aiGenMatch = /^\/api\/v2\/projects\/([^/]+)\/ai\/generate$/.exec(path);
+  if (aiGenMatch && method === "POST") {
+    const projectId = decodeURIComponent(aiGenMatch[1]!);
+    const input = aiGenerateSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.startAiGeneration(projectId, input);
+    ctx.sendJson(202, job);
+    return true;
+  }
+
+  const packageGenMatch = /^\/api\/v2\/projects\/([^/]+)\/package\/generate$/.exec(path);
+  if (packageGenMatch && method === "POST") {
+    const projectId = decodeURIComponent(packageGenMatch[1]!);
+    const input = packageGenerateRequestSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.generatePackage(projectId, input);
+    ctx.sendJson(202, { job });
+    return true;
+  }
+
+  const thumbUploadMatch = /^\/api\/v2\/projects\/([^/]+)\/thumbnail\/upload$/.exec(path);
+  if (thumbUploadMatch && method === "POST") {
+    const projectId = decodeURIComponent(thumbUploadMatch[1]!);
+    const input = thumbnailUploadSchema.parse(await ctx.readJson(8 * 1024 * 1024));
+    const result = ctx.workspace.saveCustomThumbnail(projectId, input.dataUrl, input.label);
+    ctx.sendJson(201, result);
+    return true;
+  }
+
+  const thumbCaptureMatch = /^\/api\/v2\/projects\/([^/]+)\/thumbnail\/capture$/.exec(path);
+  if (thumbCaptureMatch && method === "POST") {
+    const projectId = decodeURIComponent(thumbCaptureMatch[1]!);
+    const input = thumbnailCaptureSchema.parse(await ctx.readJson());
+    const result = await ctx.workspace.capturePlayheadThumbnail(projectId, input.mediaId, input.timestampSec);
+    ctx.sendJson(201, result);
+    return true;
+  }
+
+  const jobsMatch = /^\/api\/v2\/projects\/([^/]+)\/jobs$/.exec(path);
+  if (jobsMatch && method === "GET") {
+    const projectId = decodeURIComponent(jobsMatch[1]!);
+    if (!ctx.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    ctx.sendJson(200, { jobs: ctx.store.listJobs(projectId) });
+    return true;
+  }
+
+  const renderMatch = /^\/api\/v2\/projects\/([^/]+)\/render$/.exec(path);
+  if (renderMatch && method === "POST") {
+    const projectId = decodeURIComponent(renderMatch[1]!);
+    const input = renderRequestSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.startRenderExport(projectId, input);
+    ctx.sendJson(202, job);
+    return true;
+  }
+
+  const publishMatch = /^\/api\/v2\/projects\/([^/]+)\/publish$/.exec(path);
+  if (publishMatch && method === "POST") {
+    const projectId = decodeURIComponent(publishMatch[1]!);
+    const input = publishRequestSchema.parse(await ctx.readJson());
+    const job = await ctx.youtubeHub.publishProject(projectId, input);
+    ctx.sendJson(job.status === "failed" ? 200 : 202, job);
+    return true;
+  }
+
+  throw new WorkspaceError(404, "not_found");
+}

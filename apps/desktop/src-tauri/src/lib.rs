@@ -27,6 +27,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             runtime_config,
             media_import::native_import_media,
+            media_import::native_pick_workspace_folder,
+            media_import::native_pick_video_files,
             media_save::native_save_media,
             updater::native_prepare_update,
             updater::native_install_update,

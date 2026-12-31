@@ -1,0 +1,407 @@
+import { z } from "zod";
+
+export const importModeSchema = z.enum(["copy", "move"]);
+export const themeSchema = z.enum(["dark", "light", "system"]);
+export const languageSchema = z.enum(["tr", "en"]);
+export const aiProviderSchema = z.enum(["auto", "local", "agy", "codex", "opencode"]);
+export const audioProfileSchema = z.enum(["auto", "single", "obs_game_discord_mic", "obs_discord_game_mic"]);
+export const aspectRatioSchema = z.enum(["9:16", "16:9"]);
+export const projectFormatSchema = z.enum(["shorts", "long", "montage"]);
+export const pacingSchema = z.enum(["fast", "balanced", "story"]);
+export const privacyStatusSchema = z.enum(["private", "unlisted", "public", "scheduled"]);
+export const channelStatusSchema = z.enum(["connected", "expired", "missing_permissions", "disconnected"]);
+
+export type ImportMode = z.infer<typeof importModeSchema>;
+export type ThemeMode = z.infer<typeof themeSchema>;
+export type Language = z.infer<typeof languageSchema>;
+export type AiProvider = z.infer<typeof aiProviderSchema>;
+export type AudioProfile = z.infer<typeof audioProfileSchema>;
+export type AspectRatio = z.infer<typeof aspectRatioSchema>;
+export type ProjectFormat = z.infer<typeof projectFormatSchema>;
+export type Pacing = z.infer<typeof pacingSchema>;
+export type PrivacyStatus = z.infer<typeof privacyStatusSchema>;
+export type ChannelStatus = z.infer<typeof channelStatusSchema>;
+
+export const revisionTargetTypeSchema = z.enum(["video", "short"]);
+export const revisionPresetSchema = z.enum([
+  "tighter_hook",
+  "faster_pace",
+  "add_captions",
+  "punchier_audio",
+  "reframe_9_16"
+]);
+
+export type RevisionTargetType = z.infer<typeof revisionTargetTypeSchema>;
+export type RevisionPreset = z.infer<typeof revisionPresetSchema>;
+
+export interface V2Settings {
+  workspaceRoot: string;
+  importMode: ImportMode;
+  theme: ThemeMode;
+  language: Language;
+  aiProvider: AiProvider;
+  aiModel: string | null;
+  audioProfile: AudioProfile;
+  activeChannelId: string | null;
+  updatedAt: string;
+}
+
+export const updateSettingsSchema = z.object({
+  workspaceRoot: z.string().trim().min(1).max(500).optional(),
+  importMode: importModeSchema.optional(),
+  theme: themeSchema.optional(),
+  language: languageSchema.optional(),
+  aiProvider: aiProviderSchema.optional(),
+  aiModel: z.string().trim().min(1).max(200).nullable().optional(),
+  audioProfile: audioProfileSchema.optional()
+}).strict();
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AiProviderInfo {
+  id: AiProvider;
+  label: string;
+  available: boolean;
+  defaultModel: string | null;
+  models: AiModelOption[];
+}
+
+export interface AiProvidersResponse {
+  activeProvider: AiProvider;
+  activeModel: string | null;
+  providers: AiProviderInfo[];
+}
+
+export interface YouTubePermissions {
+  read: boolean;
+  analytics: boolean;
+  upload: boolean;
+  thumbnails: boolean;
+}
+
+export interface V2YouTubeChannel {
+  id: string;
+  title: string;
+  handle: string | null;
+  avatarUrl: string | null;
+  subscriberCount: number | null;
+  videoCount: number | null;
+  status: ChannelStatus;
+  permissions: YouTubePermissions;
+  lastCheckedAt: string | null;
+  tokenExpiresAt: string | null;
+  createdAt: string;
+}
+
+export interface V2YouTubeHub {
+  clientConfigured: boolean;
+  activeChannelId: string | null;
+  channels: V2YouTubeChannel[];
+}
+
+export interface ThumbnailOption {
+  id: string;
+  label: string;
+  style: string;
+  dataUrl: string;
+}
+
+export const thumbnailOptionSchema = z.object({
+  id: z.string().trim().min(1).max(100),
+  label: z.string().trim().min(1).max(100),
+  style: z.string().trim().min(1).max(100),
+  dataUrl: z.string().min(1).max(6_291_456)
+}).strict();
+
+export const thumbnailUploadSchema = z.object({
+  dataUrl: z.string().min(1).max(6_291_456),
+  label: z.string().trim().min(1).max(100).optional()
+}).strict();
+
+export const thumbnailCaptureSchema = z.object({
+  mediaId: z.string().trim().min(1).max(100),
+  timestampSec: z.number().finite().min(0)
+}).strict();
+
+export const packageGenerateTargetSchema = z.enum(["all", "titles", "description", "thumbnails"]);
+export type PackageGenerateTarget = z.infer<typeof packageGenerateTargetSchema>;
+
+export const packageGenerateRequestSchema = z.object({
+  target: packageGenerateTargetSchema,
+  brief: z.string().trim().max(500).optional()
+}).strict();
+
+export const playlistPrivacySchema = z.enum(["public", "unlisted", "private"]);
+export type ChannelPlaylistPrivacy = z.infer<typeof playlistPrivacySchema>;
+
+export interface V2ChannelPlaylist {
+  id: string;
+  channelId: string;
+  title: string;
+  privacy: ChannelPlaylistPrivacy;
+  itemCount: number;
+  createdAt: string;
+}
+
+export const createPlaylistSchema = z.object({
+  title: z.string().trim().min(1).max(150),
+  privacy: playlistPrivacySchema.optional()
+}).strict();
+
+export interface YouTubePackage {
+  title: string;
+  description: string;
+  tags: string[];
+  isShorts: boolean;
+  privacyStatus: PrivacyStatus;
+  publishAt: string | null;
+  categoryId: string;
+  thumbnailDataUrl: string | null;
+  titleOptions: string[];
+  thumbnailOptions: ThumbnailOption[];
+  playlistIds: string[];
+  pinnedComment: string;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  defaultLanguage: string;
+  thumbnailBrief: string;
+  relatedVideoId: string | null;
+  relatedVideoTitle: string;
+}
+
+export const youtubePackageSchema = z.object({
+  title: z.string().max(100),
+  description: z.string().max(5000),
+  tags: z.array(z.string().trim().min(1).max(60)).max(30),
+  isShorts: z.boolean(),
+  privacyStatus: privacyStatusSchema,
+  publishAt: z.string().datetime().nullable(),
+  categoryId: z.string().min(1).max(16),
+  thumbnailDataUrl: z.string().max(6_291_456).nullable(),
+  titleOptions: z.array(z.string().trim().min(1).max(100)).max(10).default([]),
+  thumbnailOptions: z.array(thumbnailOptionSchema).max(12).default([]),
+  playlistIds: z.array(z.string().trim().min(1).max(120)).max(10).default([]),
+  pinnedComment: z.string().max(1000).default(""),
+  madeForKids: z.boolean().default(false),
+  containsSyntheticMedia: z.boolean().default(false),
+  defaultLanguage: z.string().trim().min(2).max(16).default("tr"),
+  thumbnailBrief: z.string().max(500).default(""),
+  relatedVideoId: z.string().trim().min(1).max(120).nullable().default(null),
+  relatedVideoTitle: z.string().max(200).default("")
+}).strict();
+
+export interface V2Media {
+  id: string;
+  projectId: string;
+  filename: string;
+  originalName: string;
+  filePath: string;
+  mimeType: string;
+  bytes: number;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  hasAudio: boolean;
+  hasThumbnail: boolean;
+  createdAt: string;
+}
+
+export interface V2Segment {
+  id: string;
+  projectId: string;
+  mediaId: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  aspectRatio: AspectRatio;
+  hookScore: number;
+  included: boolean;
+  orderIndex: number;
+}
+
+export const segmentInputSchema = z.object({
+  id: z.string().min(1).max(100).optional(),
+  mediaId: z.string().min(1).max(100),
+  label: z.string().trim().min(1).max(200),
+  startSec: z.number().finite().min(0),
+  endSec: z.number().finite().positive(),
+  aspectRatio: aspectRatioSchema,
+  hookScore: z.number().finite().min(0).max(100).default(75),
+  included: z.boolean().default(true),
+  orderIndex: z.number().int().min(0).default(0)
+}).strict().refine(s => s.endSec > s.startSec, { message: "endSec must be greater than startSec" });
+
+export interface V2Export {
+  id: string;
+  projectId: string;
+  label: string;
+  filePath: string;
+  aspectRatio: AspectRatio;
+  bytes: number;
+  durationSec: number;
+  segmentIds: string[];
+  status: "ready" | "failed";
+  error: string | null;
+  createdAt: string;
+}
+
+export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "probe" | "revise" | "package_ai";
+export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+export type ResourceClass = "heavy" | "light";
+export type QueueReason = "project_conflict" | "resource_limit" | null;
+
+export interface QueueLimits {
+  maxHeavy: number;
+  maxLight: number;
+}
+
+export const updateQueueLimitsSchema = z.object({
+  maxHeavy: z.number().int().min(1).max(4).optional(),
+  maxLight: z.number().int().min(1).max(8).optional()
+}).strict();
+
+export interface V2Job {
+  id: string;
+  projectId: string | null;
+  projectTitle: string | null;
+  channelId: string | null;
+  kind: JobKind;
+  resourceClass: ResourceClass;
+  conflictKey: string | null;
+  queueReason: QueueReason;
+  status: JobStatus;
+  progress: number;
+  stage: string;
+  message: string | null;
+  error: string | null;
+  resultJson: string | null;
+  payloadJson: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface QueueSnapshot {
+  limits: QueueLimits;
+  running: V2Job[];
+  queued: V2Job[];
+  recent: V2Job[];
+}
+
+export interface V2ProjectSummary {
+  id: string;
+  title: string;
+  channelId: string | null;
+  format: ProjectFormat;
+  aspectRatio: AspectRatio;
+  mediaCount: number;
+  segmentCount: number;
+  exportCount: number;
+  coverMediaId: string | null;
+  coverHasThumbnail: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface V2Revision {
+  id: string;
+  projectId: string;
+  targetType: RevisionTargetType;
+  targetId: string;
+  versionNumber: number;
+  label: string;
+  instruction: string;
+  preset: RevisionPreset | null;
+  timestampSec: number | null;
+  startSec: number | null;
+  endSec: number | null;
+  aspectRatio: AspectRatio;
+  hookScore: number;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export const createRevisionSchema = z.object({
+  targetType: revisionTargetTypeSchema,
+  targetId: z.string().trim().min(1).max(120),
+  instruction: z.string().trim().max(1000).optional(),
+  preset: revisionPresetSchema.optional(),
+  timestampSec: z.number().finite().min(0).nullable().optional()
+}).strict();
+
+export interface V2ProjectDetail {
+  id: string;
+  title: string;
+  channelId: string | null;
+  format: ProjectFormat;
+  aspectRatio: AspectRatio;
+  youtubePackage: YouTubePackage;
+  media: V2Media[];
+  segments: V2Segment[];
+  revisions: V2Revision[];
+  exports: V2Export[];
+  jobs: V2Job[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const createProjectSchema = z.object({
+  title: z.string().trim().min(1).max(160).default("Yeni Video Projesi"),
+  format: projectFormatSchema.default("shorts"),
+  aspectRatio: aspectRatioSchema.optional(),
+  channelId: z.string().trim().min(1).max(120).nullable().optional()
+}).strict();
+
+export const updateProjectSchema = z.object({
+  title: z.string().trim().min(1).max(160).optional(),
+  format: projectFormatSchema.optional(),
+  aspectRatio: aspectRatioSchema.optional(),
+  channelId: z.string().trim().min(1).max(120).nullable().optional(),
+  youtubePackage: youtubePackageSchema.optional(),
+  segments: z.array(segmentInputSchema).max(100).optional()
+}).strict();
+
+export const createLocalChannelSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  handle: z.string().trim().max(80).optional()
+}).strict();
+
+export const importPathsSchema = z.object({
+  paths: z.array(z.string().min(1).max(1000)).min(1).max(64),
+  mode: importModeSchema.optional()
+}).strict();
+
+export const aiGenerateSchema = z.object({
+  format: projectFormatSchema.optional(),
+  targetClips: z.number().int().min(1).max(12).default(3),
+  pacing: pacingSchema.default("balanced"),
+  language: languageSchema.optional()
+}).strict();
+
+export const renderRequestSchema = z.object({
+  segmentIds: z.array(z.string().min(1).max(100)).min(1).max(64).optional(),
+  aspectRatio: aspectRatioSchema.optional(),
+  label: z.string().trim().min(1).max(120).optional()
+}).strict();
+
+export const publishRequestSchema = z.object({
+  approved: z.boolean(),
+  exportId: z.string().min(1).max(100).optional(),
+  channelId: z.string().min(1).max(100).optional()
+}).strict();
+
+export const youtubeClientPayloadSchema = z.union([
+  z.object({
+    clientId: z.string().trim().regex(/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/),
+    clientSecret: z.string().trim().min(1).max(500).regex(/^[A-Za-z0-9_-]+$/).optional()
+  }).strict(),
+  z.object({
+    installed: z.object({
+      client_id: z.string().trim().regex(/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/),
+      client_secret: z.string().trim().min(1).max(500).regex(/^[A-Za-z0-9_-]+$/).optional()
+    }).passthrough()
+  }).passthrough()
+]);

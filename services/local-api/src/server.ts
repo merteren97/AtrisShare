@@ -37,6 +37,11 @@ import { projectRoute } from "./project-routes.js";
 import { SequenceService } from "./sequence.js";
 import { sequenceRoute } from "./sequence-routes.js";
 import { SequenceMcp, sequenceGrantSchema } from "./sequence-mcp.js";
+import { resolveDefaultWorkspaceRoot, V2Store } from "./v2/store.js";
+import { WorkspaceManager } from "./v2/workspace.js";
+import { AiEngine } from "./v2/ai-engine.js";
+import { YouTubeHubService } from "./v2/youtube-hub.js";
+import { handleV2Route } from "./v2/routes.js";
 
 export interface ApiOptions {
   dataDirectory?: string;
@@ -119,6 +124,10 @@ export async function startApi(options: ApiOptions = {}) {
     if (kind === "youtube") studio.reconcile(id, context);
     else social.reconcile(id, { accountId: context.accountId, projectId: context.projectId!, destinationId });
   });
+  const v2Store = new V2Store(join(directory, "v2-studio.sqlite"), resolveDefaultWorkspaceRoot(directory, Boolean(options.dataDirectory)));
+  const v2Workspace = new WorkspaceManager(v2Store, toolPaths);
+  const v2AiEngine = new AiEngine(v2Store, v2Workspace);
+  const v2YouTubeHub = new YouTubeHubService(v2Store, credentialVault);
   let origin = "";
   let closePromise: Promise<void> | undefined;
   const send = (response: ServerResponse, status: number, payload: unknown) => {
@@ -139,7 +148,7 @@ export async function startApi(options: ApiOptions = {}) {
         response.setHeader("Vary", "Origin");
       }
       if (request.method === "OPTIONS") {
-        response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        response.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, X-File-Name");
         response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
         response.writeHead(204); response.end(); return;
       }
@@ -147,15 +156,18 @@ export async function startApi(options: ApiOptions = {}) {
       // The sole unauthenticated callback uses one-use PKCE/state, not the runtime
       // bearer token. No arbitrary redirect, token response or caller text is rendered.
       if (request.method === "GET" && url.pathname === "/oauth/youtube/callback") {
-        await youtube.callback(url.searchParams, origin);
+        if (v2YouTubeHub.ownsOAuthState(url.searchParams.get("state"))) await v2YouTubeHub.handleCallback(url.searchParams);
+        else await youtube.callback(url.searchParams, origin);
         response.writeHead(303, { Location: "/oauth/youtube/result" }); response.end(); return;
       }
       if (request.method === "GET" && url.pathname === "/oauth/youtube/result") {
         response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" });
         response.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>AtrisShare — YouTube</title><h1>AtrisShare</h1><p>Return to AtrisShare to see the connection result. You may close this tab.</p><p lang="tr">Bağlantı sonucunu görmek için AtrisShare’e dönün. Bu sekmeyi kapatabilirsiniz.</p></html>'); return;
       }
+      const isV2MediaStream = request.method === "GET" && /^\/api\/v2\/projects\/[^/]+\/media\/[^/]+\/(stream|thumb)$/.test(url.pathname);
       if ([...url.searchParams.keys()].some(key => /token|secret|authorization/i.test(key) &&
-        !(key === "pageToken" && url.pathname === "/api/youtube/catalog"))) throw new WorkspaceError(400, "credentials_in_url");
+        !(key === "pageToken" && url.pathname === "/api/youtube/catalog") &&
+        !(key === "token" && isV2MediaStream))) throw new WorkspaceError(400, "credentials_in_url");
       // A short-lived MCP capability is accepted only on this dedicated surface.
       // It is never the desktop session bearer and grants no approval/vault access.
       if (url.pathname.startsWith("/api/mcp/")) {
@@ -165,8 +177,21 @@ export async function startApi(options: ApiOptions = {}) {
         else throw new WorkspaceError(404, "not_found");
         return;
       }
-      const received = createHash("sha256").update(request.headers.authorization ?? "").digest();
+      const authHeader = request.headers.authorization ?? (isV2MediaStream && url.searchParams.get("token") ? `Bearer ${url.searchParams.get("token")}` : "");
+      const received = createHash("sha256").update(authHeader).digest();
       if (!timingSafeEqual(received, expected)) throw new WorkspaceError(401, "unauthorized");
+      if (url.pathname.startsWith("/api/v2/")) {
+        const handled = await handleV2Route(request, response, url, {
+          store: v2Store,
+          workspace: v2Workspace,
+          aiEngine: v2AiEngine,
+          youtubeHub: v2YouTubeHub,
+          origin: () => origin,
+          readJson: (limit) => body(request, limit),
+          sendJson: (status, payload) => send(response, status, payload)
+        });
+        if (handled) return;
+      }
       const route = `${request.method} ${url.pathname}`;
       if(route==="POST /api/sequence/grants"){send(response,201,sequenceMcp.create(sequenceGrantSchema.parse(await body(request)),origin));return;}
       if(route==="POST /api/sequence/grants/revoke"){const i=z.object({context:studioContextSchema,token:z.string()}).strict().parse(await body(request));send(response,200,sequenceMcp.revoke(i.token,i.context));return;}
@@ -378,8 +403,8 @@ export async function startApi(options: ApiOptions = {}) {
   function close(): Promise<void> {
     scheduler.close();
     sequenceMcp.close();
-    closePromise ??= Promise.all([managedTools?.close(), clips.close(), sequence.close()]).then(() => Promise.all([ai.close(), transcription.close(), studio.close(), youtube.close(), social.close(), socialText.close()])).then(() => new Promise<void>((resolve, reject) => {
-      server.close(error => { store.close(); if (error) reject(error); else resolve(); });
+    closePromise ??= Promise.all([managedTools?.close(), clips.close(), sequence.close(), v2AiEngine.close()]).then(() => Promise.all([ai.close(), transcription.close(), studio.close(), youtube.close(), social.close(), socialText.close()])).then(() => new Promise<void>((resolve, reject) => {
+      server.close(error => { v2Store.close(); store.close(); if (error) reject(error); else resolve(); });
       server.closeIdleConnections();
     }));
     return closePromise;
@@ -394,7 +419,7 @@ export async function startApi(options: ApiOptions = {}) {
         resolve();
       });
     });
-  } catch (error) { scheduler.close(); await Promise.all([managedTools?.close(), clips.close(), sequence.close(), ai.close(), transcription.close(), studio.close(), youtube.close(), social.close(), socialText.close()]); store.close(); throw error; }
+  } catch (error) { scheduler.close(); await Promise.all([managedTools?.close(), clips.close(), sequence.close(), v2AiEngine.close(), ai.close(), transcription.close(), studio.close(), youtube.close(), social.close(), socialText.close()]); v2Store.close(); store.close(); throw error; }
   // Discovery only: no inference, browser login or media is sent at startup.
   // AiService owns cancellation and awaits this work during shutdown.
   if (options.refreshAiModels) void ai.setup(true).catch(() => undefined);

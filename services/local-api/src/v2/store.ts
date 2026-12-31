@@ -1,0 +1,1031 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  AiProvider,
+  AspectRatio,
+  AudioProfile,
+  ChannelPlaylistPrivacy,
+  ChannelStatus,
+  ImportMode,
+  JobKind,
+  JobStatus,
+  Language,
+  ProjectFormat,
+  QueueLimits,
+  QueueReason,
+  ResourceClass,
+  RevisionPreset,
+  RevisionTargetType,
+  ThemeMode,
+  V2ChannelPlaylist,
+  V2Export,
+  V2Job,
+  V2Media,
+  V2ProjectDetail,
+  V2ProjectSummary,
+  V2Revision,
+  V2Segment,
+  V2Settings,
+  V2YouTubeChannel,
+  YouTubePackage,
+  YouTubePermissions
+} from "./types.js";
+
+type Row = Record<string, string | number | null>;
+
+const now = () => new Date().toISOString();
+
+function defaultYouTubePackage(title: string, isShorts: boolean): YouTubePackage {
+  return {
+    title: isShorts && !title.toLowerCase().includes("#shorts") ? `${title} #Shorts`.slice(0, 100) : title.slice(0, 100),
+    description: "",
+    tags: isShorts ? ["shorts", "atrisshare"] : ["atrisshare"],
+    isShorts,
+    privacyStatus: "private",
+    publishAt: null,
+    categoryId: "22",
+    thumbnailDataUrl: null,
+    titleOptions: [],
+    thumbnailOptions: [],
+    playlistIds: [],
+    pinnedComment: "",
+    madeForKids: false,
+    containsSyntheticMedia: false,
+    defaultLanguage: "tr",
+    thumbnailBrief: "",
+    relatedVideoId: null,
+    relatedVideoTitle: ""
+  };
+}
+
+function normalizeYouTubePackage(raw: Partial<YouTubePackage>): YouTubePackage {
+  return {
+    title: typeof raw.title === "string" ? raw.title : "",
+    description: typeof raw.description === "string" ? raw.description : "",
+    tags: Array.isArray(raw.tags) ? raw.tags : [],
+    isShorts: Boolean(raw.isShorts),
+    privacyStatus: raw.privacyStatus ?? "private",
+    publishAt: raw.publishAt ?? null,
+    categoryId: typeof raw.categoryId === "string" ? raw.categoryId : "22",
+    thumbnailDataUrl: raw.thumbnailDataUrl ?? null,
+    titleOptions: Array.isArray(raw.titleOptions) ? raw.titleOptions : [],
+    thumbnailOptions: Array.isArray(raw.thumbnailOptions) ? raw.thumbnailOptions : [],
+    playlistIds: Array.isArray(raw.playlistIds) ? raw.playlistIds.slice(0, 10) : [],
+    pinnedComment: typeof raw.pinnedComment === "string" ? raw.pinnedComment : "",
+    madeForKids: typeof raw.madeForKids === "boolean" ? raw.madeForKids : false,
+    containsSyntheticMedia: typeof raw.containsSyntheticMedia === "boolean" ? raw.containsSyntheticMedia : false,
+    defaultLanguage: typeof raw.defaultLanguage === "string" && raw.defaultLanguage.trim().length >= 2 ? raw.defaultLanguage.trim() : "tr",
+    thumbnailBrief: typeof raw.thumbnailBrief === "string" ? raw.thumbnailBrief : "",
+    relatedVideoId: typeof raw.relatedVideoId === "string" && raw.relatedVideoId.trim().length > 0 ? raw.relatedVideoId.trim() : null,
+    relatedVideoTitle: typeof raw.relatedVideoTitle === "string" ? raw.relatedVideoTitle : ""
+  };
+}
+
+export function resolveDefaultWorkspaceRoot(dataDirectory: string, customDataDir: boolean): string {
+  if (customDataDir) return join(dataDirectory, "workspace");
+  return join(homedir(), "Documents", "AtrisShare");
+}
+
+export class V2Store {
+  private readonly db: DatabaseSync;
+  private readonly defaultWorkspaceRoot: string;
+
+  constructor(dbPath: string, defaultWorkspaceRoot: string) {
+    this.defaultWorkspaceRoot = defaultWorkspaceRoot;
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS v2_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        workspace_root TEXT NOT NULL,
+        import_mode TEXT NOT NULL DEFAULT 'copy',
+        theme TEXT NOT NULL DEFAULT 'dark',
+        language TEXT NOT NULL DEFAULT 'tr',
+        ai_provider TEXT NOT NULL DEFAULT 'auto',
+        ai_model TEXT,
+        audio_profile TEXT NOT NULL DEFAULT 'auto',
+        active_channel_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_youtube_channels (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        handle TEXT,
+        avatar_url TEXT,
+        subscriber_count INTEGER,
+        video_count INTEGER,
+        status TEXT NOT NULL,
+        permissions_json TEXT NOT NULL,
+        vault_ref TEXT,
+        last_checked_at TEXT,
+        token_expires_at TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_channel_playlists (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        privacy TEXT NOT NULL DEFAULT 'public',
+        item_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_v2_channel_playlists_channel
+        ON v2_channel_playlists (channel_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS v2_projects (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        channel_id TEXT,
+        format TEXT NOT NULL,
+        aspect_ratio TEXT NOT NULL,
+        youtube_package_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_media (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        original_name TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        duration_sec REAL NOT NULL,
+        width INTEGER NOT NULL,
+        height INTEGER NOT NULL,
+        fps REAL NOT NULL,
+        has_audio INTEGER NOT NULL,
+        thumb_path TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_segments (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        media_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        start_sec REAL NOT NULL,
+        end_sec REAL NOT NULL,
+        aspect_ratio TEXT NOT NULL,
+        hook_score REAL NOT NULL,
+        included INTEGER NOT NULL DEFAULT 1,
+        order_index INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE,
+        FOREIGN KEY (media_id) REFERENCES v2_media(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_exports (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        aspect_ratio TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        duration_sec REAL NOT NULL,
+        segment_ids_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS v2_revisions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        version_number INTEGER NOT NULL,
+        label TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        preset TEXT,
+        timestamp_sec REAL,
+        start_sec REAL,
+        end_sec REAL,
+        aspect_ratio TEXT NOT NULL,
+        hook_score INTEGER NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_v2_revisions_target
+        ON v2_revisions (project_id, target_type, target_id, version_number);
+
+      CREATE TABLE IF NOT EXISTS v2_jobs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        project_title TEXT,
+        channel_id TEXT,
+        kind TEXT NOT NULL,
+        resource_class TEXT NOT NULL DEFAULT 'light',
+        conflict_key TEXT,
+        queue_reason TEXT,
+        status TEXT NOT NULL,
+        progress INTEGER NOT NULL DEFAULT 0,
+        stage TEXT NOT NULL,
+        message TEXT,
+        error TEXT,
+        result_json TEXT,
+        payload_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
+      );
+    `);
+
+    this.migrateColumns();
+
+    const existing = this.db.prepare("SELECT id FROM v2_settings WHERE id = 1").get();
+    if (!existing) {
+      this.db.prepare(`
+        INSERT INTO v2_settings (id, workspace_root, import_mode, theme, language, ai_provider, ai_model, audio_profile, active_channel_id, max_heavy_jobs, max_light_jobs, updated_at)
+        VALUES (1, ?, 'copy', 'dark', 'tr', 'auto', NULL, 'auto', NULL, 1, 4, ?)
+      `).run(this.defaultWorkspaceRoot, now());
+    }
+  }
+
+  private tableColumns(table: string): Array<{ name: string; notnull: number }> {
+    return this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string; notnull: number }>;
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.tableColumns(table);
+    if (!cols.some(c => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  private migrateColumns(): void {
+    // Additive columns for existing databases
+    this.ensureColumn("v2_settings", "ai_model", "TEXT");
+    this.ensureColumn("v2_settings", "audio_profile", "TEXT NOT NULL DEFAULT 'auto'");
+    this.ensureColumn("v2_settings", "max_heavy_jobs", "INTEGER NOT NULL DEFAULT 1");
+    this.ensureColumn("v2_settings", "max_light_jobs", "INTEGER NOT NULL DEFAULT 4");
+    this.ensureColumn("v2_projects", "channel_id", "TEXT");
+    this.ensureColumn("v2_media", "thumb_path", "TEXT");
+
+    const jobCols = this.tableColumns("v2_jobs");
+    const projectIdCol = jobCols.find(c => c.name === "project_id");
+    if (projectIdCol && Number(projectIdCol.notnull) === 1) {
+      // Rebuild v2_jobs once so project_id can be nullable (for channel-level jobs)
+      const hasCol = (name: string) => jobCols.some(c => c.name === name);
+      this.db.exec("PRAGMA foreign_keys = OFF;");
+      this.db.exec(`
+        CREATE TABLE v2_jobs_new (
+          id TEXT PRIMARY KEY,
+          project_id TEXT,
+          project_title TEXT,
+          channel_id TEXT,
+          kind TEXT NOT NULL,
+          resource_class TEXT NOT NULL DEFAULT 'light',
+          conflict_key TEXT,
+          queue_reason TEXT,
+          status TEXT NOT NULL,
+          progress INTEGER NOT NULL DEFAULT 0,
+          stage TEXT NOT NULL,
+          message TEXT,
+          error TEXT,
+          result_json TEXT,
+          payload_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
+        );
+        INSERT INTO v2_jobs_new (
+          id, project_id, project_title, channel_id, kind, resource_class, conflict_key, queue_reason,
+          status, progress, stage, message, error, result_json, payload_json, created_at, updated_at
+        )
+        SELECT
+          id,
+          project_id,
+          ${hasCol("project_title") ? "project_title" : "NULL"},
+          ${hasCol("channel_id") ? "channel_id" : "NULL"},
+          kind,
+          ${hasCol("resource_class") ? "resource_class" : "CASE WHEN kind IN ('ai_generate', 'render') THEN 'heavy' ELSE 'light' END"},
+          ${hasCol("conflict_key") ? "conflict_key" : "NULL"},
+          ${hasCol("queue_reason") ? "queue_reason" : "NULL"},
+          status, progress, stage, message, error, result_json,
+          ${hasCol("payload_json") ? "payload_json" : "NULL"},
+          created_at, updated_at
+        FROM v2_jobs;
+        DROP TABLE v2_jobs;
+        ALTER TABLE v2_jobs_new RENAME TO v2_jobs;
+      `);
+      this.db.exec("PRAGMA foreign_keys = ON;");
+    } else {
+      this.ensureColumn("v2_jobs", "project_title", "TEXT");
+      this.ensureColumn("v2_jobs", "channel_id", "TEXT");
+      this.ensureColumn("v2_jobs", "resource_class", "TEXT NOT NULL DEFAULT 'light'");
+      this.ensureColumn("v2_jobs", "conflict_key", "TEXT");
+      this.ensureColumn("v2_jobs", "queue_reason", "TEXT");
+      this.ensureColumn("v2_jobs", "payload_json", "TEXT");
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  // ---- Settings ----
+  getSettings(): V2Settings {
+    const r = this.db.prepare("SELECT * FROM v2_settings WHERE id = 1").get() as Row;
+    return {
+      workspaceRoot: String(r.workspace_root),
+      importMode: String(r.import_mode) as ImportMode,
+      theme: String(r.theme) as ThemeMode,
+      language: String(r.language) as Language,
+      aiProvider: String(r.ai_provider) as AiProvider,
+      aiModel: r.ai_model ? String(r.ai_model) : null,
+      audioProfile: String(r.audio_profile ?? "auto") as AudioProfile,
+      activeChannelId: r.active_channel_id ? String(r.active_channel_id) : null,
+      updatedAt: String(r.updated_at)
+    };
+  }
+
+  updateSettings(patch: {
+    workspaceRoot?: string | undefined;
+    importMode?: ImportMode | undefined;
+    theme?: ThemeMode | undefined;
+    language?: Language | undefined;
+    aiProvider?: AiProvider | undefined;
+    aiModel?: string | null | undefined;
+    audioProfile?: AudioProfile | undefined;
+    activeChannelId?: string | null | undefined;
+  }): V2Settings {
+    const current = this.getSettings();
+    const next = {
+      workspaceRoot: patch.workspaceRoot ?? current.workspaceRoot,
+      importMode: patch.importMode ?? current.importMode,
+      theme: patch.theme ?? current.theme,
+      language: patch.language ?? current.language,
+      aiProvider: patch.aiProvider ?? current.aiProvider,
+      aiModel: patch.aiModel !== undefined ? patch.aiModel : current.aiModel,
+      audioProfile: patch.audioProfile ?? current.audioProfile,
+      activeChannelId: patch.activeChannelId !== undefined ? patch.activeChannelId : current.activeChannelId,
+      updatedAt: now()
+    };
+    this.db.prepare(`
+      UPDATE v2_settings
+      SET workspace_root = ?, import_mode = ?, theme = ?, language = ?, ai_provider = ?, ai_model = ?, audio_profile = ?, active_channel_id = ?, updated_at = ?
+      WHERE id = 1
+    `).run(next.workspaceRoot, next.importMode, next.theme, next.language, next.aiProvider, next.aiModel, next.audioProfile, next.activeChannelId, next.updatedAt);
+    return next;
+  }
+
+  getQueueLimits(): QueueLimits {
+    const r = this.db.prepare("SELECT max_heavy_jobs, max_light_jobs FROM v2_settings WHERE id = 1").get() as Row;
+    const rawHeavy = Number(r.max_heavy_jobs ?? 1);
+    const rawLight = Number(r.max_light_jobs ?? 4);
+    return {
+      maxHeavy: Math.min(4, Math.max(1, Number.isFinite(rawHeavy) ? Math.trunc(rawHeavy) : 1)),
+      maxLight: Math.min(8, Math.max(1, Number.isFinite(rawLight) ? Math.trunc(rawLight) : 4))
+    };
+  }
+
+  updateQueueLimits(patch: { maxHeavy?: number | undefined; maxLight?: number | undefined }): QueueLimits {
+    const current = this.getQueueLimits();
+    const maxHeavy = patch.maxHeavy !== undefined ? Math.min(4, Math.max(1, Math.trunc(patch.maxHeavy))) : current.maxHeavy;
+    const maxLight = patch.maxLight !== undefined ? Math.min(8, Math.max(1, Math.trunc(patch.maxLight))) : current.maxLight;
+    this.db.prepare(`
+      UPDATE v2_settings SET max_heavy_jobs = ?, max_light_jobs = ?, updated_at = ? WHERE id = 1
+    `).run(maxHeavy, maxLight, now());
+    return { maxHeavy, maxLight };
+  }
+
+  // ---- YouTube Channels ----
+  private channelFromRow(r: Row): V2YouTubeChannel {
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      handle: r.handle ? String(r.handle) : null,
+      avatarUrl: r.avatar_url ? String(r.avatar_url) : null,
+      subscriberCount: r.subscriber_count !== null ? Number(r.subscriber_count) : null,
+      videoCount: r.video_count !== null ? Number(r.video_count) : null,
+      status: String(r.status) as ChannelStatus,
+      permissions: JSON.parse(String(r.permissions_json)) as YouTubePermissions,
+      lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+      tokenExpiresAt: r.token_expires_at ? String(r.token_expires_at) : null,
+      createdAt: String(r.created_at)
+    };
+  }
+
+  listChannels(): V2YouTubeChannel[] {
+    const rows = this.db.prepare("SELECT * FROM v2_youtube_channels ORDER BY created_at ASC").all() as Row[];
+    return rows.map(r => this.channelFromRow(r));
+  }
+
+  getChannel(id: string): (V2YouTubeChannel & { vaultRef: string | null }) | null {
+    const r = this.db.prepare("SELECT * FROM v2_youtube_channels WHERE id = ?").get(id) as Row | undefined;
+    if (!r) return null;
+    return { ...this.channelFromRow(r), vaultRef: r.vault_ref ? String(r.vault_ref) : null };
+  }
+
+  upsertChannel(input: {
+    id: string;
+    title: string;
+    handle: string | null;
+    avatarUrl: string | null;
+    subscriberCount: number | null;
+    videoCount: number | null;
+    status: ChannelStatus;
+    permissions: YouTubePermissions;
+    vaultRef: string | null;
+    lastCheckedAt: string | null;
+    tokenExpiresAt: string | null;
+  }): V2YouTubeChannel {
+    const existing = this.db.prepare("SELECT id, created_at FROM v2_youtube_channels WHERE id = ?").get(input.id) as Row | undefined;
+    const createdAt = existing ? String(existing.created_at) : now();
+    if (existing) {
+      this.db.prepare(`
+        UPDATE v2_youtube_channels
+        SET title = ?, handle = ?, avatar_url = ?, subscriber_count = ?, video_count = ?,
+            status = ?, permissions_json = ?, vault_ref = ?, last_checked_at = ?, token_expires_at = ?
+        WHERE id = ?
+      `).run(
+        input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
+        input.status, JSON.stringify(input.permissions), input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, input.id
+      );
+    } else {
+      this.db.prepare(`
+        INSERT INTO v2_youtube_channels
+          (id, title, handle, avatar_url, subscriber_count, video_count, status, permissions_json, vault_ref, last_checked_at, token_expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        input.id, input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
+        input.status, JSON.stringify(input.permissions), input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, createdAt
+      );
+    }
+    return this.getChannel(input.id)!;
+  }
+
+  deleteChannel(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM v2_youtube_channels WHERE id = ?").run(id);
+    this.db.prepare("DELETE FROM v2_channel_playlists WHERE channel_id = ?").run(id);
+    if (this.getSettings().activeChannelId === id) {
+      const first = this.listChannels()[0];
+      this.updateSettings({ activeChannelId: first?.id ?? null });
+    }
+    return Number(info.changes) > 0;
+  }
+
+  // ---- Channel Playlists ----
+  private playlistFromRow(r: Row): V2ChannelPlaylist {
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      title: String(r.title),
+      privacy: String(r.privacy) as ChannelPlaylistPrivacy,
+      itemCount: Number(r.item_count ?? 0),
+      createdAt: String(r.created_at)
+    };
+  }
+
+  listChannelPlaylists(channelId: string): V2ChannelPlaylist[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM v2_channel_playlists WHERE channel_id = ? ORDER BY created_at ASC, rowid ASC"
+    ).all(channelId) as Row[];
+    return rows.map(r => this.playlistFromRow(r));
+  }
+
+  upsertChannelPlaylist(input: {
+    id: string;
+    channelId: string;
+    title: string;
+    privacy?: ChannelPlaylistPrivacy | undefined;
+    itemCount?: number | undefined;
+    createdAt?: string | undefined;
+  }): V2ChannelPlaylist {
+    const existing = this.db.prepare("SELECT id, created_at FROM v2_channel_playlists WHERE id = ?").get(input.id) as Row | undefined;
+    const createdAt = existing ? String(existing.created_at) : (input.createdAt ?? now());
+    const privacy: ChannelPlaylistPrivacy = input.privacy ?? "public";
+    const itemCount = Math.max(0, Math.trunc(input.itemCount ?? 0));
+    if (existing) {
+      this.db.prepare(`
+        UPDATE v2_channel_playlists
+        SET channel_id = ?, title = ?, privacy = ?, item_count = ?
+        WHERE id = ?
+      `).run(input.channelId, input.title, privacy, itemCount, input.id);
+    } else {
+      this.db.prepare(`
+        INSERT INTO v2_channel_playlists (id, channel_id, title, privacy, item_count, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(input.id, input.channelId, input.title, privacy, itemCount, createdAt);
+    }
+    const row = this.db.prepare("SELECT * FROM v2_channel_playlists WHERE id = ?").get(input.id) as Row;
+    return this.playlistFromRow(row);
+  }
+
+  createChannelPlaylist(input: {
+    channelId: string;
+    title: string;
+    privacy?: ChannelPlaylistPrivacy | undefined;
+    itemCount?: number | undefined;
+  }): V2ChannelPlaylist {
+    return this.upsertChannelPlaylist({
+      id: `pl:${randomUUID().slice(0, 12)}`,
+      channelId: input.channelId,
+      title: input.title,
+      privacy: input.privacy ?? "public",
+      itemCount: input.itemCount ?? 0
+    });
+  }
+
+  // ---- Projects ----
+  listProjects(channelId?: string | null): V2ProjectSummary[] {
+    let sql = `
+      SELECT p.*,
+        (SELECT COUNT(*) FROM v2_media m WHERE m.project_id = p.id) AS media_count,
+        (SELECT COUNT(*) FROM v2_segments s WHERE s.project_id = p.id) AS segment_count,
+        (SELECT COUNT(*) FROM v2_exports e WHERE e.project_id = p.id AND e.status = 'ready') AS export_count,
+        (SELECT m.id FROM v2_media m WHERE m.project_id = p.id ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1) AS cover_media_id,
+        (SELECT m.thumb_path FROM v2_media m WHERE m.project_id = p.id ORDER BY m.created_at ASC, m.rowid ASC LIMIT 1) AS cover_thumb_path
+      FROM v2_projects p
+    `;
+    const params: Array<string> = [];
+    if (channelId === "unassigned") {
+      sql += " WHERE p.channel_id IS NULL";
+    } else if (channelId && channelId !== "all") {
+      sql += " WHERE p.channel_id = ?";
+      params.push(channelId);
+    }
+    sql += " ORDER BY p.updated_at DESC";
+    const rows = (params.length > 0
+      ? this.db.prepare(sql).all(...params)
+      : this.db.prepare(sql).all()) as Row[];
+    return rows.map(r => {
+      const coverMediaId = r.cover_media_id ? String(r.cover_media_id) : null;
+      const coverThumbPath = r.cover_thumb_path ? String(r.cover_thumb_path) : null;
+      return {
+        id: String(r.id),
+        title: String(r.title),
+        channelId: r.channel_id ? String(r.channel_id) : null,
+        format: String(r.format) as ProjectFormat,
+        aspectRatio: String(r.aspect_ratio) as AspectRatio,
+        mediaCount: Number(r.media_count ?? 0),
+        segmentCount: Number(r.segment_count ?? 0),
+        exportCount: Number(r.export_count ?? 0),
+        coverMediaId,
+        coverHasThumbnail: Boolean(coverThumbPath && existsSync(coverThumbPath)),
+        createdAt: String(r.created_at),
+        updatedAt: String(r.updated_at)
+      };
+    });
+  }
+
+  createProject(input: { title: string; format: ProjectFormat; aspectRatio?: AspectRatio | undefined; channelId?: string | null | undefined }): V2ProjectDetail {
+    const id = randomUUID();
+    const aspectRatio: AspectRatio = input.aspectRatio ?? (input.format === "shorts" ? "9:16" : "16:9");
+    const ts = now();
+    const pkg = defaultYouTubePackage(input.title, aspectRatio === "9:16");
+    const channelId = input.channelId !== undefined ? input.channelId : this.getSettings().activeChannelId;
+    this.db.prepare(`
+      INSERT INTO v2_projects (id, title, channel_id, format, aspect_ratio, youtube_package_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, input.title, channelId ?? null, input.format, aspectRatio, JSON.stringify(pkg), ts, ts);
+    return this.getProject(id)!;
+  }
+
+  getProject(id: string): V2ProjectDetail | null {
+    const r = this.db.prepare("SELECT * FROM v2_projects WHERE id = ?").get(id) as Row | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      title: String(r.title),
+      channelId: r.channel_id ? String(r.channel_id) : null,
+      format: String(r.format) as ProjectFormat,
+      aspectRatio: String(r.aspect_ratio) as AspectRatio,
+      youtubePackage: normalizeYouTubePackage(JSON.parse(String(r.youtube_package_json)) as Partial<YouTubePackage>),
+      media: this.listMedia(id),
+      segments: this.listSegments(id),
+      revisions: this.listRevisions(id),
+      exports: this.listExports(id),
+      jobs: this.listJobs(id),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    };
+  }
+
+  touchProject(id: string): void {
+    this.db.prepare("UPDATE v2_projects SET updated_at = ? WHERE id = ?").run(now(), id);
+  }
+
+  updateProject(id: string, patch: {
+    title?: string | undefined;
+    channelId?: string | null | undefined;
+    format?: ProjectFormat | undefined;
+    aspectRatio?: AspectRatio | undefined;
+    youtubePackage?: YouTubePackage | undefined;
+  }): V2ProjectDetail | null {
+    const existing = this.db.prepare("SELECT * FROM v2_projects WHERE id = ?").get(id) as Row | undefined;
+    if (!existing) return null;
+    const title = patch.title ?? String(existing.title);
+    const channelId = patch.channelId !== undefined ? patch.channelId : (existing.channel_id ? String(existing.channel_id) : null);
+    const format = patch.format ?? (String(existing.format) as ProjectFormat);
+    const aspectRatio = patch.aspectRatio ?? (String(existing.aspect_ratio) as AspectRatio);
+    const pkg = patch.youtubePackage ? JSON.stringify(patch.youtubePackage) : String(existing.youtube_package_json);
+    this.db.prepare(`
+      UPDATE v2_projects SET title = ?, channel_id = ?, format = ?, aspect_ratio = ?, youtube_package_json = ?, updated_at = ? WHERE id = ?
+    `).run(title, channelId, format, aspectRatio, pkg, now(), id);
+    return this.getProject(id);
+  }
+
+  deleteProject(id: string): boolean {
+    const info = this.db.prepare("DELETE FROM v2_projects WHERE id = ?").run(id);
+    return Number(info.changes) > 0;
+  }
+
+  // ---- Media ----
+  private mediaFromRow(r: Row): V2Media {
+    const thumbPath = r.thumb_path ? String(r.thumb_path) : null;
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      filename: String(r.filename),
+      originalName: String(r.original_name),
+      filePath: String(r.file_path),
+      mimeType: String(r.mime_type),
+      bytes: Number(r.bytes),
+      durationSec: Number(r.duration_sec),
+      width: Number(r.width),
+      height: Number(r.height),
+      fps: Number(r.fps),
+      hasAudio: Boolean(r.has_audio),
+      hasThumbnail: Boolean(thumbPath && existsSync(thumbPath)),
+      createdAt: String(r.created_at)
+    };
+  }
+
+  listMedia(projectId: string): V2Media[] {
+    const rows = this.db.prepare("SELECT * FROM v2_media WHERE project_id = ? ORDER BY created_at ASC, rowid ASC").all(projectId) as Row[];
+    return rows.map(r => this.mediaFromRow(r));
+  }
+
+  getMedia(projectId: string, mediaId: string): V2Media | null {
+    const r = this.db.prepare("SELECT * FROM v2_media WHERE project_id = ? AND id = ?").get(projectId, mediaId) as Row | undefined;
+    return r ? this.mediaFromRow(r) : null;
+  }
+
+  addMedia(input: Omit<V2Media, "createdAt" | "hasThumbnail"> & { thumbPath?: string | null | undefined }): V2Media {
+    const createdAt = now();
+    const thumbPath = input.thumbPath ?? null;
+    this.db.prepare(`
+      INSERT INTO v2_media (id, project_id, filename, original_name, file_path, mime_type, bytes, duration_sec, width, height, fps, has_audio, thumb_path, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.id, input.projectId, input.filename, input.originalName, input.filePath, input.mimeType,
+      input.bytes, input.durationSec, input.width, input.height, input.fps, input.hasAudio ? 1 : 0, thumbPath, createdAt
+    );
+    this.touchProject(input.projectId);
+    const { thumbPath: _thumbPath, ...publicInput } = input;
+    return {
+      ...publicInput,
+      hasThumbnail: Boolean(thumbPath && existsSync(thumbPath)),
+      createdAt
+    };
+  }
+
+  deleteMedia(projectId: string, mediaId: string): V2Media | null {
+    const existing = this.getMedia(projectId, mediaId);
+    if (!existing) return null;
+    this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
+    this.touchProject(projectId);
+    return existing;
+  }
+
+  // ---- Segments ----
+  listSegments(projectId: string): V2Segment[] {
+    const rows = this.db.prepare("SELECT * FROM v2_segments WHERE project_id = ? ORDER BY order_index ASC, start_sec ASC").all(projectId) as Row[];
+    return rows.map(r => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      mediaId: String(r.media_id),
+      label: String(r.label),
+      startSec: Number(r.start_sec),
+      endSec: Number(r.end_sec),
+      aspectRatio: String(r.aspect_ratio) as AspectRatio,
+      hookScore: Number(r.hook_score),
+      included: Boolean(r.included),
+      orderIndex: Number(r.order_index)
+    }));
+  }
+
+  replaceSegments(projectId: string, segments: Array<{
+    id?: string | undefined;
+    mediaId: string;
+    label: string;
+    startSec: number;
+    endSec: number;
+    aspectRatio: AspectRatio;
+    hookScore: number;
+    included: boolean;
+    orderIndex: number;
+  }>): V2Segment[] {
+    this.db.prepare("DELETE FROM v2_segments WHERE project_id = ?").run(projectId);
+    const insert = this.db.prepare(`
+      INSERT INTO v2_segments (id, project_id, media_id, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      const id = seg.id ?? randomUUID();
+      insert.run(
+        id, projectId, seg.mediaId, seg.label, seg.startSec, seg.endSec,
+        seg.aspectRatio, seg.hookScore, seg.included ? 1 : 0, i
+      );
+    }
+    this.touchProject(projectId);
+    return this.listSegments(projectId);
+  }
+
+  // ---- Revisions ----
+  private revisionFromRow(r: Row): V2Revision {
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      targetType: String(r.target_type) as RevisionTargetType,
+      targetId: String(r.target_id),
+      versionNumber: Number(r.version_number),
+      label: String(r.label),
+      instruction: String(r.instruction),
+      preset: r.preset ? (String(r.preset) as RevisionPreset) : null,
+      timestampSec: r.timestamp_sec !== null ? Number(r.timestamp_sec) : null,
+      startSec: r.start_sec !== null ? Number(r.start_sec) : null,
+      endSec: r.end_sec !== null ? Number(r.end_sec) : null,
+      aspectRatio: String(r.aspect_ratio) as AspectRatio,
+      hookScore: Number(r.hook_score),
+      isActive: Boolean(r.is_active),
+      createdAt: String(r.created_at)
+    };
+  }
+
+  listRevisions(projectId: string): V2Revision[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM v2_revisions
+      WHERE project_id = ?
+      ORDER BY target_type ASC, target_id ASC, version_number ASC, created_at ASC
+    `).all(projectId) as Row[];
+    return rows.map(r => this.revisionFromRow(r));
+  }
+
+  listRevisionsForTarget(projectId: string, targetType: RevisionTargetType, targetId: string): V2Revision[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM v2_revisions
+      WHERE project_id = ? AND target_type = ? AND target_id = ?
+      ORDER BY version_number ASC, created_at ASC
+    `).all(projectId, targetType, targetId) as Row[];
+    return rows.map(r => this.revisionFromRow(r));
+  }
+
+  getRevision(projectId: string, revisionId: string): V2Revision | null {
+    const r = this.db.prepare(
+      "SELECT * FROM v2_revisions WHERE project_id = ? AND id = ?"
+    ).get(projectId, revisionId) as Row | undefined;
+    return r ? this.revisionFromRow(r) : null;
+  }
+
+  private syncSegmentFromRevision(projectId: string, rev: V2Revision): void {
+    if (rev.targetType !== "short") return;
+    if (rev.startSec !== null && rev.endSec !== null && rev.endSec > rev.startSec) {
+      this.db.prepare(`
+        UPDATE v2_segments
+        SET start_sec = ?, end_sec = ?, aspect_ratio = ?, hook_score = ?
+        WHERE project_id = ? AND id = ?
+      `).run(rev.startSec, rev.endSec, rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
+    } else {
+      this.db.prepare(`
+        UPDATE v2_segments
+        SET aspect_ratio = ?, hook_score = ?
+        WHERE project_id = ? AND id = ?
+      `).run(rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
+    }
+  }
+
+  addRevision(input: Omit<V2Revision, "createdAt">): V2Revision {
+    const createdAt = now();
+    if (input.isActive) {
+      this.db.prepare(`
+        UPDATE v2_revisions SET is_active = 0
+        WHERE project_id = ? AND target_type = ? AND target_id = ?
+      `).run(input.projectId, input.targetType, input.targetId);
+    }
+    this.db.prepare(`
+      INSERT INTO v2_revisions (
+        id, project_id, target_type, target_id, version_number, label, instruction, preset,
+        timestamp_sec, start_sec, end_sec, aspect_ratio, hook_score, is_active, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.id, input.projectId, input.targetType, input.targetId, input.versionNumber,
+      input.label, input.instruction, input.preset, input.timestampSec,
+      input.startSec, input.endSec, input.aspectRatio, Math.round(input.hookScore),
+      input.isActive ? 1 : 0, createdAt
+    );
+    const created: V2Revision = { ...input, hookScore: Math.round(input.hookScore), createdAt };
+    if (created.isActive) {
+      this.syncSegmentFromRevision(created.projectId, created);
+    }
+    this.touchProject(created.projectId);
+    return created;
+  }
+
+  activateRevision(projectId: string, revisionId: string): V2Revision | null {
+    const rev = this.getRevision(projectId, revisionId);
+    if (!rev) return null;
+    this.db.prepare(`
+      UPDATE v2_revisions SET is_active = 0
+      WHERE project_id = ? AND target_type = ? AND target_id = ?
+    `).run(projectId, rev.targetType, rev.targetId);
+    this.db.prepare(`
+      UPDATE v2_revisions SET is_active = 1
+      WHERE project_id = ? AND id = ?
+    `).run(projectId, revisionId);
+    const active = { ...rev, isActive: true };
+    this.syncSegmentFromRevision(projectId, active);
+    this.touchProject(projectId);
+    return active;
+  }
+
+  deleteRevision(projectId: string, revisionId: string): { deleted: boolean; error?: "not_found" | "last_revision" } {
+    const rev = this.getRevision(projectId, revisionId);
+    if (!rev) return { deleted: false, error: "not_found" };
+    const siblings = this.listRevisionsForTarget(projectId, rev.targetType, rev.targetId);
+    if (siblings.length <= 1) {
+      return { deleted: false, error: "last_revision" };
+    }
+    this.db.prepare("DELETE FROM v2_revisions WHERE project_id = ? AND id = ?").run(projectId, revisionId);
+    if (rev.isActive) {
+      const remaining = siblings.filter(s => s.id !== revisionId);
+      const fallback = remaining[remaining.length - 1];
+      if (fallback) {
+        this.activateRevision(projectId, fallback.id);
+      }
+    } else {
+      this.touchProject(projectId);
+    }
+    return { deleted: true };
+  }
+
+  // ---- Exports ----
+  listExports(projectId: string): V2Export[] {
+    const rows = this.db.prepare("SELECT * FROM v2_exports WHERE project_id = ? ORDER BY created_at DESC").all(projectId) as Row[];
+    return rows.map(r => ({
+      id: String(r.id),
+      projectId: String(r.project_id),
+      label: String(r.label),
+      filePath: String(r.file_path),
+      aspectRatio: String(r.aspect_ratio) as AspectRatio,
+      bytes: Number(r.bytes),
+      durationSec: Number(r.duration_sec),
+      segmentIds: JSON.parse(String(r.segment_ids_json)) as string[],
+      status: String(r.status) as "ready" | "failed",
+      error: r.error ? String(r.error) : null,
+      createdAt: String(r.created_at)
+    }));
+  }
+
+  addExport(input: Omit<V2Export, "createdAt">): V2Export {
+    const createdAt = now();
+    this.db.prepare(`
+      INSERT INTO v2_exports (id, project_id, label, file_path, aspect_ratio, bytes, duration_sec, segment_ids_json, status, error, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.id, input.projectId, input.label, input.filePath, input.aspectRatio,
+      input.bytes, input.durationSec, JSON.stringify(input.segmentIds), input.status, input.error, createdAt
+    );
+    this.touchProject(input.projectId);
+    return { ...input, createdAt };
+  }
+
+  // ---- Jobs ----
+  private jobFromRow(r: Row): V2Job {
+    return {
+      id: String(r.id),
+      projectId: r.project_id ? String(r.project_id) : null,
+      projectTitle: r.project_title ? String(r.project_title) : null,
+      channelId: r.channel_id ? String(r.channel_id) : null,
+      kind: String(r.kind) as JobKind,
+      resourceClass: (r.resource_class ? String(r.resource_class) : "light") as ResourceClass,
+      conflictKey: r.conflict_key ? String(r.conflict_key) : null,
+      queueReason: r.queue_reason ? (String(r.queue_reason) as QueueReason) : null,
+      status: String(r.status) as JobStatus,
+      progress: Number(r.progress),
+      stage: String(r.stage),
+      message: r.message ? String(r.message) : null,
+      error: r.error ? String(r.error) : null,
+      resultJson: r.result_json ? String(r.result_json) : null,
+      payloadJson: r.payload_json ? String(r.payload_json) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    };
+  }
+
+  listJobs(projectId: string): V2Job[] {
+    const rows = this.db.prepare("SELECT * FROM v2_jobs WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50").all(projectId) as Row[];
+    return rows.map(r => this.jobFromRow(r));
+  }
+
+  listJobsByStatus(statuses: JobStatus[], order: "asc" | "desc" = "desc", limit = 100): V2Job[] {
+    const placeholders = statuses.map(() => "?").join(", ");
+    const dir = order === "asc" ? "ASC" : "DESC";
+    const orderCol = order === "asc" ? "created_at" : "updated_at";
+    const rows = this.db.prepare(
+      `SELECT * FROM v2_jobs WHERE status IN (${placeholders}) ORDER BY ${orderCol} ${dir}, rowid ${dir} LIMIT ?`
+    ).all(...statuses, limit) as Row[];
+    return rows.map(r => this.jobFromRow(r));
+  }
+
+  getJob(jobId: string): V2Job | null {
+    const r = this.db.prepare("SELECT * FROM v2_jobs WHERE id = ?").get(jobId) as Row | undefined;
+    return r ? this.jobFromRow(r) : null;
+  }
+
+  createJob(input: {
+    projectId: string | null;
+    projectTitle?: string | null | undefined;
+    channelId?: string | null | undefined;
+    kind: JobKind;
+    resourceClass?: ResourceClass | undefined;
+    conflictKey?: string | null | undefined;
+    queueReason?: QueueReason | undefined;
+    status?: JobStatus | undefined;
+    progress?: number | undefined;
+    stage: string;
+    message?: string | null | undefined;
+    error?: string | null | undefined;
+    resultJson?: string | null | undefined;
+    payloadJson?: string | null | undefined;
+  }): V2Job {
+    const id = randomUUID();
+    const ts = now();
+    const resourceClass: ResourceClass = input.resourceClass
+      ?? (input.kind === "ai_generate" || input.kind === "render" || input.kind === "revise" ? "heavy" : "light");
+    this.db.prepare(`
+      INSERT INTO v2_jobs (
+        id, project_id, project_title, channel_id, kind, resource_class, conflict_key, queue_reason,
+        status, progress, stage, message, error, result_json, payload_json, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      input.projectId,
+      input.projectTitle ?? null,
+      input.channelId ?? null,
+      input.kind,
+      resourceClass,
+      input.conflictKey ?? null,
+      input.queueReason ?? null,
+      input.status ?? "queued",
+      input.progress ?? 0,
+      input.stage,
+      input.message ?? null,
+      input.error ?? null,
+      input.resultJson ?? null,
+      input.payloadJson ?? null,
+      ts,
+      ts
+    );
+    return this.getJob(id)!;
+  }
+
+  updateJob(jobId: string, patch: {
+    status?: JobStatus | undefined;
+    queueReason?: QueueReason | undefined;
+    progress?: number | undefined;
+    stage?: string | undefined;
+    message?: string | null | undefined;
+    error?: string | null | undefined;
+    resultJson?: string | null | undefined;
+  }): V2Job | null {
+    const current = this.getJob(jobId);
+    if (!current) return null;
+    const next = {
+      status: patch.status ?? current.status,
+      queueReason: patch.queueReason !== undefined ? patch.queueReason : current.queueReason,
+      progress: patch.progress ?? current.progress,
+      stage: patch.stage ?? current.stage,
+      message: patch.message !== undefined ? patch.message : current.message,
+      error: patch.error !== undefined ? patch.error : current.error,
+      resultJson: patch.resultJson !== undefined ? patch.resultJson : current.resultJson,
+      updatedAt: now()
+    };
+    this.db.prepare(`
+      UPDATE v2_jobs
+      SET status = ?, queue_reason = ?, progress = ?, stage = ?, message = ?, error = ?, result_json = ?, updated_at = ?
+      WHERE id = ?
+    `).run(next.status, next.queueReason, next.progress, next.stage, next.message, next.error, next.resultJson, next.updatedAt, jobId);
+    return this.getJob(jobId);
+  }
+}

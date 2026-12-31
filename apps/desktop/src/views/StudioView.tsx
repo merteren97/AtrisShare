@@ -1,0 +1,2856 @@
+import { useEffect, useRef, useState, type DragEvent } from "react";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Camera,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  Film,
+  History,
+  ImagePlus,
+  Link2,
+  ListVideo,
+  Loader2,
+  MessageSquareText,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Save,
+  Search,
+  SkipBack,
+  SkipForward,
+  Sparkles,
+  Trash2,
+  Upload,
+  UploadCloud,
+  Volume2,
+  VolumeX,
+  Wand2,
+  X,
+  XCircle,
+  Youtube
+} from "lucide-react";
+import type { Dictionary } from "../i18n.ts";
+import {
+  captureVideoThumbnail,
+  createChannelPlaylist,
+  getChannelPlaylists,
+  getMediaStreamUrl,
+  getMediaThumbUrl,
+  uploadCustomThumbnail
+} from "../lib/api.ts";
+import { clamp, formatBytes, formatDuration, formatRelativeDate, formatTimecode } from "../lib/format.ts";
+import type {
+  AppSettings,
+  AspectRatio,
+  ChannelPlaylist,
+  JobItem,
+  Language,
+  MediaItem,
+  PaceMode,
+  PackageAiTarget,
+  PrivacyStatus,
+  ProjectDetail,
+  ProjectFormat,
+  ProjectSummary,
+  RevisionPreset,
+  RevisionTargetType,
+  StudioLayoutMode,
+  StudioStep,
+  TimelineSegment,
+  ToastMessage,
+  YouTubeChannel,
+  YouTubePackage
+} from "../lib/types.ts";
+
+const REVISION_PRESETS: RevisionPreset[] = [
+  "tighter_hook",
+  "faster_pace",
+  "add_captions",
+  "punchier_audio",
+  "reframe_9_16"
+];
+
+const YOUTUBE_CATEGORIES: Array<{ id: string; tr: string; en: string }> = [
+  { id: "20", tr: "20 · Oyun", en: "20 · Gaming" },
+  { id: "28", tr: "28 · Bilim & Teknoloji", en: "28 · Science & Technology" },
+  { id: "22", tr: "22 · Kişiler & Bloglar", en: "22 · People & Blogs" },
+  { id: "24", tr: "24 · Eğlence", en: "24 · Entertainment" },
+  { id: "27", tr: "27 · Eğitim", en: "27 · Education" },
+  { id: "26", tr: "26 · Nasıl Yapılır & Stil", en: "26 · Howto & Style" },
+  { id: "10", tr: "10 · Müzik", en: "10 · Music" },
+  { id: "17", tr: "17 · Spor", en: "17 · Sports" },
+  { id: "25", tr: "25 · Haber & Politika", en: "25 · News & Politics" }
+];
+
+const VIDEO_LANGUAGES: Array<{ code: string; label: string }> = [
+  { code: "tr", label: "Türkçe (tr)" },
+  { code: "en", label: "English (en)" },
+  { code: "de", label: "Deutsch (de)" },
+  { code: "es", label: "Español (es)" },
+  { code: "fr", label: "Français (fr)" }
+];
+
+const textEncoder = new TextEncoder();
+function utf8Bytes(value: string): number {
+  return textEncoder.encode(value).length;
+}
+
+interface StudioViewProps {
+  dict: Dictionary;
+  language: Language;
+  settings: AppSettings | null;
+  project: ProjectDetail;
+  siblingProjects: ProjectSummary[];
+  jobs: JobItem[];
+  activeChannel: YouTubeChannel | null;
+  step: StudioStep;
+  layoutMode: StudioLayoutMode;
+  busyAction: string | null;
+  onStepChange: (step: StudioStep) => void;
+  onUpdateProject: (
+    patch: Partial<{
+      title: string;
+      format: ProjectFormat;
+      pace: PaceMode;
+      targetClips: number;
+      segments: TimelineSegment[];
+      youtubePackage: YouTubePackage;
+    }>
+  ) => Promise<void>;
+  onProjectUpdated: (project: ProjectDetail) => void;
+  onUploadFiles: (files: File[]) => Promise<void>;
+  onPickVideos: () => Promise<void>;
+  onDeleteMedia: (mediaId: string) => Promise<void>;
+  onGenerateAi: (payload: { format: ProjectFormat; targetClips: number; pace: PaceMode }) => Promise<void>;
+  onGeneratePackagePart: (payload: { target: PackageAiTarget; brief?: string }) => Promise<void>;
+  onRender: (payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }) => Promise<void>;
+  onPublish: (payload: { exportIds: string[]; channelId: string; approved: boolean }) => Promise<void>;
+  onCreateRevision: (payload: {
+    targetType: RevisionTargetType;
+    targetId: string;
+    instruction?: string;
+    preset?: RevisionPreset | null;
+    timestampSec?: number | null;
+  }) => Promise<void>;
+  onActivateRevision: (revisionId: string) => Promise<void>;
+  onDeleteRevision: (revisionId: string) => Promise<void>;
+  onNotify: (kind: ToastMessage["kind"], text: string) => void;
+}
+
+export function StudioView({
+  dict,
+  language,
+  settings,
+  project,
+  siblingProjects,
+  jobs,
+  activeChannel,
+  step,
+  layoutMode,
+  busyAction,
+  onStepChange,
+  onUpdateProject,
+  onProjectUpdated,
+  onUploadFiles,
+  onPickVideos,
+  onDeleteMedia,
+  onGenerateAi,
+  onGeneratePackagePart,
+  onRender,
+  onPublish,
+  onCreateRevision,
+  onActivateRevision,
+  onDeleteRevision,
+  onNotify
+}: StudioViewProps) {
+  const [dragging, setDragging] = useState(false);
+
+  // Workbench Left Rail tab: Videos vs Shorts
+  const [shelfTab, setShelfTab] = useState<"videos" | "shorts">("videos");
+
+  // AI Card state
+  const [aiFormat, setAiFormat] = useState<ProjectFormat>(project.format ?? "shorts");
+  const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
+  const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
+
+  // Player & Timeline state
+  const [selectedMediaId, setSelectedMediaId] = useState<string | null>(project.media[0]?.id ?? null);
+  const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(project.segments[0]?.id ?? null);
+  const [segmentsDraft, setSegmentsDraft] = useState<TimelineSegment[]>([]);
+  const [segmentsDirty, setSegmentsDirty] = useState(false);
+  const [frameRatio, setFrameRatio] = useState<AspectRatio>(project.format === "shorts" ? "9:16" : "16:9");
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loopActiveClip, setLoopActiveClip] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(0.85);
+  const [muted, setMuted] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  // Step 3 Package state
+  const [pkgDraft, setPkgDraft] = useState<YouTubePackage>(project.youtubePackage);
+  const [tagInput, setTagInput] = useState("");
+  const [pkgDirty, setPkgDirty] = useState(false);
+  const [thumbBusy, setThumbBusy] = useState<"upload" | "capture" | null>(null);
+  const customThumbInputRef = useRef<HTMLInputElement | null>(null);
+  const [playlists, setPlaylists] = useState<ChannelPlaylist[]>([]);
+  const [playlistsLoading, setPlaylistsLoading] = useState(false);
+  const [playlistSearch, setPlaylistSearch] = useState("");
+  const [newPlaylistTitle, setNewPlaylistTitle] = useState("");
+  const [newPlaylistPrivacy, setNewPlaylistPrivacy] = useState<"public" | "unlisted" | "private">("public");
+  const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+
+  // Step 4 Publish state
+  const [selectedExportIds, setSelectedExportIds] = useState<string[]>([]);
+  const [approved, setApproved] = useState(false);
+
+  // Revision / Versioning state
+  const [revisionOpen, setRevisionOpen] = useState(true);
+  const [revisionPreset, setRevisionPreset] = useState<RevisionPreset | null>(null);
+  const [revisionNote, setRevisionNote] = useState("");
+  const [revisionTimestamp, setRevisionTimestamp] = useState<number | null>(null);
+
+  useEffect(() => {
+    setAiFormat(project.format);
+    setAiTargetClips(project.targetClips || 3);
+    setAiPace(project.pace || "fast");
+    setFrameRatio(project.format === "shorts" ? "9:16" : "16:9");
+    setSegmentsDraft([...project.segments].sort((a, b) => a.orderIndex - b.orderIndex));
+    setSegmentsDirty(false);
+    setPkgDraft(project.youtubePackage);
+    setPkgDirty(false);
+    setSelectedMediaId((prev) =>
+      prev && project.media.some((m) => m.id === prev) ? prev : (project.media[0]?.id ?? null)
+    );
+    setSelectedSegmentId((prev) =>
+      prev && project.segments.some((s) => s.id === prev) ? prev : (project.segments[0]?.id ?? null)
+    );
+    setSelectedExportIds((prev) => {
+      const valid = prev.filter((id) => project.exports.some((e) => e.id === id));
+      if (valid.length > 0) return valid;
+      const latest = project.exports[0];
+      return latest ? [latest.id] : [];
+    });
+  }, [project.id, project.updatedAt]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.volume = muted ? 0 : volume;
+  }, [volume, muted]);
+
+  // Step 2 Media Keyboard Shortcuts (Space, J, K, L)
+  useEffect(() => {
+    if (step !== 2) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLElement &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.tagName === "SELECT" ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+      const el = videoRef.current;
+      if (!el) return;
+      const key = e.key.toLowerCase();
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (el.paused) {
+          void el.play().catch(() => {});
+        } else {
+          el.pause();
+        }
+      } else if (key === "j") {
+        e.preventDefault();
+        const next = clamp(el.currentTime - 5, 0, el.duration || 0);
+        el.currentTime = next;
+        setCurrentTime(next);
+      } else if (key === "k") {
+        e.preventDefault();
+        el.pause();
+      } else if (key === "l") {
+        e.preventDefault();
+        const next = clamp(el.currentTime + 5, 0, el.duration || 0);
+        el.currentTime = next;
+        setCurrentTime(next);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [step]);
+
+  useEffect(() => {
+    if (step !== 3 || !activeChannel?.id) {
+      if (!activeChannel?.id) setPlaylists([]);
+      return;
+    }
+    let cancelled = false;
+    setPlaylistsLoading(true);
+    void getChannelPlaylists(activeChannel.id)
+      .then((list) => {
+        if (!cancelled) setPlaylists(list);
+      })
+      .catch(() => {
+        if (!cancelled) setPlaylists([]);
+      })
+      .finally(() => {
+        if (!cancelled) setPlaylistsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [step, activeChannel?.id]);
+
+  const activeSegment = segmentsDraft.find((s) => s.id === selectedSegmentId) ?? null;
+  const activeMedia: MediaItem | null =
+    (activeSegment && project.media.find((m) => m.id === activeSegment.mediaId)) ||
+    project.media.find((m) => m.id === selectedMediaId) ||
+    project.media[0] ||
+    null;
+
+  const streamUrl = activeMedia ? getMediaStreamUrl(project.id, activeMedia.id) : "";
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    const files = Array.from(event.dataTransfer.files).filter(
+      (f) => f.type.startsWith("video/") || /\.(mp4|mov|mkv|webm|avi|m4v)$/i.test(f.name)
+    );
+    if (files.length > 0) void onUploadFiles(files);
+  };
+
+  const handleTogglePlay = async () => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.paused) {
+      if (
+        loopActiveClip &&
+        activeSegment &&
+        (el.currentTime < activeSegment.startSec || el.currentTime >= activeSegment.endSec)
+      ) {
+        el.currentTime = activeSegment.startSec;
+      }
+      try {
+        await el.play();
+      } catch {
+        // autoplay rejected
+      }
+    } else {
+      el.pause();
+    }
+  };
+
+  const handleTimeUpdate = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    setCurrentTime(el.currentTime);
+    if (loopActiveClip && activeSegment && el.currentTime >= activeSegment.endSec) {
+      el.currentTime = activeSegment.startSec;
+    }
+  };
+
+  const handleSeek = (nextTime: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    const clamped = clamp(nextTime, 0, duration || 0);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+  };
+
+  const jumpSegment = (delta: -1 | 1) => {
+    if (segmentsDraft.length === 0) return;
+    const idx = segmentsDraft.findIndex((s) => s.id === selectedSegmentId);
+    const nextIdx = clamp((idx < 0 ? 0 : idx) + delta, 0, segmentsDraft.length - 1);
+    const seg = segmentsDraft[nextIdx];
+    if (seg) {
+      setSelectedSegmentId(seg.id);
+      setSelectedMediaId(seg.mediaId);
+      handleSeek(seg.startSec);
+    }
+  };
+
+  const updateSegment = (id: string, patch: Partial<TimelineSegment>) => {
+    setSegmentsDraft((prev) => prev.map((seg) => (seg.id === id ? { ...seg, ...patch } : seg)));
+    setSegmentsDirty(true);
+  };
+
+  const moveSegment = (index: number, delta: -1 | 1) => {
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= segmentsDraft.length) return;
+    const copy = [...segmentsDraft];
+    const [item] = copy.splice(index, 1);
+    if (!item) return;
+    copy.splice(nextIndex, 0, item);
+    setSegmentsDraft(copy.map((s, idx) => ({ ...s, orderIndex: idx })));
+    setSegmentsDirty(true);
+  };
+
+  const removeSegment = (id: string) => {
+    const next = segmentsDraft
+      .filter((s) => s.id !== id)
+      .map((s, idx) => ({ ...s, orderIndex: idx }));
+    setSegmentsDraft(next);
+    setSegmentsDirty(true);
+    if (selectedSegmentId === id) {
+      setSelectedSegmentId(next[0]?.id ?? null);
+    }
+  };
+
+  const addSegment = () => {
+    const targetMedia = activeMedia ?? project.media[0];
+    if (!targetMedia) return;
+    const end = Math.min(Math.max(targetMedia.durationSec || 15, 5), 15);
+    const created: TimelineSegment = {
+      id: `seg-${Date.now().toString(36)}`,
+      mediaId: targetMedia.id,
+      label: `${dict.studio.step2.newSegmentDefault} ${segmentsDraft.length + 1}`,
+      startSec: 0,
+      endSec: Number(end.toFixed(1)),
+      aspectRatio: frameRatio,
+      hookScore: 80,
+      included: true,
+      orderIndex: segmentsDraft.length
+    };
+    setSegmentsDraft((prev) => [...prev, created]);
+    setSelectedSegmentId(created.id);
+    setSegmentsDirty(true);
+  };
+
+  const handleSaveSegments = async () => {
+    await onUpdateProject({ segments: segmentsDraft });
+    setSegmentsDirty(false);
+  };
+
+  const handleRenderNow = async () => {
+    if (segmentsDirty) {
+      await onUpdateProject({ segments: segmentsDraft });
+      setSegmentsDirty(false);
+    }
+    const includedIds = segmentsDraft.filter((s) => s.included).map((s) => s.id);
+    await onRender({
+      segmentIds: includedIds,
+      aspectRatio: frameRatio,
+      label: `${project.title} (${frameRatio})`
+    });
+  };
+
+  const addTag = () => {
+    const t = tagInput.trim().replace(/^#/, "");
+    if (!t || pkgDraft.tags.includes(t)) return;
+    setPkgDraft((prev) => ({ ...prev, tags: [...prev.tags, t] }));
+    setTagInput("");
+    setPkgDirty(true);
+  };
+
+  const removeTag = (tag: string) => {
+    setPkgDraft((prev) => ({ ...prev, tags: prev.tags.filter((x) => x !== tag) }));
+    setPkgDirty(true);
+  };
+
+  const handleCleanTags = () => {
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const raw of pkgDraft.tags) {
+      const t = raw.trim().replace(/^#+/, "").trim();
+      if (!t) continue;
+      const key = t.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleaned.push(t);
+    }
+    setPkgDraft((prev) => ({ ...prev, tags: cleaned }));
+    setPkgDirty(true);
+    onNotify("success", dict.studio.step3.tagsCleaned);
+  };
+
+  const handleCopyText = async (text: string) => {
+    if (!text.trim()) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify("success", dict.studio.step3.copied);
+    } catch {
+      onNotify("error", dict.errors.generic);
+    }
+  };
+
+  const handleCustomThumbnailUpload = async (file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      onNotify("error", dict.studio.step3.thumbnailTooLarge);
+      return;
+    }
+    setThumbBusy("upload");
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+        reader.onerror = () => reject(new Error("File read failed"));
+        reader.readAsDataURL(file);
+      });
+      if (!dataUrl.startsWith("data:image/")) {
+        throw new Error("Invalid image data");
+      }
+      const res = await uploadCustomThumbnail(project.id, {
+        dataUrl,
+        label: file.name.replace(/\.[^.]+$/, "").slice(0, 40)
+      });
+      onProjectUpdated(res.project);
+      setPkgDraft((prev) => ({
+        ...prev,
+        thumbnailDataUrl: res.project.youtubePackage.thumbnailDataUrl,
+        thumbnailOptions: res.project.youtubePackage.thumbnailOptions
+      }));
+      onNotify("success", dict.studio.step3.thumbnailUploaded);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setThumbBusy(null);
+    }
+  };
+
+  const handleCapturePlayerFrame = async () => {
+    if (!activeMedia) {
+      onNotify("error", dict.studio.step3.captureFrameNoMedia);
+      return;
+    }
+    setThumbBusy("capture");
+    try {
+      const ts = videoRef.current ? videoRef.current.currentTime : currentTime;
+      const res = await captureVideoThumbnail(project.id, {
+        mediaId: activeMedia.id,
+        timestampSec: Number(Math.max(0, ts).toFixed(2))
+      });
+      onProjectUpdated(res.project);
+      setPkgDraft((prev) => ({
+        ...prev,
+        thumbnailDataUrl: res.project.youtubePackage.thumbnailDataUrl,
+        thumbnailOptions: res.project.youtubePackage.thumbnailOptions
+      }));
+      onNotify("success", dict.studio.step3.frameCaptured);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setThumbBusy(null);
+    }
+  };
+
+  const descBytes = utf8Bytes(pkgDraft.description);
+  const tagsBytes = utf8Bytes(pkgDraft.tags.join(","));
+  const titleHasAngleBracket = /[<>]/.test(pkgDraft.title);
+  const descHasAngleBracket = /[<>]/.test(pkgDraft.description);
+
+  const handleSavePackage = async () => {
+    await onUpdateProject({ youtubePackage: pkgDraft });
+    setPkgDirty(false);
+  };
+
+  const togglePlaylistSelection = (playlistId: string) => {
+    setPkgDraft((prev) => {
+      const current = prev.playlistIds ?? [];
+      if (current.includes(playlistId)) {
+        return { ...prev, playlistIds: current.filter((id) => id !== playlistId) };
+      }
+      if (current.length >= 10) return prev;
+      return { ...prev, playlistIds: [...current, playlistId] };
+    });
+    setPkgDirty(true);
+  };
+
+  const handleAddPlaylist = async () => {
+    const title = newPlaylistTitle.trim();
+    if (!title || !activeChannel?.id || creatingPlaylist) return;
+    setCreatingPlaylist(true);
+    try {
+      const created = await createChannelPlaylist(activeChannel.id, {
+        title,
+        privacy: newPlaylistPrivacy
+      });
+      setPlaylists((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+      setPkgDraft((prev) => {
+        const current = prev.playlistIds ?? [];
+        if (current.includes(created.id) || current.length >= 10) return prev;
+        return { ...prev, playlistIds: [...current, created.id] };
+      });
+      setPkgDirty(true);
+      setNewPlaylistTitle("");
+      onNotify("success", dict.studio.step3.playlistAdded);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setCreatingPlaylist(false);
+    }
+  };
+
+  const privacyShortLabel = (privacy: "public" | "unlisted" | "private") => {
+    if (privacy === "unlisted") return dict.studio.step3.privacyUnlisted;
+    if (privacy === "private") return dict.studio.step3.privacyPrivate;
+    return dict.studio.step3.privacyPublic;
+  };
+
+  const shortSegments = segmentsDraft.filter((s) => s.aspectRatio === "9:16");
+  const isAiRunning = jobs.some(
+    (j) => (j.type === "ai_generate" || j.type === "ai-generate") && (j.status === "queued" || j.status === "running")
+  );
+  const isPackageAiRunning =
+    Boolean(busyAction?.startsWith("package-")) ||
+    jobs.some((j) => j.type === "package_ai" && (j.status === "queued" || j.status === "running"));
+  const isRenderRunning = jobs.some(
+    (j) => j.type === "render" && (j.status === "queued" || j.status === "running")
+  );
+  const isReviseRunning = jobs.some(
+    (j) => j.type === "revise" && (j.status === "queued" || j.status === "running")
+  );
+  const filteredPlaylists = playlists.filter((pl) =>
+    pl.title.toLowerCase().includes(playlistSearch.trim().toLowerCase())
+  );
+  const selectedPlaylistIds = pkgDraft.playlistIds ?? [];
+  const selectedPlaylists = playlists.filter((pl) => selectedPlaylistIds.includes(pl.id));
+  const playheadPct = duration > 0 ? clamp((currentTime / duration) * 100, 0, 100) : 0;
+
+  // Active revision target & history for selected Video or Short
+  const revisionTargetType: RevisionTargetType | null = activeSegment
+    ? "short"
+    : activeMedia
+      ? "video"
+      : null;
+  const revisionTargetId = activeSegment ? activeSegment.id : activeMedia ? activeMedia.id : null;
+  const targetRevisions = (project.revisions ?? [])
+    .filter(
+      (r) =>
+        revisionTargetType !== null &&
+        revisionTargetId !== null &&
+        r.targetType === revisionTargetType &&
+        r.targetId === revisionTargetId
+    )
+    .sort((a, b) => a.versionNumber - b.versionNumber);
+  const activeRevision =
+    targetRevisions.find((r) => r.isActive) ??
+    targetRevisions[targetRevisions.length - 1] ??
+    null;
+  const nextVersionNumber =
+    targetRevisions.length > 0
+      ? Math.max(...targetRevisions.map((r) => r.versionNumber)) + 1
+      : 2;
+
+  const handleCaptureTimestamp = () => {
+    const t = videoRef.current ? videoRef.current.currentTime : currentTime;
+    setRevisionTimestamp(Number(Math.max(0, t).toFixed(1)));
+  };
+
+  const handleSubmitRevision = async () => {
+    if (!revisionTargetType || !revisionTargetId) return;
+    await onCreateRevision({
+      targetType: revisionTargetType,
+      targetId: revisionTargetId,
+      instruction: revisionNote.trim(),
+      preset: revisionPreset,
+      timestampSec: revisionTimestamp
+    });
+    setRevisionNote("");
+    setRevisionPreset(null);
+    setRevisionTimestamp(null);
+  };
+
+  return (
+    <div className="studio-shell flex flex-1 min-h-0 flex-col overflow-hidden p-3">
+      <AnimatePresence mode="wait" initial={false}>
+        {/* ─────────────────────── STEP 1: MEDYA ─────────────────────── */}
+        {step === 1 && (
+          <motion.div
+            key="step-1"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.16 }}
+            className="flex flex-1 min-h-0 flex-col gap-3 overflow-hidden"
+          >
+            <div className="studio-island flex flex-wrap items-center justify-between gap-3 px-4 py-3 shrink-0">
+              <div className="min-w-0">
+                <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                  {dict.studio.step1.title}
+                </h2>
+                <p className="text-[12px] text-[var(--text-secondary)]">
+                  {dict.studio.step1.subtitle}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)]">
+                  {settings?.importMode === "move" ? dict.importMode.move : dict.importMode.copy}
+                </span>
+                <button
+                  type="button"
+                  disabled={busyAction === "upload"}
+                  onClick={() => void onPickVideos()}
+                  className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-60"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {dict.studio.step1.pickFiles}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStepChange(2)}
+                  className="btn-crimson flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold"
+                >
+                  {dict.studio.step1.goToStudio}
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="grid flex-1 min-h-0 grid-cols-1 gap-3 overflow-hidden lg:grid-cols-[minmax(280px,340px)_minmax(0,1fr)]">
+              {/* Dropzone */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!dragging) setDragging(true);
+                }}
+                onDragLeave={() => setDragging(false)}
+                onDrop={handleDrop}
+                className={`studio-island flex flex-col items-center justify-center border-dashed p-6 text-center transition-colors ${
+                  dragging
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                    : "hover:border-[var(--accent)]/60"
+                }`}
+              >
+                <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent)] shadow-[0_0_20px_-6px_rgba(244,63,94,0.5)]">
+                  <UploadCloud className="h-6 w-6" />
+                </div>
+                <p className="mt-3 text-[14px] font-semibold text-[var(--text-primary)]">
+                  {dict.studio.step1.dropTitle}
+                </p>
+                <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                  {dict.studio.step1.dropHint}
+                </p>
+                <button
+                  type="button"
+                  disabled={busyAction === "upload"}
+                  onClick={() => void onPickVideos()}
+                  className="btn-crimson mt-4 rounded-xl px-4 py-2 text-[12.5px] font-semibold"
+                >
+                  {dict.studio.step1.pickFiles}
+                </button>
+              </div>
+
+              {/* Scrollable Media Gallery */}
+              <div className="studio-island flex-1 min-h-0 overflow-y-auto p-4">
+                {project.media.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center text-[var(--text-muted)]">
+                    <Film className="h-8 w-8 opacity-60" />
+                    <p className="mt-2 text-[13px]">{dict.studio.step1.emptyMedia}</p>
+                  </div>
+                ) : (
+                  <div className="media-gallery-grid">
+                    {project.media.map((m) => {
+                      const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
+                      return (
+                        <div
+                          key={m.id}
+                          className="group flex flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] transition-colors hover:border-[var(--accent)]/60"
+                        >
+                          <div className="poster-fallback relative flex aspect-video items-center justify-center overflow-hidden">
+                            {thumbUrl ? (
+                              <img src={thumbUrl} alt={m.originalName || m.filename} className="h-full w-full object-cover" loading="lazy" />
+                            ) : (
+                              <Film className="h-7 w-7 text-white/30" />
+                            )}
+                            <span className="absolute bottom-2 right-2 rounded bg-black/75 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-white backdrop-blur-sm">
+                              {formatDuration(m.durationSec)}
+                            </span>
+                          </div>
+                        <div className="flex items-start justify-between gap-2 p-3">
+                          <div className="min-w-0">
+                            <p className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                              {m.originalName || m.filename}
+                            </p>
+                            <div className="mt-1 flex flex-wrap gap-1.5 text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                              <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">
+                                {formatBytes(m.sizeBytes)}
+                              </span>
+                              {m.width && m.height && (
+                                <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5">
+                                  {m.width}×{m.height}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteMedia(m.id)}
+                            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
+                            title={dict.studio.step1.remove}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {/* ─────────────────────── STEP 2: STÜDYO & TIMELINE (Oynexa Workbench) ─────────────────────── */}
+        {step === 2 && (
+          <motion.div
+            key="step-2"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className={`workbench-grid flex-1 min-h-0 ${
+              layoutMode === "gallery"
+                ? "workbench-gallery"
+                : layoutMode === "timeline"
+                  ? "workbench-timeline"
+                  : "workbench-balanced"
+            }`}
+          >
+            {/* LEFT RAIL: SHELF ISLAND */}
+            <aside className="wb-shelf studio-island flex flex-col overflow-hidden">
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-subtle)] p-2.5">
+                <div className="flex w-full gap-1 rounded-xl bg-[var(--bg-elevated)] p-0.5">
+                  {(["videos", "shorts"] as const).map((tab) => {
+                    const active = shelfTab === tab;
+                    return (
+                      <button
+                        key={tab}
+                        type="button"
+                        onClick={() => setShelfTab(tab)}
+                        className={`relative flex-1 rounded-lg py-1.5 text-[11.5px] font-semibold transition-colors ${
+                          active
+                            ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-subtle)]"
+                            : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {tab === "videos" ? dict.studio.step2.shelfVideos : dict.studio.step2.shelfShorts}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-2.5">
+                {shelfTab === "videos" ? (
+                  project.media.length === 0 ? (
+                    <p className="p-4 text-center text-[12px] text-[var(--text-muted)]">
+                      {dict.studio.step2.emptyShelf}
+                    </p>
+                  ) : (
+                    <div
+                      className={
+                        layoutMode === "gallery"
+                          ? "grid grid-cols-2 gap-2"
+                          : "flex flex-col gap-2"
+                      }
+                    >
+                      {project.media.map((m) => {
+                        const selected = activeMedia?.id === m.id && !selectedSegmentId;
+                        const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedMediaId(m.id);
+                              setSelectedSegmentId(null);
+                            }}
+                            className={`flex text-left transition-all rounded-xl border p-2 ${
+                              layoutMode === "gallery" ? "flex-col gap-1.5" : "items-center gap-2.5"
+                            } ${
+                              selected
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 hover:border-[var(--border-strong)]"
+                            }`}
+                          >
+                            <div
+                              className={`poster-fallback relative flex shrink-0 items-center justify-center overflow-hidden rounded-lg ${
+                                layoutMode === "gallery" ? "aspect-video w-full" : "h-12 w-[72px]"
+                              }`}
+                            >
+                              {thumbUrl ? (
+                                <img src={thumbUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                              ) : (
+                                <Film className="h-4 w-4 text-white/35" />
+                              )}
+                              <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 font-mono text-[9.5px] tabular-nums text-white backdrop-blur-sm">
+                                {formatDuration(m.durationSec)}
+                              </span>
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                                {m.originalName || m.filename}
+                              </p>
+                              <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                                <span className="tabular-nums">{formatBytes(m.sizeBytes)}</span>
+                                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                  {dict.status.approved}
+                                </span>
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : shortSegments.length === 0 && segmentsDraft.length === 0 ? (
+                  <p className="p-4 text-center text-[12px] text-[var(--text-muted)]">
+                    {dict.studio.step2.emptyShelf}
+                  </p>
+                ) : (
+                  <div
+                    className={
+                      layoutMode === "gallery"
+                        ? "grid grid-cols-2 gap-2"
+                        : "flex flex-col gap-2"
+                    }
+                  >
+                    {(shortSegments.length > 0 ? shortSegments : segmentsDraft).map((seg) => {
+                      const selected = selectedSegmentId === seg.id;
+                      const segMedia = project.media.find((m) => m.id === seg.mediaId);
+                      const thumbUrl = segMedia?.hasThumbnail
+                        ? getMediaThumbUrl(project.id, segMedia.id)
+                        : "";
+                      return (
+                        <button
+                          key={seg.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedSegmentId(seg.id);
+                            setSelectedMediaId(seg.mediaId);
+                            handleSeek(seg.startSec);
+                          }}
+                          className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition-all ${
+                            selected
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="poster-fallback relative flex h-12 w-[72px] shrink-0 items-center justify-center overflow-hidden rounded-lg">
+                            {thumbUrl ? (
+                              <img src={thumbUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                            ) : (
+                              <Film className="h-4 w-4 text-white/35" />
+                            )}
+                            <span className="absolute bottom-1 right-1 rounded bg-black/80 px-1 font-mono text-[9.5px] tabular-nums text-white backdrop-blur-sm">
+                              {formatDuration(Math.max(0, seg.endSec - seg.startSec))}
+                            </span>
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                                {seg.label}
+                              </span>
+                              <span className={`shrink-0 rounded-full px-1.5 py-0 font-mono text-[10px] font-semibold tabular-nums ${
+                                seg.hookScore >= 90
+                                  ? "bg-emerald-500/15 text-emerald-500"
+                                  : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                              }`}>
+                                {seg.hookScore}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex items-center justify-between text-[10px] tabular-nums text-[var(--text-muted)]">
+                              <span>
+                                {formatTimecode(seg.startSec)}–{formatTimecode(seg.endSec)}
+                              </span>
+                              <span
+                                className={`rounded-full px-1.5 py-0 text-[9.5px] font-semibold ${
+                                  seg.included
+                                    ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                    : "bg-amber-500/12 text-amber-500"
+                                }`}
+                              >
+                                {seg.included ? dict.status.ready : dict.status.draft}
+                              </span>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </aside>
+
+            {/* CENTER STAGE: AMBIENT CINEMA ISLAND + FLOATING GLASS TRANSPORT */}
+            <section className="wb-stage studio-island stage-cinema relative flex flex-col overflow-hidden border-white/10">
+              {/* Floating Top Bar: Active Title + Version Switcher Pills + Aspect Pill */}
+              <div className="pointer-events-none absolute left-3 right-3 top-3 z-20 flex items-center justify-between gap-2">
+                <div className="pointer-events-auto flex min-w-0 items-center gap-1.5">
+                  <span className="truncate rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/85 backdrop-blur-md">
+                    {activeSegment ? activeSegment.label : activeMedia ? (activeMedia.originalName || activeMedia.filename) : project.title}
+                  </span>
+                  {revisionTargetId && (
+                    <div className="flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-black/60 p-0.5 backdrop-blur-md">
+                      {targetRevisions.length > 0 ? (
+                        targetRevisions.map((rev) => {
+                          const isActive = activeRevision?.id === rev.id;
+                          return (
+                            <button
+                              key={rev.id}
+                              type="button"
+                              disabled={busyAction === "revise-switch"}
+                              onClick={() => {
+                                if (!isActive) void onActivateRevision(rev.id);
+                              }}
+                              title={rev.label}
+                              className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums transition-colors ${
+                                isActive
+                                  ? "bg-[var(--accent)] text-white shadow-sm"
+                                  : "text-white/65 hover:bg-white/12 hover:text-white"
+                              }`}
+                            >
+                              v{rev.versionNumber}
+                            </button>
+                          );
+                        })
+                      ) : (
+                        <span className="rounded-full bg-white/15 px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-white/90">
+                          v1
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-black/60 p-0.5 backdrop-blur-md">
+                  {(["16:9", "9:16"] as AspectRatio[]).map((ratio) => (
+                    <button
+                      key={ratio}
+                      type="button"
+                      onClick={() => setFrameRatio(ratio)}
+                      className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                        frameRatio === ratio ? "bg-white/20 text-white" : "text-white/60 hover:text-white"
+                      }`}
+                    >
+                      {ratio === "16:9" ? dict.studio.step2.frame169 : dict.studio.step2.frame916}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Ambient Glow Video Canvas */}
+              <div className="relative flex flex-1 min-h-0 items-center justify-center overflow-hidden px-4 pt-11 pb-2">
+                {activeMedia && streamUrl ? (
+                  <div
+                    className={`relative flex items-center justify-center overflow-hidden rounded-xl border border-white/12 bg-black shadow-[0_24px_60px_-12px_rgba(0,0,0,0.85),0_0_50px_-18px_rgba(244,63,94,0.28)] ${
+                      frameRatio === "9:16"
+                        ? "h-full max-h-full aspect-[9/16]"
+                        : "w-full h-full max-w-full max-h-full aspect-video"
+                    }`}
+                  >
+                    <video
+                      ref={videoRef}
+                      key={streamUrl}
+                      src={streamUrl}
+                      onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+                      onTimeUpdate={handleTimeUpdate}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onClick={() => void handleTogglePlay()}
+                      className="h-full w-full cursor-pointer object-contain"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-2.5 text-center text-white/65">
+                    <Film className="h-10 w-10 opacity-40" />
+                    <p className="text-[12.5px]">{dict.studio.step2.noPreviewMedia}</p>
+                    <button
+                      type="button"
+                      onClick={() => onStepChange(1)}
+                      className="btn-crimson mt-1 rounded-xl px-3.5 py-1.5 text-[12px] font-semibold"
+                    >
+                      {dict.studio.steps[1]}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Sleek Floating Glass Transport Bar */}
+              <div className="mx-3 mb-3 flex shrink-0 flex-wrap items-center gap-2.5 rounded-xl border border-white/10 bg-black/55 px-3 py-2 text-white backdrop-blur-xl">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => jumpSegment(-1)}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-white/75 hover:bg-white/10 hover:text-white"
+                    title="Previous"
+                  >
+                    <SkipBack className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePlay()}
+                    className="btn-crimson flex h-8 w-8 items-center justify-center rounded-full"
+                    title="Play / Pause"
+                  >
+                    {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5 ml-0.5" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => jumpSegment(1)}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-white/75 hover:bg-white/10 hover:text-white"
+                    title="Next"
+                  >
+                    <SkipForward className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <span className="shrink-0 font-mono text-[11.5px] tabular-nums text-white/90">
+                  {formatTimecode(currentTime)} <span className="text-white/40">/</span> {formatTimecode(duration)}
+                </span>
+
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(duration, 1)}
+                  step={0.1}
+                  value={Math.min(currentTime, Math.max(duration, 1))}
+                  onChange={(e) => handleSeek(Number(e.target.value))}
+                  className="accent-slider min-w-[60px] flex-1 cursor-pointer"
+                />
+
+                <div className="stage-volume-wrap flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMuted((prev) => !prev)}
+                    className="flex h-7 w-7 items-center justify-center rounded-lg text-white/75 hover:bg-white/10 hover:text-white"
+                    title={dict.studio.step2.volume}
+                  >
+                    {muted || volume === 0 ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      setVolume(Number(e.target.value));
+                      setMuted(false);
+                    }}
+                    className="accent-slider w-14 cursor-pointer"
+                  />
+                </div>
+
+                <span className="hidden rounded-md border border-white/15 bg-white/8 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white/80 sm:inline">
+                  {activeMedia?.height ? `${activeMedia.height}p` : "1080p"}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => setLoopActiveClip((prev) => !prev)}
+                  className={`flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors ${
+                    loopActiveClip
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-white/15 text-white/75 hover:bg-white/10 hover:text-white"
+                  }`}
+                  title={loopActiveClip ? dict.studio.step2.stopLoop : dict.studio.step2.playClipLoop}
+                >
+                  <Repeat className="h-3 w-3" />
+                </button>
+              </div>
+            </section>
+
+            {/* RIGHT RAIL: STACKED FLOATING ISLANDS */}
+            <aside className="wb-tools flex flex-col gap-3 overflow-y-auto pr-0.5">
+              {/* Sub-Card 1: Export & Actions */}
+              <div className="studio-island shrink-0 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step2.actionsTitle}
+                  </h3>
+                  {segmentsDirty && (
+                    <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-500">
+                      •
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={busyAction === "render" || isRenderRunning || project.media.length === 0}
+                  onClick={() => void handleRenderNow()}
+                  className="btn-crimson mt-3 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+                >
+                  {isRenderRunning ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4" />
+                  )}
+                  {isRenderRunning ? dict.studio.step2.rendering : dict.studio.step2.renderButton}
+                </button>
+
+                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={!segmentsDirty}
+                    onClick={() => void handleSaveSegments()}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-45"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {dict.studio.saveChanges}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onStepChange(3)}
+                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-[11.5px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    {dict.studio.step2.goPackage}
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Sub-Card 2: Collapsible Video/Short Revision & Versioning */}
+              {revisionTargetType && revisionTargetId && (
+                <div className="studio-island shrink-0 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setRevisionOpen((prev) => !prev)}
+                    className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-elevated)]/40"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                        <Wand2 className="h-3.5 w-3.5" />
+                      </div>
+                      <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.revision.cardTitle}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                        v{activeRevision?.versionNumber ?? 1}
+                      </span>
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
+                          revisionOpen ? "rotate-180" : ""
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  <AnimatePresence initial={false}>
+                    {revisionOpen && (
+                      <motion.div
+                        initial={{ opacity: 0, height: 0 }}
+                        animate={{ opacity: 1, height: "auto" }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ duration: 0.16 }}
+                        className="overflow-hidden border-t border-[var(--border-subtle)]"
+                      >
+                        <div className="space-y-3 p-3.5">
+                          {/* Target info chip */}
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-2.5 py-1.5">
+                            <span className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
+                              {activeSegment
+                                ? activeSegment.label
+                                : activeMedia?.originalName || activeMedia?.filename}
+                            </span>
+                            <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                              {revisionTargetType === "short"
+                                ? dict.studio.revision.targetShort
+                                : dict.studio.revision.targetVideo}{" "}
+                              · v{activeRevision?.versionNumber ?? 1}
+                            </span>
+                          </div>
+
+                          {/* One-click preset chips */}
+                          <div className="flex flex-wrap gap-1.5">
+                            {REVISION_PRESETS.map((preset) => {
+                              const selected = revisionPreset === preset;
+                              return (
+                                <button
+                                  key={preset}
+                                  type="button"
+                                  onClick={() =>
+                                    setRevisionPreset((prev) => (prev === preset ? null : preset))
+                                  }
+                                  className={`rounded-full border px-2.5 py-1 text-[10.5px] font-semibold transition-all ${
+                                    selected
+                                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                                  }`}
+                                >
+                                  {dict.studio.revision.presets[preset]}
+                                </button>
+                              );
+                            })}
+                          </div>
+
+                          {/* Revision note + timestamp capture */}
+                          <div className="space-y-1.5">
+                            <textarea
+                              rows={2}
+                              value={revisionNote}
+                              onChange={(e) => setRevisionNote(e.target.value)}
+                              placeholder={dict.studio.revision.notePlaceholder}
+                              className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={handleCaptureTimestamp}
+                                className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                              >
+                                <Clock className="h-3 w-3 shrink-0" />
+                                <span className="truncate">
+                                  + {dict.studio.revision.markTimestamp} ({formatTimecode(currentTime)})
+                                </span>
+                              </button>
+                              {revisionTimestamp !== null && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRevisionTimestamp(null)}
+                                  title={dict.studio.revision.clearTimestamp}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                                >
+                                  {formatTimecode(revisionTimestamp)}
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Primary Create New Version button */}
+                          <button
+                            type="button"
+                            disabled={
+                              busyAction === "revise" ||
+                              isReviseRunning ||
+                              (!revisionPreset && !revisionNote.trim())
+                            }
+                            onClick={() => void handleSubmitRevision()}
+                            className="btn-crimson flex w-full items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-[12px] font-semibold"
+                          >
+                            {isReviseRunning || busyAction === "revise" ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3.5 w-3.5" />
+                            )}
+                            {isReviseRunning || busyAction === "revise"
+                              ? dict.studio.revision.creating
+                              : `${dict.studio.revision.createButton} (v${nextVersionNumber})`}
+                          </button>
+
+                          {/* Version History list */}
+                          <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                            <div className="flex items-center justify-between text-[10.5px] font-semibold text-[var(--text-secondary)]">
+                              <span className="flex items-center gap-1">
+                                <History className="h-3 w-3 text-[var(--text-muted)]" />
+                                {dict.studio.revision.historyTitle}
+                              </span>
+                              <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                                {targetRevisions.length || 1}
+                              </span>
+                            </div>
+
+                            {targetRevisions.length === 0 ? (
+                              <p className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2.5 py-2 text-[10.5px] text-[var(--text-muted)]">
+                                {dict.studio.revision.emptyHistory}
+                              </p>
+                            ) : (
+                              <div className="max-h-[144px] space-y-1 overflow-y-auto pr-0.5">
+                                {[...targetRevisions].reverse().map((rev) => {
+                                  const isActive = activeRevision?.id === rev.id;
+                                  const canDelete =
+                                    rev.versionNumber > 1 && targetRevisions.length > 1;
+                                  return (
+                                    <div
+                                      key={rev.id}
+                                      onClick={() => {
+                                        if (!isActive) void onActivateRevision(rev.id);
+                                      }}
+                                      className={`group flex cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 transition-all ${
+                                        isActive
+                                          ? "border-emerald-500/40 bg-emerald-500/10"
+                                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 hover:border-[var(--border-strong)]"
+                                      }`}
+                                    >
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex items-center gap-1.5">
+                                          <span
+                                            className={`shrink-0 rounded px-1 py-0 font-mono text-[9.5px] font-bold tabular-nums ${
+                                              isActive
+                                                ? "bg-emerald-500 text-black"
+                                                : "bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                                            }`}
+                                          >
+                                            v{rev.versionNumber}
+                                          </span>
+                                          <span className="truncate text-[11px] font-medium text-[var(--text-primary)]">
+                                            {rev.label}
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        <span
+                                          className={`rounded-full px-1.5 py-0 font-mono text-[9.5px] font-semibold tabular-nums ${
+                                            rev.hookScore >= 90
+                                              ? "bg-emerald-500/15 text-emerald-500"
+                                              : "bg-[var(--accent-soft)] text-[var(--accent)]"
+                                          }`}
+                                        >
+                                          {rev.hookScore}
+                                        </span>
+                                        {isActive && (
+                                          <span className="rounded-full bg-emerald-500/15 px-1.5 py-0 text-[9px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                            {dict.studio.revision.activeBadge}
+                                          </span>
+                                        )}
+                                        {canDelete && (
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              void onDeleteRevision(rev.id);
+                                            }}
+                                            title={dict.studio.revision.deleteTitle}
+                                            className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] opacity-60 transition-colors hover:bg-red-500/15 hover:text-red-500 hover:opacity-100"
+                                          >
+                                            <Trash2 className="h-3 w-3" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              )}
+
+              {/* Sub-Card 3: Clean AI Shorts Island */}
+              <div className="studio-island shrink-0 p-4 space-y-3.5">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                    <Sparkles className="h-3.5 w-3.5" />
+                  </div>
+                  <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step2.aiCardTitle}
+                  </h3>
+                </div>
+
+                {/* Format Segmented Toggle */}
+                <div className="grid grid-cols-2 gap-1 rounded-xl bg-[var(--bg-elevated)] p-0.5">
+                  {(
+                    [
+                      ["shorts", dict.format.shorts],
+                      ["long", dict.format.long]
+                    ] as const
+                  ).map(([fmt, label]) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setAiFormat(fmt)}
+                      className={`rounded-lg py-1.5 text-[11px] font-semibold transition-colors ${
+                        aiFormat === fmt
+                          ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border-subtle)]"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Target Clips Slider + Number Badge */}
+                <div>
+                  <div className="flex items-center justify-between text-[11.5px]">
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {dict.studio.step2.targetClipsLabel}
+                    </span>
+                    <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)]">
+                      {aiTargetClips}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={8}
+                    value={aiTargetClips}
+                    onChange={(e) => setAiTargetClips(Number(e.target.value))}
+                    className="accent-slider mt-2 w-full"
+                  />
+                </div>
+
+                {/* Pace Select */}
+                <div>
+                  <span className="block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    {dict.studio.step2.paceLabel}
+                  </span>
+                  <select
+                    value={aiPace}
+                    onChange={(e) => setAiPace(e.target.value as PaceMode)}
+                    className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  >
+                    <option value="fast">{dict.pace.fast}</option>
+                    <option value="balanced">{dict.pace.balanced}</option>
+                    <option value="story">{dict.pace.story}</option>
+                  </select>
+                </div>
+
+                {project.media.length === 0 && (
+                  <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
+                    {dict.studio.step2.needMediaWarning}
+                  </p>
+                )}
+
+                <button
+                  type="button"
+                  disabled={busyAction === "ai" || isAiRunning || project.media.length === 0}
+                  onClick={() =>
+                    void onGenerateAi({ format: aiFormat, targetClips: aiTargetClips, pace: aiPace })
+                  }
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                >
+                  {isAiRunning ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  {isAiRunning ? dict.studio.step2.generating : dict.studio.step2.generateButton}
+                </button>
+              </div>
+            </aside>
+
+            {/* BOTTOM FLOATING TIMELINE ISLAND (VIDEO 1 Filmstrip + AUDIO 1 Waveform + Crimson Playhead) */}
+            <section
+              className={`wb-tracks studio-island flex flex-col overflow-hidden ${
+                layoutMode === "timeline" ? "" : "max-h-[192px]"
+              }`}
+            >
+              {/* Ruler & Header */}
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-1.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step2.tracksTitle}
+                  </span>
+                  <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                    {segmentsDraft.length}
+                  </span>
+                </div>
+                <div className="hidden flex-1 items-center justify-between px-6 font-mono text-[10px] tabular-nums text-[var(--text-muted)] md:flex">
+                  <span>00:00</span>
+                  <span>{formatTimecode(duration * 0.25)}</span>
+                  <span>{formatTimecode(duration * 0.5)}</span>
+                  <span>{formatTimecode(duration * 0.75)}</span>
+                  <span>{formatTimecode(duration)}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={project.media.length === 0}
+                  onClick={addSegment}
+                  className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+                >
+                  <Plus className="h-3 w-3" />
+                  {dict.studio.step2.addSegment}
+                </button>
+              </div>
+
+              {/* Track Lanes */}
+              <div className="relative flex flex-1 min-h-0 flex-col gap-2 overflow-hidden px-3.5 py-2.5">
+                {/* Lane 1: VIDEO 1 Filmstrip Track */}
+                <div className="flex items-stretch gap-2.5 min-h-[76px]">
+                  <div className="flex w-[66px] shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
+                    VIDEO 1
+                  </div>
+
+                  {segmentsDraft.length === 0 ? (
+                    <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)]">
+                      {dict.studio.step2.emptySegments}
+                    </div>
+                  ) : (
+                    <div className="flex flex-1 items-stretch gap-2 overflow-x-auto pb-0.5">
+                      {segmentsDraft.map((seg, idx) => {
+                        const active = selectedSegmentId === seg.id;
+                        const segMedia = project.media.find((m) => m.id === seg.mediaId);
+                        const thumbUrl = segMedia?.hasThumbnail
+                          ? getMediaThumbUrl(project.id, segMedia.id)
+                          : "";
+                        const isHighHook = seg.hookScore >= 90;
+
+                        return (
+                          <div
+                            key={seg.id}
+                            onClick={() => {
+                              setSelectedSegmentId(seg.id);
+                              setSelectedMediaId(seg.mediaId);
+                            }}
+                            style={
+                              thumbUrl
+                                ? {
+                                    backgroundImage: `linear-gradient(to bottom, rgba(10,11,16,0.55), rgba(10,11,16,0.82)), url(${thumbUrl})`,
+                                    backgroundSize: "auto 100%",
+                                    backgroundRepeat: "repeat-x"
+                                  }
+                                : undefined
+                            }
+                            className={`poster-fallback relative flex w-[224px] shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-lg border p-2 transition-all ${
+                              active
+                                ? "border-[var(--accent)] shadow-[0_0_0_1px_var(--accent),0_0_18px_-6px_rgba(244,63,94,0.65)]"
+                                : seg.included
+                                  ? "border-white/15 hover:border-white/30"
+                                  : "border-white/10 opacity-45"
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="truncate text-[11px] font-semibold text-white drop-shadow">
+                                {seg.label}
+                              </span>
+                              <span
+                                className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[9.5px] font-bold tabular-nums shadow ${
+                                  isHighHook
+                                    ? "bg-emerald-500 text-black"
+                                    : "bg-[var(--accent)] text-white"
+                                }`}
+                              >
+                                {seg.hookScore}
+                              </span>
+                            </div>
+
+                            <div
+                              className="flex items-center justify-between gap-1"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="flex items-center gap-1 font-mono text-[10px] tabular-nums">
+                                <input
+                                  type="number"
+                                  step={0.5}
+                                  min={0}
+                                  value={seg.startSec}
+                                  onChange={(e) =>
+                                    updateSegment(seg.id, { startSec: Math.max(0, Number(e.target.value)) })
+                                  }
+                                  className="w-12 rounded border border-white/15 bg-black/65 px-1 py-0.5 text-[10px] text-white backdrop-blur-sm"
+                                  title={dict.studio.step2.start}
+                                />
+                                <span className="text-white/50">–</span>
+                                <input
+                                  type="number"
+                                  step={0.5}
+                                  min={0.5}
+                                  value={seg.endSec}
+                                  onChange={(e) =>
+                                    updateSegment(seg.id, { endSec: Math.max(seg.startSec + 0.5, Number(e.target.value)) })
+                                  }
+                                  className="w-12 rounded border border-white/15 bg-black/65 px-1 py-0.5 text-[10px] text-white backdrop-blur-sm"
+                                  title={dict.studio.step2.end}
+                                />
+                              </div>
+
+                              <div className="flex items-center gap-0.5 rounded bg-black/55 p-0.5 backdrop-blur-sm">
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() => moveSegment(idx, -1)}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-white/15 disabled:opacity-30"
+                                  title={dict.studio.step2.moveLeft}
+                                >
+                                  <ChevronLeft className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === segmentsDraft.length - 1}
+                                  onClick={() => moveSegment(idx, 1)}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-white/15 disabled:opacity-30"
+                                  title={dict.studio.step2.moveRight}
+                                >
+                                  <ChevronRight className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => updateSegment(seg.id, { included: !seg.included })}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-white/15"
+                                  title={seg.included ? dict.studio.step2.included : dict.studio.step2.excluded}
+                                >
+                                  {seg.included ? <Eye className="h-3 w-3 text-emerald-400" /> : <EyeOff className="h-3 w-3 text-amber-400" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeSegment(seg.id)}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-red-500/40 hover:text-white"
+                                  title={dict.studio.step2.deleteSegment}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Lane 2: AUDIO 1 Dual-Tone Waveform + Crimson Playhead */}
+                <div className="flex items-stretch gap-2.5 h-8 shrink-0">
+                  <div className="flex w-[66px] shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
+                    AUDIO 1
+                  </div>
+                  <div
+                    className="timeline-wave relative flex-1 cursor-pointer overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85"
+                    onClick={(e) => {
+                      if (duration <= 0) return;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pct = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+                      handleSeek(pct * duration);
+                    }}
+                  >
+                    <div
+                      className="pointer-events-none absolute bottom-0 top-0 w-[2px] bg-[var(--accent)] shadow-[0_0_10px_2px_rgba(244,63,94,0.65)]"
+                      style={{ left: `${playheadPct}%` }}
+                    >
+                      <span className="absolute -top-0.5 left-1/2 -translate-x-1/2 rounded-b bg-[var(--accent)] px-1 font-mono text-[8.5px] font-bold tabular-nums text-white shadow">
+                        {formatTimecode(currentTime)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </motion.div>
+        )}
+
+        {/* ─────────────────────── STEP 3: BAŞLIK & KAPAK (2-Column Islands) ─────────────────────── */}
+        {step === 3 && (
+          <motion.div
+            key="step-3"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.16 }}
+            className="package-split flex-1 min-h-0"
+          >
+            {/* Left Island: AI Metadata + Playlists + Thumbnail Generator */}
+            <div className="studio-island flex flex-col overflow-hidden p-5">
+              <div className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+                <div className="min-w-0">
+                  <h2 className="text-[15.5px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step3.title}
+                  </h2>
+                  <p className="text-[12px] text-[var(--text-secondary)]">
+                    {dict.studio.step3.subtitle}
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isPackageAiRunning}
+                    onClick={() => void onGeneratePackagePart({ target: "all" })}
+                    className="flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-55"
+                  >
+                    {isPackageAiRunning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {isPackageAiRunning
+                      ? dict.studio.step3.regenerating
+                      : dict.studio.step3.regenerateAll}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!pkgDirty}
+                    onClick={() => void handleSavePackage()}
+                    className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--border-strong)] disabled:opacity-45"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {dict.studio.step3.savePackage}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-1 flex-col gap-4 overflow-y-auto pr-1">
+                {/* Video Title + Inline AI Button + Title Options */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <label className="text-[12px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.videoTitle}
+                      </label>
+                      <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-muted)]">
+                        {pkgDraft.title.length}/100
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isPackageAiRunning}
+                      onClick={() => void onGeneratePackagePart({ target: "titles" })}
+                      className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                    >
+                      {busyAction === "package-titles" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                      )}
+                      {dict.studio.step3.aiTitlesButton}
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={pkgDraft.title}
+                    onChange={(e) => {
+                      setPkgDraft((p) => ({ ...p, title: e.target.value }));
+                      setPkgDirty(true);
+                    }}
+                    placeholder={dict.studio.step3.videoTitlePlaceholder}
+                    className={`w-full rounded-xl border bg-[var(--bg-elevated)]/60 px-3.5 py-2.5 text-[13px] focus:outline-none ${
+                      titleHasAngleBracket
+                        ? "border-amber-500/70 focus:border-amber-500"
+                        : "border-[var(--border-subtle)] focus:border-[var(--accent)]"
+                    }`}
+                  />
+                  {titleHasAngleBracket && (
+                    <p className="flex items-center gap-1.5 text-[11px] font-medium text-amber-500">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      {dict.studio.step3.angleBracketWarning}
+                    </p>
+                  )}
+
+                  {/* Clickable AI Title Options (swap with previous main title) */}
+                  {(pkgDraft.titleOptions ?? []).length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+                        <span className="font-semibold text-[var(--text-secondary)]">
+                          {dict.studio.step3.titleOptionsLabel}
+                        </span>
+                        <span>{dict.studio.step3.titleOptionsHint}</span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {pkgDraft.titleOptions.map((option, idx) => {
+                          const selected = pkgDraft.title.trim() === option.trim();
+                          return (
+                            <button
+                              key={`${idx}-${option}`}
+                              type="button"
+                              onClick={() => {
+                                setPkgDraft((p) => {
+                                  const prevMain = p.title.trim();
+                                  const nextOptions = [...(p.titleOptions ?? [])];
+                                  if (prevMain && prevMain !== option.trim()) {
+                                    nextOptions[idx] = prevMain;
+                                  }
+                                  return { ...p, title: option, titleOptions: nextOptions };
+                                });
+                                setPkgDirty(true);
+                              }}
+                              className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-left text-[12px] leading-snug transition-all ${
+                                selected
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)] shadow-[0_0_0_1px_var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              <span className="line-clamp-2 font-medium">{option}</span>
+                              {selected && (
+                                <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Description + UTF-8 Byte Counter + Inline AI Button */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <label className="text-[12px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.description}
+                      </label>
+                      <span
+                        className={`font-mono text-[10.5px] tabular-nums ${
+                          descBytes > 5000 ? "font-semibold text-amber-500" : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {descBytes} / 5000 {dict.studio.step3.byteUnit}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isPackageAiRunning}
+                      onClick={() => void onGeneratePackagePart({ target: "description" })}
+                      className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                    >
+                      {busyAction === "package-description" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3 text-[var(--accent)]" />
+                      )}
+                      {dict.studio.step3.aiDescButton}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={4}
+                    value={pkgDraft.description}
+                    onChange={(e) => {
+                      setPkgDraft((p) => ({ ...p, description: e.target.value }));
+                      setPkgDirty(true);
+                    }}
+                    placeholder={dict.studio.step3.descriptionPlaceholder}
+                    className={`w-full rounded-xl border bg-[var(--bg-elevated)]/60 px-3.5 py-2.5 text-[12.5px] focus:outline-none ${
+                      descHasAngleBracket || descBytes > 5000
+                        ? "border-amber-500/70 focus:border-amber-500"
+                        : "border-[var(--border-subtle)] focus:border-[var(--accent)]"
+                    }`}
+                  />
+                  {descHasAngleBracket && (
+                    <p className="flex items-center gap-1.5 text-[11px] font-medium text-amber-500">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      {dict.studio.step3.angleBracketWarning}
+                    </p>
+                  )}
+                  {descBytes > 5000 && (
+                    <p className="text-[11px] font-medium text-amber-500">
+                      {dict.studio.step3.descOverLimit}
+                    </p>
+                  )}
+                </div>
+
+                {/* Pinned Comment + 1-click Copy */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                      <MessageSquareText className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      {dict.studio.step3.pinnedComment}
+                    </label>
+                    <button
+                      type="button"
+                      disabled={!(pkgDraft.pinnedComment ?? "").trim()}
+                      onClick={() => void handleCopyText(pkgDraft.pinnedComment ?? "")}
+                      className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {dict.studio.step3.copy}
+                    </button>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={pkgDraft.pinnedComment ?? ""}
+                    onChange={(e) => {
+                      setPkgDraft((p) => ({ ...p, pinnedComment: e.target.value }));
+                      setPkgDirty(true);
+                    }}
+                    placeholder={dict.studio.step3.pinnedCommentPlaceholder}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                </div>
+
+                {/* Tags + UTF-8 Byte Counter + Clean Tags Button */}
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <label className="block text-[12px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.tags}
+                      </label>
+                      <span
+                        className={`font-mono text-[10.5px] tabular-nums ${
+                          tagsBytes > 500 ? "font-semibold text-amber-500" : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {tagsBytes} / 500 {dict.studio.step3.byteUnit}
+                      </span>
+                    </div>
+                    {pkgDraft.tags.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleCleanTags}
+                        className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        <Sparkles className="h-3 w-3 text-[var(--accent)]" />
+                        {dict.studio.step3.cleanTags}
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex gap-2">
+                    <input
+                      type="text"
+                      value={tagInput}
+                      onChange={(e) => setTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addTag();
+                        }
+                      }}
+                      placeholder={dict.studio.step3.tagsPlaceholder}
+                      className="flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={addTag}
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-1.5 text-[12px] font-medium hover:border-[var(--accent)]"
+                    >
+                      {dict.studio.step3.addTag}
+                    </button>
+                  </div>
+                  {tagsBytes > 500 && (
+                    <p className="mt-1 text-[11px] font-medium text-amber-500">
+                      {dict.studio.step3.tagsOverLimit}
+                    </p>
+                  )}
+                  {pkgDraft.tags.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {pkgDraft.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="inline-flex items-center gap-1 rounded-full border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]"
+                        >
+                          #{tag}
+                          <button type="button" onClick={() => removeTag(tag)} className="opacity-70 hover:opacity-100">
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* YouTube Compliance & Metadata Grid */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 space-y-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.category}
+                      </label>
+                      <select
+                        value={pkgDraft.categoryId || "22"}
+                        onChange={(e) => {
+                          setPkgDraft((p) => ({ ...p, categoryId: e.target.value }));
+                          setPkgDirty(true);
+                        }}
+                        className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      >
+                        {YOUTUBE_CATEGORIES.map((cat) => (
+                          <option key={cat.id} value={cat.id}>
+                            {language === "tr" ? cat.tr : cat.en}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.defaultLanguage}
+                      </label>
+                      <select
+                        value={pkgDraft.defaultLanguage || "tr"}
+                        onChange={(e) => {
+                          setPkgDraft((p) => ({ ...p, defaultLanguage: e.target.value }));
+                          setPkgDirty(true);
+                        }}
+                        className="mt-1 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                      >
+                        {VIDEO_LANGUAGES.map((lang) => (
+                          <option key={lang.code} value={lang.code}>
+                            {lang.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pkgDraft.madeForKids)}
+                        onChange={(e) => {
+                          setPkgDraft((p) => ({ ...p, madeForKids: e.target.checked }));
+                          setPkgDirty(true);
+                        }}
+                        className="accent-check mt-0.5 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                          {dict.studio.step3.madeForKids}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">
+                          {dict.studio.step3.madeForKidsHint}
+                        </div>
+                      </div>
+                    </label>
+                    <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(pkgDraft.containsSyntheticMedia)}
+                        onChange={(e) => {
+                          setPkgDraft((p) => ({ ...p, containsSyntheticMedia: e.target.checked }));
+                          setPkgDirty(true);
+                        }}
+                        className="accent-check mt-0.5 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                          {dict.studio.step3.containsSyntheticMedia}
+                        </div>
+                        <div className="text-[10.5px] text-[var(--text-muted)]">
+                          {dict.studio.step3.containsSyntheticMediaHint}
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+
+                {/* Related Video / Episode Linking */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                      <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {dict.studio.step3.relatedVideo}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!pkgDraft.relatedVideoTitle.trim()}
+                      onClick={() => void handleCopyText(pkgDraft.relatedVideoTitle)}
+                      className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-40"
+                    >
+                      <Copy className="h-3 w-3" />
+                      {dict.studio.step3.relatedVideoCopyTitle}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <select
+                      value={
+                        siblingProjects.some((sp) => sp.id === pkgDraft.relatedVideoId)
+                          ? (pkgDraft.relatedVideoId ?? "")
+                          : ""
+                      }
+                      onChange={(e) => {
+                        const selectedId = e.target.value;
+                        const found = siblingProjects.find((sp) => sp.id === selectedId);
+                        setPkgDraft((p) => ({
+                          ...p,
+                          relatedVideoId: selectedId || null,
+                          relatedVideoTitle: found ? found.title : p.relatedVideoTitle
+                        }));
+                        setPkgDirty(true);
+                      }}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value="">{dict.studio.step3.relatedVideoNone}</option>
+                      {siblingProjects.map((sp) => (
+                        <option key={sp.id} value={sp.id}>
+                          {sp.title}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={pkgDraft.relatedVideoId ?? ""}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const found = siblingProjects.find((sp) => sp.id === val);
+                        setPkgDraft((p) => ({
+                          ...p,
+                          relatedVideoId: val.trim() ? val : null,
+                          ...(found ? { relatedVideoTitle: found.title } : {})
+                        }));
+                        setPkgDirty(true);
+                      }}
+                      placeholder={dict.studio.step3.relatedVideoCustomId}
+                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Shorts Toggle & Privacy + Optional Schedule */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3">
+                    <input
+                      type="checkbox"
+                      checked={pkgDraft.isShorts}
+                      onChange={(e) => {
+                        setPkgDraft((p) => ({ ...p, isShorts: e.target.checked }));
+                        setPkgDirty(true);
+                      }}
+                      className="accent-check mt-0.5"
+                    />
+                    <div>
+                      <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step3.shortsToggle}
+                      </div>
+                      <div className="text-[11px] text-[var(--text-muted)]">
+                        {dict.studio.step3.shortsHint}
+                      </div>
+                    </div>
+                  </label>
+
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step3.privacy}
+                    </label>
+                    <select
+                      value={pkgDraft.privacyStatus}
+                      onChange={(e) => {
+                        setPkgDraft((p) => ({ ...p, privacyStatus: e.target.value as PrivacyStatus }));
+                        setPkgDirty(true);
+                      }}
+                      className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
+                    >
+                      <option value="private">{dict.studio.step3.privacyPrivate}</option>
+                      <option value="unlisted">{dict.studio.step3.privacyUnlisted}</option>
+                      <option value="public">{dict.studio.step3.privacyPublic}</option>
+                      <option value="scheduled">{dict.studio.step3.privacyScheduled}</option>
+                    </select>
+                  </div>
+                </div>
+
+                {pkgDraft.privacyStatus === "scheduled" && (
+                  <div>
+                    <label className="block text-[12px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step3.scheduleAt}
+                    </label>
+                    <input
+                      type="datetime-local"
+                      value={pkgDraft.publishAt ? pkgDraft.publishAt.slice(0, 16) : ""}
+                      onChange={(e) => {
+                        setPkgDraft((p) => ({
+                          ...p,
+                          publishAt: e.target.value ? new Date(e.target.value).toISOString() : null
+                        }));
+                        setPkgDirty(true);
+                      }}
+                      className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                {/* YouTube Playlists Checklist */}
+                <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                      <ListVideo className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {dict.studio.step3.playlistsTitle}
+                    </span>
+                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                      {selectedPlaylistIds.length} / 10 {dict.studio.step3.playlistsSelected}
+                    </span>
+                  </div>
+
+                  {!activeChannel ? (
+                    <p className="text-[11.5px] text-[var(--text-muted)]">
+                      {dict.studio.step3.playlistsNoChannel}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                        <input
+                          type="text"
+                          value={playlistSearch}
+                          onChange={(e) => setPlaylistSearch(e.target.value)}
+                          placeholder={dict.studio.step3.playlistsSearchPlaceholder}
+                          className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-3 text-[12px] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                      </div>
+
+                      {playlistsLoading ? (
+                        <div className="flex items-center gap-2 py-2 text-[11.5px] text-[var(--text-muted)]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                          {dict.studio.step3.playlistsLoading}
+                        </div>
+                      ) : filteredPlaylists.length === 0 ? (
+                        <p className="py-1 text-[11.5px] text-[var(--text-muted)]">
+                          {dict.studio.step3.playlistsEmpty}
+                        </p>
+                      ) : (
+                        <div className="grid max-h-[144px] grid-cols-1 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-2">
+                          {filteredPlaylists.map((pl) => {
+                            const checked = selectedPlaylistIds.includes(pl.id);
+                            const disabled = !checked && selectedPlaylistIds.length >= 10;
+                            return (
+                              <label
+                                key={pl.id}
+                                className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-[12px] transition-colors ${
+                                  disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
+                                } ${
+                                  checked
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                                }`}
+                              >
+                                <span className="flex min-w-0 items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={disabled}
+                                    onChange={() => togglePlaylistSelection(pl.id)}
+                                    className="accent-check shrink-0"
+                                  />
+                                  <span className="truncate font-medium">{pl.title}</span>
+                                </span>
+                                <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)]">
+                                  {privacyShortLabel(pl.privacy)}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {selectedPlaylistIds.length >= 10 && (
+                        <p className="text-[10.5px] text-amber-500">
+                          {dict.studio.step3.playlistsMaxHint}
+                        </p>
+                      )}
+
+                      {/* Inline + Yeni Liste */}
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                        <input
+                          type="text"
+                          value={newPlaylistTitle}
+                          onChange={(e) => setNewPlaylistTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void handleAddPlaylist();
+                            }
+                          }}
+                          placeholder={dict.studio.step3.newPlaylistPlaceholder}
+                          className="min-w-[140px] flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                        <select
+                          value={newPlaylistPrivacy}
+                          onChange={(e) =>
+                            setNewPlaylistPrivacy(e.target.value as "public" | "unlisted" | "private")
+                          }
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1.5 text-[11.5px] focus:border-[var(--accent)] focus:outline-none"
+                        >
+                          <option value="public">{dict.studio.step3.privacyPublic}</option>
+                          <option value="unlisted">{dict.studio.step3.privacyUnlisted}</option>
+                          <option value="private">{dict.studio.step3.privacyPrivate}</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={!newPlaylistTitle.trim() || creatingPlaylist}
+                          onClick={() => void handleAddPlaylist()}
+                          className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-45"
+                        >
+                          {creatingPlaylist ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Plus className="h-3 w-3" />
+                          )}
+                          {dict.studio.step3.addPlaylist}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {/* AI Thumbnail Generator & Visual Picker Grid */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                      <ImagePlus className="h-3.5 w-3.5 text-[var(--accent)]" />
+                      {dict.studio.step3.thumbnailTitle}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      value={pkgDraft.thumbnailBrief ?? ""}
+                      onChange={(e) => {
+                        setPkgDraft((p) => ({ ...p, thumbnailBrief: e.target.value }));
+                        setPkgDirty(true);
+                      }}
+                      placeholder={dict.studio.step3.thumbnailBriefPlaceholder}
+                      className="min-w-[180px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-[12px] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={isPackageAiRunning}
+                      onClick={() =>
+                        void onGeneratePackagePart({
+                          target: "thumbnails",
+                          ...((pkgDraft.thumbnailBrief ?? "").trim()
+                            ? { brief: pkgDraft.thumbnailBrief.trim() }
+                            : {})
+                        })
+                      }
+                      className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                    >
+                      {busyAction === "package-thumbnails" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-3.5 w-3.5" />
+                      )}
+                      {dict.studio.step3.aiThumbnailButton}
+                    </button>
+
+                    <input
+                      ref={customThumbInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (file) void handleCustomThumbnailUpload(file);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={thumbBusy !== null}
+                      onClick={() => customThumbInputRef.current?.click()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                    >
+                      {thumbBusy === "upload" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="h-3.5 w-3.5" />
+                      )}
+                      {dict.studio.step3.uploadThumbnail}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={thumbBusy !== null || !activeMedia}
+                      onClick={() => void handleCapturePlayerFrame()}
+                      className="flex shrink-0 items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                    >
+                      {thumbBusy === "capture" ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Camera className="h-3.5 w-3.5" />
+                      )}
+                      {dict.studio.step3.captureFrame}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
+                    {/* Extracted video frames */}
+                    {project.media.slice(0, 3).map((m, idx) => {
+                      const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
+                      const isActive = thumbUrl
+                        ? pkgDraft.thumbnailDataUrl === thumbUrl
+                        : idx === 0 && !pkgDraft.thumbnailDataUrl && (pkgDraft.thumbnailOptions ?? []).length === 0;
+                      return (
+                        <button
+                          key={`frame-${m.id}`}
+                          type="button"
+                          onClick={() => {
+                            if (thumbUrl) {
+                              setPkgDraft((p) => ({ ...p, thumbnailDataUrl: thumbUrl }));
+                              setPkgDirty(true);
+                            }
+                          }}
+                          className={`poster-fallback relative aspect-video overflow-hidden rounded-xl border-2 text-left transition-all ${
+                            isActive
+                              ? "border-[var(--accent)] shadow-[0_0_16px_-4px_rgba(244,63,94,0.6)]"
+                              : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          {thumbUrl ? (
+                            <img src={thumbUrl} alt="" className="h-full w-full object-cover" loading="lazy" />
+                          ) : (
+                            <div className="flex h-full w-full items-center justify-center">
+                              <Film className="h-5 w-5 text-white/30" />
+                            </div>
+                          )}
+                          <span className="absolute bottom-1 left-1 rounded bg-black/75 px-1.5 py-0.5 text-[9.5px] font-medium text-white backdrop-blur-sm">
+                            {dict.studio.step3.frameLabel} {idx + 1}
+                          </span>
+                          {isActive && (
+                            <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow">
+                              <Check className="h-3 w-3" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {/* AI generated thumbnail options */}
+                    {(pkgDraft.thumbnailOptions ?? []).map((opt) => {
+                      const isActive = pkgDraft.thumbnailDataUrl === opt.dataUrl;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setPkgDraft((p) => ({ ...p, thumbnailDataUrl: opt.dataUrl }));
+                            setPkgDirty(true);
+                          }}
+                          className={`poster-fallback relative aspect-video overflow-hidden rounded-xl border-2 bg-[#09090B] text-left transition-all ${
+                            isActive
+                              ? "border-[var(--accent)] shadow-[0_0_16px_-4px_rgba(244,63,94,0.6)]"
+                              : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <img
+                            src={opt.dataUrl}
+                            alt={opt.label}
+                            className={`h-full w-full ${pkgDraft.isShorts ? "object-contain" : "object-cover"}`}
+                          />
+                          <span className="absolute bottom-1 left-1 max-w-[85%] truncate rounded bg-black/75 px-1.5 py-0.5 text-[9.5px] font-semibold text-white backdrop-blur-sm">
+                            {opt.style || opt.label}
+                          </span>
+                          {isActive && (
+                            <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow">
+                              <Check className="h-3 w-3" />
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Island: Live YouTube Preview + Playlists Summary + Ready Badge + Glowing CTA */}
+            <div className="studio-island flex flex-col justify-between gap-4 overflow-y-auto p-5">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step3.previewTitle}
+                  </span>
+                  <span className="rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 text-[10.5px] font-semibold text-[var(--accent)]">
+                    {pkgDraft.isShorts ? "9:16 Shorts" : "16:9"}
+                  </span>
+                </div>
+                <div
+                  className={`stage-cinema mx-auto flex items-center justify-center overflow-hidden rounded-xl border border-white/10 shadow-xl ${
+                    pkgDraft.isShorts ? "aspect-[9/16] max-h-[260px]" : "aspect-video w-full max-h-[220px]"
+                  }`}
+                >
+                  {pkgDraft.thumbnailDataUrl ? (
+                    <img src={pkgDraft.thumbnailDataUrl} alt="" className="h-full w-full object-cover" />
+                  ) : project.media[0]?.hasThumbnail ? (
+                    <img
+                      src={getMediaThumbUrl(project.id, project.media[0].id)}
+                      alt=""
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <Youtube className="h-11 w-11 text-[var(--accent)]/80" />
+                  )}
+                </div>
+                <div className="flex items-start gap-3">
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-[var(--accent-soft)] text-[12px] font-bold text-[var(--accent)]">
+                    {activeChannel?.avatarUrl ? (
+                      <img src={activeChannel.avatarUrl} alt="" className="h-full w-full object-cover" />
+                    ) : (
+                      activeChannel?.title?.slice(0, 2).toUpperCase() || "YT"
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="line-clamp-2 text-[14.5px] font-semibold text-[var(--text-primary)]">
+                      {pkgDraft.title || project.title}
+                    </h3>
+                    <p className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                      {activeChannel?.title ?? dict.studio.step3.previewChannelFallback} • {dict.studio.step3.previewJustNow}
+                    </p>
+                  </div>
+                </div>
+                {pkgDraft.description && (
+                  <p className="line-clamp-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 text-[11.5px] text-[var(--text-secondary)]">
+                    {pkgDraft.description}
+                  </p>
+                )}
+
+                {selectedPlaylistIds.length > 0 && (
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 p-3">
+                    <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+                      <span className="flex items-center gap-1">
+                        <ListVideo className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        {dict.studio.step3.playlistsTitle}
+                      </span>
+                      <span className="font-mono tabular-nums text-[var(--text-muted)]">
+                        {selectedPlaylistIds.length}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(selectedPlaylists.length > 0 ? selectedPlaylists : selectedPlaylistIds.map((id) => ({ id, title: id }))).map((pl) => (
+                        <span
+                          key={pl.id}
+                          className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)]"
+                        >
+                          {pl.title}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-4">
+                <div className="flex items-center justify-center">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-3 py-1 text-[11.5px] font-semibold text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    {dict.studio.step3.approvalTitle}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={!pkgDirty}
+                  onClick={() => void handleSavePackage()}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-45"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {dict.studio.step3.savePackage}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStepChange(4)}
+                  className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-[13.5px] font-semibold"
+                >
+                  {dict.studio.step3.goPublish}
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+
+        {/* ─────────────────────── STEP 4: YAYINLA ─────────────────────── */}
+        {step === 4 && (
+          <motion.div
+            key="step-4"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.16 }}
+            className="studio-island flex flex-1 min-h-0 flex-col overflow-hidden p-5"
+          >
+            <div className="mb-3 shrink-0 border-b border-[var(--border-subtle)] pb-3">
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                {dict.studio.step4.title}
+              </h2>
+              <p className="text-[12px] text-[var(--text-secondary)]">
+                {dict.studio.step4.subtitle}
+              </p>
+            </div>
+
+            <div className="publish-split flex-1 min-h-0 overflow-hidden">
+              {/* Left: Export Queue */}
+              <div className="flex flex-col gap-3 overflow-y-auto pr-1">
+                <h3 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  {dict.studio.step4.rendersTitle}
+                </h3>
+                {project.exports.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] p-8 text-center">
+                    <Film className="h-7 w-7 text-[var(--text-muted)]" />
+                    <p className="mt-2 text-[12.5px] text-[var(--text-secondary)]">
+                      {dict.studio.step4.noRenders}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onStepChange(2)}
+                      className="mt-3 rounded-lg bg-[var(--accent)] px-3.5 py-1.5 text-[12px] font-semibold text-white"
+                    >
+                      {dict.studio.step4.goRender}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {project.exports.map((exp) => {
+                      const checked = selectedExportIds.includes(exp.id);
+                      return (
+                        <label
+                          key={exp.id}
+                          className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition-colors ${
+                            checked
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 hover:border-[var(--border-strong)]"
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-3">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedExportIds((prev) =>
+                                  prev.includes(exp.id) ? prev.filter((id) => id !== exp.id) : [...prev, exp.id]
+                                )
+                              }
+                              className="accent-check"
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                                {exp.label}
+                              </p>
+                              <p className="text-[11px] tabular-nums text-[var(--text-muted)]">
+                                {exp.aspectRatio} • {formatDuration(exp.durationSec)} • {formatBytes(exp.sizeBytes)}
+                              </p>
+                            </div>
+                          </div>
+                          <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                            {dict.status[exp.status] || exp.status}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Right: Channel Permission + Approval + Publish */}
+              <div className="flex flex-col gap-3 overflow-y-auto pl-0.5">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-4 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Youtube className="h-4.5 w-4.5 text-[var(--accent)]" />
+                    <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step4.channelCardTitle}
+                    </h3>
+                  </div>
+
+                  {activeChannel ? (
+                    <>
+                      <div className="flex items-center justify-between gap-2 text-[13px] font-medium">
+                        <span className="truncate">{activeChannel.title}</span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                            activeChannel.status === "connected"
+                              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                              : "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                          }`}
+                        >
+                          {activeChannel.status === "connected" ? dict.status.connected : dict.status.disconnected}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(
+                          [
+                            ["read", activeChannel.permissions.read],
+                            ["upload", activeChannel.permissions.upload],
+                            ["thumbnails", activeChannel.permissions.thumbnails]
+                          ] as const
+                        ).map(([k, ok]) => (
+                          <span
+                            key={k}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
+                              ok
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)]"
+                            }`}
+                          >
+                            {ok ? <Check className="h-2.5 w-2.5" /> : <XCircle className="h-2.5 w-2.5" />}
+                            {dict.permissions[k]}
+                          </span>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[12px] text-amber-600 dark:text-amber-400">
+                      {dict.studio.step4.noChannelWarning}
+                    </p>
+                  )}
+
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[12px]">
+                    <input
+                      type="checkbox"
+                      checked={approved}
+                      onChange={(e) => setApproved(e.target.checked)}
+                      className="accent-check mt-0.5"
+                    />
+                    <span className="text-[var(--text-secondary)]">{dict.studio.step4.approvalLabel}</span>
+                  </label>
+
+                  <button
+                    type="button"
+                    disabled={
+                      !approved ||
+                      !activeChannel ||
+                      selectedExportIds.length === 0 ||
+                      busyAction === "publish"
+                    }
+                    onClick={() => {
+                      if (!activeChannel) return;
+                      void onPublish({
+                        exportIds: selectedExportIds,
+                        channelId: activeChannel.id,
+                        approved
+                      });
+                    }}
+                    className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+                  >
+                    {busyAction === "publish" ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Youtube className="h-4 w-4" />
+                    )}
+                    {busyAction === "publish" ? dict.studio.step4.publishing : dict.studio.step4.publishButton}
+                  </button>
+                </div>
+
+                {/* Compact Read-Only Pinned Comment + Copy on Step 4 */}
+                {(pkgDraft.pinnedComment ?? "").trim().length > 0 && (
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                        <MessageSquareText className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        {dict.studio.step4.pinnedCommentTitle}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyText(pkgDraft.pinnedComment ?? "")}
+                        className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {dict.studio.step3.copy}
+                      </button>
+                    </div>
+                    <p className="whitespace-pre-wrap rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-[12px] text-[var(--text-secondary)]">
+                      {pkgDraft.pinnedComment}
+                    </p>
+                  </div>
+                )}
+
+                {/* Live queue items for this project */}
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
+                  <h3 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    {dict.studio.step4.receiptsTitle}
+                  </h3>
+                  {jobs.length === 0 ? (
+                    <p className="mt-2 text-[12px] text-[var(--text-muted)]">
+                      {dict.studio.step4.noReceipts}
+                    </p>
+                  ) : (
+                    <div className="mt-2 space-y-1.5">
+                      {jobs.slice(0, 5).map((j) => (
+                        <div
+                          key={j.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px]"
+                        >
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            {j.message || j.error || j.type}
+                          </span>
+                          <span className="shrink-0 tabular-nums text-[var(--text-muted)]">
+                            {formatRelativeDate(j.updatedAt, language)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

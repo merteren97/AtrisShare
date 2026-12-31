@@ -1,198 +1,1257 @@
-const tr = {
-  projectActions: "Proje işlemleri", renameProject: "Yeniden adlandır", editProjectInfo: "Proje bilgilerini düzenle",
-  projectTrash: "Çöp kutusu", trashProject: "Çöp kutusuna taşı", restoreProject: "Geri yükle", activeProjects: "Aktif projeler",
-  projectTrashTitle: "Proje çöp kutusuna taşınsın mı?", projectRestoreTitle: "Proje geri yüklensin mi?",
-  projectTrashHelp: "Kaynak dosyalar, çıktılar ve kurgu geçmişi korunur. Devam eden yerel işler iptal edilir; erişim izinleri ve gelecek zamanlamalar geçersizleşir. Uzaktaki bir platformun kabul ettiği yayın geri alınmaz.",
-  projectRestoreHelp: "Proje, medya ve düzenlemeler yeniden erişilebilir olur. İptal edilen işler ve zamanlamalar yeniden başlatılmaz; yeni işlemleri kendin başlatmalısın.",
-  projectInfoHelp: "Ad ve açıklama bu projeye kaydedilir. Ad en fazla 100, açıklama en fazla 500 karakter olabilir.",
-  projectTrashEmpty: "Çöp kutusu boş", projectTrashDescription: "Silinen projeleri buradan geri yükleyebilirsin. Dosyalar kalıcı olarak kaldırılmaz.",
-  projectSaved: "Proje güncellendi.", projectTrashed: "Proje çöp kutusuna taşındı.", projectRestored: "Proje geri yüklendi.",
-  projectConflict: "Proje başka bir pencerede değişti. Güncel sürümü yükleyip tekrar dene; yazdıkların otomatik olarak üzerine kaydedilmez.",
-  reloadProject: "Güncel sürümü yükle", projectUnavailable: "Proje artık bu listede bulunmuyor. Çalışma alanını yenile.",
-  updatedAt: "Son güncelleme", deletedAt: "Silinme tarihi", createdAt: "Oluşturulma tarihi",
-  localOnly: "Yerel", legacyLocal: "Eski yerel hedef", localAccountNotice: "Yerel video projelerin. Sosyal hesap bağlamadan içe aktar, düzenle ve dışa aktar.",
-  connectAccount: "Hesap bağla", connectedAccounts: "bağlı hesap", appSetup: "Uygulama ayarı", googleSignIn: "Google girişi", confirmChannel: "Kanalı doğrula", chooseChannel: "Bağlanacak kanalı seç", confirmConnection: "Bu kanalı bağla",
-  expectedChannelOptional: "Gelişmiş: belirli bir kanalla sınırla (isteğe bağlı)", connectedChannels: "YouTube kanalların", noConnectedChannels: "Henüz bağlı bir kanal yok. Yukarıdaki adımlarla Google hesabına giriş yap.",
-  youtubeNoChannel: "Bu Google hesabında bir YouTube kanalı bulunamadı. Kanalı olan bir hesap veya Marka Hesabı ile giriş yap.", youtubeTokenFailed: "Google uygulama bilgilerini kabul etmedi. Masaüstü istemci kimliğini ve ona ait istemci sırrını kontrol et.",
-  editorStartTitle: "Video düzenleme çalışma alanın", editorStartHelp: "Bir proje oluştur veya mevcut projeni aç. Videonu içe aktar; kırp, böl, kadrajını ve altyazısını düzenle.",
-  localProjectHelp: "Başlamak için sosyal hesap gerekmez. Kaynak video ve düzenlemelerin bu cihazda saklanır.", startEditing: "Yeni video projesi", recentProjects: "Projelerine devam et", projectTarget: "Projenin çalışma alanı", personalWorkspace: "Kişisel çalışma alanı", projectLocal: "Yerel çalışma alanı · hesap gerektirmez",
-  workflowEdit: "Düzenle", workflowEditHelp: "Kırpma, bölme, kadraj ve altyazı", workflowConnect: "Hesaplarını bağla", workflowConnectHelp: "YouTube, X, LinkedIn ve TikTok", workflowPublish: "Yayınını planla", workflowPublishHelp: "İncele, onayla ve takvimine ekle",
-  social: "Paylaşım", queue: "Kuyruk ve takvim", queueStartHelp: "Bir hesap ve proje seç. İnceleme taslağını zamanla; her tekrar zamanı geldiğinde ayrı onay ister.",
-  connectedAccountNotice: "Sağlayıcı kimliği ve hedef doğrulandı. Bağlantı ayrıntılarını Hesaplar sayfasından yönetebilirsin.",
-  disconnectedAccountNotice: "Projeler ve hafıza korunur. Hesaplar sayfasından bu hedefi yeniden bağla.",
-  studio: "Video editörü", studioLabel: "Üretim alanı", studioTitle: "Video editörü", studioDescription: "Videolarını düzenle, kliplerini hazırla ve yayın akışını yönet.",
-  chooseStudioProject: "Bir proje seç, üretmeye başla", welcomeStudio: "İçeriklerine bir çalışma alanı aç", studioStartHelp: "Her projenin medyası, düzenlemeleri ve yayınları tek bir hesaba bağlı tutulur.", localDescription: "Medyan ve yaratıcı bağlamın bu cihazda saklanır.",
-  workspace: "Çalışma alanı", memory: "Hafıza", accounts: "Hesaplar", settings: "Ayarlar",
-  preview: "Yerel ön izleme", local: "Yerel çalışma alanı", connected: "Yerel API hazır",
-  account: "Çalışma alanı / hesap", project: "Proje", accountScope: "Tüm projeler", noAccount: "Çalışma alanı seçilmedi",
-  addAccount: "Hesap bağla", newProject: "Proje oluştur", newMemory: "Not ekle", open: "Projeyi aç",
-  homeTitle: "Projeler", homeDescription: "Yerel video projelerini ve bağlı hesaplarına ait çalışma alanlarını yönet.",
-  projects: "Projeler", projectsDescription: "Seçili hesaba ait yerel çalışma alanları.", noProjects: "İlk projen burada başlayacak",
-  noProjectsDescription: "Bir proje oluştur; kararlarını ve yaratıcı bağlamını aynı yerde tut.",
-  welcomeTitle: "İlk projeni oluştur", welcomeDescription: "Bir yerel projeyle başla. Hesaplarını yayınlamaya hazır olduğunda bağlayabilirsin.",
-  demoNotice: "Önceki sürümden korunan yerel hedef. Yayın için Hesaplar sayfasından gerçek hesabını bağla.", demo: "Eski yerel hedef", target: "Hedef kimliği",
-  memoryTitle: "İçerik hafızası", memoryDescription: "Marka dili, hedef kitle ve kararlar. Yalnızca seçili hesap ve kapsam gösterilir.",
-  memoryEmpty: "Bu kapsamda henüz not yok", memoryEmptyDescription: "Tekrar kullanacağın bir tercihi veya kararı kaydet. AI önerileri ile onaylı bilgiler ayrı tutulur.",
-  recentMemory: "Bu kapsamın hafızası", viewAll: "Tümünü gör", search: "Hafızada ara…", searchLabel: "Hafıza notlarında ara",
-  allKinds: "Tüm kategoriler", allStates: "Tüm durumlar", noResults: "Aramana uygun not bulunamadı.",
-  brandVoice: "Marka dili", audience: "Hedef kitle", decision: "Karar", editHistory: "Düzenleme geçmişi", publication: "Paylaşım geçmişi",
-  confirmed: "Onaylı", suggested: "Öneri", manual: "Elle eklendi", revision: "Sürüm", source: "Kaynak", saved: "Yerel olarak kaydedildi",
-  edit: "Düzenle", delete: "Sil", cancel: "Vazgeç", save: "Kaydet", saving: "Kaydediliyor…", close: "Kapat",
-  accountTitle: "Hesap bağlantıları", accountDescription: "Platformunu seç, uygulama ayarını tamamla ve güvenli tarayıcı girişiyle hesabını bağla. Tüm bağlantılarını buradan yönet.",
-  selected: "Seçili", selectAccount: "Bu hedefi seç", accountFormDescription: "Yerel test için bir hedef oluştur. Platforma giriş yapılmaz veya API çağrısı gönderilmez.",
-  displayName: "Hedef adı", platform: "Platform", accountPlaceholder: "Örn. Atris Studio", name: "Proje adı", projectPlaceholder: "Örn. Yeni seri lansmanı",
-  description: "Açıklama", projectFormDescription: "Bu proje seçili hesaba ait olacak. Diğer hesapların projeleriyle karışmaz.",
-  noteText: "Not", notePlaceholder: "Örn. Videolarda kısa, doğrudan ve samimi bir dil kullan.", category: "Kategori", state: "Bilgi durumu",
-  noteHelp: "Tanımlanabilen kimlik bilgileri maskelenir. Parola ve tokenları hafızaya yazma.",
-  memoryFormDescription: "Not, şu an seçili hesap ve kapsama kaydedilir. Kaynak ve tarih otomatik tutulur.",
-  deleteTitle: "Bu not silinsin mi?", deleteDescription: "Not hafızadan kaldırılır. İçerik saklanmadan yalnızca silme işlemi denetim kaydına eklenir.",
-  settingsTitle: "Uygulama ayarları", settingsDescription: "Görünüm, masaüstü davranışı ve yerel verilerin.", storageHelp: "Bu cihazdaki çalışma alanının depolama ve güvenlik bilgileri.",
-  appearance: "Görünüm", appearanceHelp: "Çalışma alanının temasını ve uygulama dilini seçin. Tercihleriniz otomatik kaydedilir.", theme: "Tema", dark: "Koyu", light: "Açık", language: "Dil", storage: "Veri ve oturum",
-  dataDirectory: "Veri klasörü", database: "Veritabanı", vault: "Kimlik kasası", vaultReady: "Windows DPAPI • doğrulandı",
-  vaultUnavailable: "Kullanılamıyor", vaultDescription: "Sosyal hesap kimlik bilgileri Windows DPAPI ile şifrelenir.",
-  session: "API oturumu", sessionDescription: "Her başlatmada yenilenen anahtar; yalnızca bellekte.", audit: "Bu kapsamın işlem geçmişi",
-  noAudit: "Bu kapsamda henüz işlem yok.", auditDescription: "Son 50 işlem. Not içeriği ve kimlik bilgileri denetim kaydına yazılmaz.",
-  accountCreated: "Çalışma alanı oluşturuldu.", projectCreated: "Proje oluşturuldu.", noteSaved: "Not kaydedildi.", noteDeleted: "Not silindi.",
-  loading: "Yerel çalışma alanı açılıyor…", retry: "Yeniden dene", connectionError: "Yerel API’ye ulaşılamadı. Uygulamayı yeniden aç veya bağlantıyı tekrar dene.",
-  invalidInput: "Alanları kontrol et. İsim en fazla 100, not en fazla 4000 karakter olabilir.",
-  revisionConflict: "Bu not başka bir işlemde değişmiş. Listeyi yenileyip tekrar düzenle.",
-  missingContext: "Hesap veya proje kapsamı bulunamadı. Çalışma alanını yenile.", operationFailed: "İşlem tamamlanamadı. Tekrar dene.",
-   scopeDescription: "Bu seçim tüm işlemlerin hesap ve proje kapsamını belirler.", records: "not", activity: "Son işlem",
-  connectYouTube: "YouTube kanalını bağla", youtubeDescription: "Google hesabına tarayıcıda giriş yap. Bulunan kanalını uygulamada seçip doğrulayarak bağlantıyı tamamla.",
-  youtubeSetupLoading: "YouTube yapılandırması okunuyor…", youtubeNotConfigured: "Google Desktop OAuth istemcisi yapılandırılmamış",
-   youtubeSetupHelp: "Google Cloud’da YouTube Data API v3’ü etkinleştirip Desktop app istemcisi oluştur. Yukarıdaki uygulama ayarlarına istemci bilgilerini gir; şifreli olarak kaydedilir ve hemen etkinleşir. Gelişmiş ortam yapılandırması: docs/YOUTUBE.md.",
-  youtubeVaultRequired: "Bağlantı için çalışan Windows DPAPI kasası gerekir. Kimlik bilgileri düz metne kaydedilmez.",
-  expectedChannel: "Beklenen YouTube kanal kimliği", expectedChannelHelp: "YouTube Studio / Ayarlar / Kanal / Gelişmiş ayarlar bölümündeki UC ile başlayan 24 karakterlik kimlik. Kanal adı veya @kullanıcıadı değil.",
-   youtubeScopeHelp: "İstenen izinler: OpenID kimliği, kanal okuma ve video yükleme. Her video için hedefi ve içeriği ayrıca inceleyip onaylarsın.",
-  continueGoogle: "Google ile devam et", reconnectYouTube: "Yeniden bağla", openBrowser: "Tarayıcıyı aç",
-  socialConnected: "Bağlı", socialDisconnected: "Bağlantı kesildi", socialReauth: "Yeniden giriş gerekli",
-  youtubeConnected: "Kanal doğrulandı ve bağlandı.", youtubeVerifying: "Google kimliği ve kanal doğrulanıyor…", youtubeAwaiting: "Google izni bekleniyor…",
-  youtubeCancelled: "Bağlantı isteği iptal edildi.", youtubeFailed: "Bağlantı tamamlanamadı.", youtubeBrowserHelp: "Tarayıcıda izni tamamla, ardından buraya dön. İstek 10 dakika geçerlidir.",
-  youtubeBrowserFailed: "Sistem tarayıcısı açılamadı. Tarayıcıyı aç düğmesiyle tekrar dene.",
-   youtubeAccountNotice: "Google kimliği ve kanal API üzerinden doğrulandı. Yayınlar yalnızca içeriğe ve bu hedefe bağlı onayınla başlar.",
-  youtubeDisconnectedNotice: "Yerel projeler ve hafıza korunur. Bu hedefi kullanmak için bağlantıyı yeniden doğrula.",
-  verifiedIdentity: "Kimlik ve verilen izinler", verifyConnection: "Bağlantıyı doğrula", youtubeVerified: "Token yenilendi; kimlik ve kanal tekrar doğrulandı.",
-  disconnectYouTube: "Bağlantıyı kes", disconnectDescription: "Bu hedefin yerel kimlik bilgilerini kaldır. Projeler ve hafıza silinmez.",
-  revokeGoogle: "Google erişim iznini de iptal et", revokeGoogleHelp: "Google iptali, aynı Google Cloud projesine verilen diğer kanal/istemci izinlerini de etkileyebilir. İşlem başarısızsa hedef engellenir ve iptal yeniden denenebilir.",
-  youtubeDisconnectDone: "Bağlantı kesildi; yerel kimlik bilgileri kaldırıldı.", youtubeMissingScope: "Gerekli izinlerin tamamı verilmedi. Yeniden bağlanıp kanal okuma ve video yükleme izinlerini kontrol et.",
-  youtubeChannelMismatch: "Google’ın döndürdüğü kanal beklenen hedefle eşleşmiyor. Doğru kanal/Marka Hesabı ile yeniden bağlan.",
-  youtubeIdentityMismatch: "Google kimliği bu hesabın kayıtlı kimliğiyle eşleşmiyor. Hesap bağlamı değiştirilmedi.",
-  youtubeReauthHelp: "İzin veya kimlik bilgisi geçersiz. Bu hedefi yeniden bağla.", youtubeConsentDenied: "Google erişim izni verilmedi. İstersen yeniden başlat.",
-  youtubeExpired: "Bağlantı isteğinin süresi doldu veya uygulama yeniden başlatıldı. Yeni bir istek başlat.",
-  youtubeRefreshMissing: "Google kalıcı yenileme izni döndürmedi. Yeni bir bağlantı isteğiyle izni tekrar ver.",
-  youtubeAccessDenied: "YouTube erişimi reddetti. Data API etkinliğini, izinleri ve uygulama kotasını kontrol et.",
-  youtubeRevokeFailed: "Google izin iptalini doğrulamadı. Hedef engellendi; bağlantı kesmeyi yeniden dene veya Google hesap izinlerinden erişimi kaldır.",
-  youtubeAlreadyConnected: "Bu kanal zaten kayıtlı. Mevcut karttaki Yeniden bağla işlemini kullan.",
-  youtubeSessionActive: "Devam eden bağlantı isteğini tamamla veya iptal et.", youtubeConnectionConflict: "Bağlantı başka bir işlemde değişti. Listeyi yenileyip tekrar dene.",
-  youtubeOperationFailed: "Google/YouTube işlemi tamamlanamadı. Ağ bağlantısını, Desktop OAuth yapılandırmasını ve API erişimini kontrol edip tekrar dene.",
-  "youtube.connected": "YouTube kimliği ve kanal doğrulandı", "youtube.reauth-required": "YouTube bağlantısı engellendi", "youtube.disconnected": "YouTube bağlantısı kesildi",
-  "youtube.grant-revoked": "Google erişim izni iptal edildi",
-  "media.imported": "Medya kitaplığa eklendi", "media.linked": "Kaynak kanal videosuyla eşleştirildi", "timeline.saved": "Düzenleme sürümü kaydedildi",
-  "media.proxy-created": "Uyumlu önizleme kaynağa bağlandı", "ai.requested": "Kurgu önerisi istendi", "ai.accepted": "Kurgu önerisi uygulandı",
-  "ai.rejected": "Kurgu önerisi reddedildi", "ai.cancel-requested": "AI isteğinin iptali istendi",
-  "publication.requested": "Yayın taslağı incelemeye hazır", "publication.approved": "Yayın onaylandı", "publication.reconciling": "Mevcut yayın durumu kontrol edildi",
-  "publication.cancelled": "Yayın taslağı iptal edildi", "publication.dispatch-stopped": "Yayın için veri gönderimi durduruldu",
-  "account.created": "Yerel hedef oluşturuldu", "project.created": "Proje oluşturuldu", "context.selected": "Kapsam seçildi",
-  "memory.created": "Not eklendi", "memory.updated": "Not güncellendi", "memory.deleted": "Not silindi"
+import type { Language } from "./lib/types.ts";
+
+export interface Dictionary {
+  appName: string;
+  nav: {
+    channels: string;
+    drafts: string;
+    settings: string;
+    queue: string;
+    commandHint: string;
+  };
+  commandPalette: {
+    title: string;
+    placeholder: string;
+    empty: string;
+    groupNavigation: string;
+    groupStudio: string;
+    groupActions: string;
+    goHub: string;
+    goDrafts: string;
+    openQueue: string;
+    openSettings: string;
+    toggleTheme: string;
+    toggleLanguage: string;
+    shortcutHint: string;
+  };
+  aiSelector: {
+    buttonPrefix: string;
+    tooltip: string;
+    title: string;
+    subtitle: string;
+    installed: string;
+    notInstalled: string;
+    defaultModel: string;
+    modelsLabel: string;
+    refresh: string;
+    autoLabel: string;
+    localLabel: string;
+    emptyModels: string;
+    saved: string;
+  };
+  titlebar: {
+    themeDark: string;
+    themeLight: string;
+    minimize: string;
+    maximize: string;
+    close: string;
+  };
+  status: {
+    connected: string;
+    expired: string;
+    missing_permissions: string;
+    disconnected: string;
+    localWorkspace: string;
+    loading: string;
+    saving: string;
+    ready: string;
+    draft: string;
+    approved: string;
+    queued: string;
+    running: string;
+    completed: string;
+    failed: string;
+    cancelled: string;
+    published: string;
+    rendering: string;
+  };
+  permissions: {
+    read: string;
+    analytics: string;
+    upload: string;
+    thumbnails: string;
+  };
+  format: {
+    shorts: string;
+    shortsDesc: string;
+    long: string;
+    longDesc: string;
+    montage: string;
+    montageDesc: string;
+  };
+  pace: {
+    fast: string;
+    balanced: string;
+    story: string;
+  };
+  importMode: {
+    copy: string;
+    move: string;
+    copyHint: string;
+    moveHint: string;
+  };
+  hub: {
+    title: string;
+    subtitle: string;
+    createLocalChannel: string;
+    connectYouTube: string;
+    oauthSetup: string;
+    clientConfigured: string;
+    clientMissing: string;
+    workspaceLabel: string;
+    changeFolder: string;
+    subscribers: string;
+    videos: string;
+    draftsCount: string;
+    lastChecked: string;
+    checkConnection: string;
+    disconnectChannel: string;
+    enterStudio: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    generalDrafts: string;
+    generalDraftsDesc: string;
+    localModalTitle: string;
+    localModalDesc: string;
+    channelNameLabel: string;
+    channelNamePlaceholder: string;
+    channelHandleLabel: string;
+    channelHandlePlaceholder: string;
+    createButton: string;
+    cancel: string;
+    channelCreated: string;
+  };
+  drafts: {
+    backToChannels: string;
+    filters: {
+      all: string;
+      drafts: string;
+      ready: string;
+    };
+    dropzoneTitle: string;
+    dropzoneSubtitle: string;
+    dropzoneHint: string;
+    pickVideos: string;
+    newDraft: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    clips: string;
+    segments: string;
+    exports: string;
+    openStudio: string;
+    deleteDraft: string;
+    confirmDeleteDraft: string;
+    unassigned: string;
+  };
+  oauth: {
+    title: string;
+    description: string;
+    step1: string;
+    step2: string;
+    step3: string;
+    uploadJson: string;
+    pasteLabel: string;
+    pastePlaceholder: string;
+    saveButton: string;
+    saving: string;
+    cancel: string;
+    invalidJson: string;
+    saved: string;
+    connectWindowOpened: string;
+  };
+  queue: {
+    title: string;
+    subtitle: string;
+    runningTitle: string;
+    queuedTitle: string;
+    recentTitle: string;
+    emptyRunning: string;
+    emptyQueued: string;
+    emptyRecent: string;
+    heavyLimitLabel: string;
+    heavyLimitHint: string;
+    reasonResource: string;
+    reasonConflict: string;
+    heavyBadge: string;
+    lightBadge: string;
+    cancel: string;
+    retry: string;
+    types: {
+      ai_generate: string;
+      render: string;
+      publish: string;
+      channel_check: string;
+      revise: string;
+      package_ai: string;
+    };
+  };
+  studio: {
+    backDrafts: string;
+    saved: string;
+    saveChanges: string;
+    steps: {
+      1: string;
+      2: string;
+      3: string;
+      4: string;
+    };
+    layouts: {
+      balanced: string;
+      gallery: string;
+      timeline: string;
+    };
+    step1: {
+      title: string;
+      subtitle: string;
+      dropTitle: string;
+      dropHint: string;
+      pickFiles: string;
+      emptyMedia: string;
+      remove: string;
+      goToStudio: string;
+    };
+    step2: {
+      shelfVideos: string;
+      shelfShorts: string;
+      emptyShelf: string;
+      noPreviewMedia: string;
+      frame169: string;
+      frame916: string;
+      playClipLoop: string;
+      stopLoop: string;
+      actionsTitle: string;
+      renderButton: string;
+      rendering: string;
+      goPackage: string;
+      aiCardTitle: string;
+      formatLabel: string;
+      targetClipsLabel: string;
+      paceLabel: string;
+      generateButton: string;
+      generating: string;
+      needMediaWarning: string;
+      tracksTitle: string;
+      addSegment: string;
+      emptySegments: string;
+      hookScore: string;
+      start: string;
+      end: string;
+      included: string;
+      excluded: string;
+      moveLeft: string;
+      moveRight: string;
+      deleteSegment: string;
+      newSegmentDefault: string;
+      volume: string;
+    };
+    revision: {
+      cardTitle: string;
+      targetVideo: string;
+      targetShort: string;
+      originalLabel: string;
+      activeBadge: string;
+      notePlaceholder: string;
+      markTimestamp: string;
+      createButton: string;
+      creating: string;
+      historyTitle: string;
+      emptyHistory: string;
+      switchSuccess: string;
+      deleteTitle: string;
+      clearTimestamp: string;
+      presets: {
+        tighter_hook: string;
+        faster_pace: string;
+        add_captions: string;
+        punchier_audio: string;
+        reframe_9_16: string;
+      };
+    };
+    step3: {
+      title: string;
+      subtitle: string;
+      regenerateAll: string;
+      regenerating: string;
+      videoTitle: string;
+      videoTitlePlaceholder: string;
+      aiTitlesButton: string;
+      titleOptionsLabel: string;
+      titleOptionsHint: string;
+      description: string;
+      descriptionPlaceholder: string;
+      aiDescButton: string;
+      pinnedComment: string;
+      pinnedCommentPlaceholder: string;
+      copy: string;
+      copied: string;
+      angleBracketWarning: string;
+      cleanTags: string;
+      tagsCleaned: string;
+      byteUnit: string;
+      tagsOverLimit: string;
+      descOverLimit: string;
+      category: string;
+      defaultLanguage: string;
+      madeForKids: string;
+      madeForKidsHint: string;
+      containsSyntheticMedia: string;
+      containsSyntheticMediaHint: string;
+      relatedVideo: string;
+      relatedVideoNone: string;
+      relatedVideoCustomId: string;
+      relatedVideoCopyTitle: string;
+      tags: string;
+      tagsPlaceholder: string;
+      addTag: string;
+      shortsToggle: string;
+      shortsHint: string;
+      privacy: string;
+      privacyPrivate: string;
+      privacyUnlisted: string;
+      privacyPublic: string;
+      privacyScheduled: string;
+      scheduleAt: string;
+      playlistsTitle: string;
+      playlistsSearchPlaceholder: string;
+      playlistsSelected: string;
+      playlistsMaxHint: string;
+      playlistsEmpty: string;
+      playlistsLoading: string;
+      playlistsNoChannel: string;
+      newPlaylistPlaceholder: string;
+      addPlaylist: string;
+      playlistAdded: string;
+      thumbnailTitle: string;
+      thumbnailBriefPlaceholder: string;
+      aiThumbnailButton: string;
+      uploadThumbnail: string;
+      captureFrame: string;
+      captureFrameNoMedia: string;
+      thumbnailUploaded: string;
+      frameCaptured: string;
+      thumbnailTooLarge: string;
+      frameLabel: string;
+      previewTitle: string;
+      previewChannelFallback: string;
+      previewJustNow: string;
+      approvalTitle: string;
+      approvalHint: string;
+      savePackage: string;
+      goPublish: string;
+      aiQueued: string;
+    };
+    step4: {
+      title: string;
+      subtitle: string;
+      rendersTitle: string;
+      noRenders: string;
+      goRender: string;
+      channelCardTitle: string;
+      permissionCheck: string;
+      approvalLabel: string;
+      publishButton: string;
+      publishing: string;
+      receiptsTitle: string;
+      noReceipts: string;
+      noChannelWarning: string;
+      selectRenderWarning: string;
+      pinnedCommentTitle: string;
+    };
+  };
+  settings: {
+    title: string;
+    subtitle: string;
+    workspaceSection: string;
+    workspacePathLabel: string;
+    workspaceChange: string;
+    importModeLabel: string;
+    appearanceSection: string;
+    themeLabel: string;
+    themeDark: string;
+    themeLight: string;
+    themeSystem: string;
+    languageLabel: string;
+    oauthSection: string;
+    oauthDesc: string;
+    mediaEngineSection: string;
+    mediaEngineDesc: string;
+    audioSection: string;
+    audioProfileLabel: string;
+    audioProfileHint: string;
+    audioProfiles: {
+      auto: string;
+      single: string;
+      obs_game_discord_mic: string;
+      obs_discord_game_mic: string;
+    };
+    available: string;
+    notFound: string;
+    advancedSection: string;
+    advancedHint: string;
+    aiProviderLabel: string;
+    aiProviderAuto: string;
+    updatesSection: string;
+    updatesDesc: string;
+    currentVersion: string;
+    updateCheck: string;
+    updateChecking: string;
+    updateDownloading: string;
+    updateInstall: string;
+    updateInstalling: string;
+    updateStatusIdle: string;
+    updateStatusUpToDate: string;
+    updateStatusReady: string;
+    updateStatusDevelopment: string;
+    updateStatusPackageManager: string;
+    updateStatusError: string;
+    updateErrorDownload: string;
+    updateErrorInstall: string;
+    updateErrorBusy: string;
+    updateErrorGeneric: string;
+    updatePillTitle: string;
+    saved: string;
+  };
+  errors: {
+    bootstrapFailed: string;
+    retry: string;
+    generic: string;
+  };
+}
+
+const tr: Dictionary = {
+  appName: "AtrisShare",
+  nav: {
+    channels: "Kanallar",
+    drafts: "Taslaklar",
+    settings: "Ayarlar",
+    queue: "Kuyruk",
+    commandHint: "Komutlar"
+  },
+  commandPalette: {
+    title: "Komut Paleti",
+    placeholder: "Komut veya ekran ara...",
+    empty: "Eşleşen komut bulunamadı.",
+    groupNavigation: "Gezinme",
+    groupStudio: "Stüdyo Adımları",
+    groupActions: "Hızlı İşlemler",
+    goHub: "Kanal Merkezine Git",
+    goDrafts: "Taslaklara Git",
+    openQueue: "Akıllı Kuyruğu Aç",
+    openSettings: "Ayarları Aç",
+    toggleTheme: "Koyu / Açık Temayı Değiştir",
+    toggleLanguage: "Dili Değiştir (TR / EN)",
+    shortcutHint: "↑↓ Gez · Enter Seç · Esc Kapat"
+  },
+  aiSelector: {
+    buttonPrefix: "AI",
+    tooltip: "AI Sağlayıcı ve Model Seç",
+    title: "AI Motoru & Model",
+    subtitle: "Tüm ekranlarda anında uygulanır",
+    installed: "Kurulu",
+    notInstalled: "Kurulu Değil",
+    defaultModel: "Varsayılan",
+    modelsLabel: "Model Seçimi",
+    refresh: "Yenile",
+    autoLabel: "Otomatik",
+    localLabel: "Yerel Motor",
+    emptyModels: "Ek model bulunamadı; varsayılan kullanılır.",
+    saved: "AI seçimi güncellendi."
+  },
+  titlebar: {
+    themeDark: "Koyu Tema",
+    themeLight: "Açık Tema",
+    minimize: "Küçült",
+    maximize: "Büyüt",
+    close: "Kapat"
+  },
+  status: {
+    connected: "Bağlı",
+    expired: "Süresi Doldu",
+    missing_permissions: "Eksik İzin",
+    disconnected: "Bağlı Değil",
+    localWorkspace: "Yerel Alan",
+    loading: "Yükleniyor...",
+    saving: "Kaydediliyor...",
+    ready: "Hazır",
+    draft: "taslak",
+    approved: "onaylı",
+    queued: "Sırada",
+    running: "Çalışıyor",
+    completed: "Tamamlandı",
+    failed: "Hata",
+    cancelled: "İptal",
+    published: "Yayınlandı",
+    rendering: "Render Alınıyor"
+  },
+  permissions: {
+    read: "Okuma",
+    analytics: "Analitik",
+    upload: "Yükleme",
+    thumbnails: "Kapak"
+  },
+  format: {
+    shorts: "Shorts 9:16",
+    shortsDesc: "Dikey, yüksek tempolu kısa videolar",
+    long: "Uzun 16:9",
+    longDesc: "Yatay uzun format YouTube videosu",
+    montage: "Montaj",
+    montageDesc: "Seçili kliplerden dinamik derleme"
+  },
+  pace: {
+    fast: "Hızlı",
+    balanced: "Dengeli",
+    story: "Hikaye"
+  },
+  importMode: {
+    copy: "Kopyala",
+    move: "Taşı",
+    copyHint: "Orijinal dosyalar yerinde kalır, çalışma klasörüne kopyalanır.",
+    moveHint: "Dosyalar doğrudan çalışma klasörüne taşınır."
+  },
+  hub: {
+    title: "Çoklu YouTube Kanal Merkezi",
+    subtitle: "Kanallarınızı ayrı çalışma alanlarında yönetin, doğrudan tam ekran stüdyoya girin.",
+    createLocalChannel: "Kanal Alanı Oluştur",
+    connectYouTube: "YouTube Bağla",
+    oauthSetup: "OAuth Kurulumu",
+    clientConfigured: "OAuth Hazır",
+    clientMissing: "OAuth Kurulumu Gerekli",
+    workspaceLabel: "Çalışma Klasörü",
+    changeFolder: "Klasörü Değiştir",
+    subscribers: "Abone",
+    videos: "Video",
+    draftsCount: "taslak",
+    lastChecked: "Son kontrol",
+    checkConnection: "Kontrol Et",
+    disconnectChannel: "Bağlantıyı Kes",
+    enterStudio: "Stüdyoya Gir",
+    emptyTitle: "İlk kanal alanınızı oluşturun veya YouTube bağlayın",
+    emptyDesc: "OAuth kurulumu yapmadan da yerel kanal alanları açıp videolarınızı ve taslaklarınızı hemen düzenleyebilirsiniz.",
+    generalDrafts: "Genel Taslaklar",
+    generalDraftsDesc: "Henüz bir kanala atanmamış tüm videolar ve taslaklar",
+    localModalTitle: "Yeni Kanal Alanı Oluştur",
+    localModalDesc: "Bu kanala ait video taslaklarını ayrı tutmak için bir başlık girin. OAuth bağlantısını daha sonra ekleyebilirsiniz.",
+    channelNameLabel: "Kanal Adı",
+    channelNamePlaceholder: "Örn: Oynexa Gaming",
+    channelHandleLabel: "Kullanıcı Adı (Opsiyonel)",
+    channelHandlePlaceholder: "@oynexagaming",
+    createButton: "Kanal Alanı Oluştur",
+    cancel: "İptal",
+    channelCreated: "Kanal alanı oluşturuldu."
+  },
+  drafts: {
+    backToChannels: "Kanallar",
+    filters: {
+      all: "Tümü",
+      drafts: "Taslaklar",
+      ready: "Hazır"
+    },
+    dropzoneTitle: "Video Bırak veya Seç → Yeni Taslak",
+    dropzoneSubtitle: "Bıraktığınız dosyalar doğrudan bu kanal için yeni bir taslak oluşturur.",
+    dropzoneHint: "MP4, MOV, MKV, WEBM",
+    pickVideos: "Dosya Seç",
+    newDraft: "Boş Taslak",
+    emptyTitle: "Bu kanalda henüz taslak yok",
+    emptyDesc: "Yukarıya bir video sürükleyin veya Boş Taslak ile stüdyoya başlayın.",
+    clips: "klip",
+    segments: "kesit",
+    exports: "çıktı",
+    openStudio: "Stüdyoda Aç",
+    deleteDraft: "Sil",
+    confirmDeleteDraft: "Bu taslak ve yerel kesit kayıtları silinsin mi?",
+    unassigned: "Genel Taslaklar"
+  },
+  oauth: {
+    title: "YouTube OAuth Kurulumu",
+    description: "AtrisShare açık kaynaklı ve yerel öncelikli bir uygulamadır. Kendi Google Cloud Desktop OAuth istemci JSON dosyanızı güvenli kasaya ekleyerek bağlanabilirsiniz.",
+    step1: "1. Google Cloud Console'da YouTube Data API v3'ü etkinleştirin.",
+    step2: "2. Desktop App türünde bir OAuth 2.0 Client ID oluşturun ve JSON indirin.",
+    step3: "3. JSON dosyasını aşağıya yükleyin veya yapıştırın (yalnızca yerel DPAPI kasasında saklanır).",
+    uploadJson: "JSON Dosyası Seç",
+    pasteLabel: "Desktop Client JSON İçeriği",
+    pastePlaceholder: "{\"installed\":{\"client_id\":\"...\",\"client_secret\":\"...\"}}",
+    saveButton: "Güvenli Olarak Kaydet",
+    saving: "Kaydediliyor...",
+    cancel: "İptal",
+    invalidJson: "Geçerli bir Google Desktop OAuth JSON içeriği girin.",
+    saved: "OAuth istemcisi güvenli kasaya kaydedildi.",
+    connectWindowOpened: "Tarayıcıda yetkilendirme penceresi açıldı."
+  },
+  queue: {
+    title: "Akıllı İş Kuyruğu",
+    subtitle: "Paralel iş zamanlayıcı ve çakışma koruması",
+    runningTitle: "Çalışanlar (Paralel)",
+    queuedTitle: "Sırada (Kuyruk)",
+    recentTitle: "Son İşlemler",
+    emptyRunning: "Şu an çalışan iş yok.",
+    emptyQueued: "Bekleyen iş yok.",
+    emptyRecent: "Henüz tamamlanmış işlem yok.",
+    heavyLimitLabel: "Paralel Ağır İş Limiti",
+    heavyLimitHint: "FFmpeg render ve AI kurgu işleri için eşzamanlı slot sayısı (1–4).",
+    reasonResource: "Kaynak limiti",
+    reasonConflict: "Proje kilidi",
+    heavyBadge: "Ağır",
+    lightBadge: "Hafif",
+    cancel: "İptal",
+    retry: "Tekrar Dene",
+    types: {
+      ai_generate: "AI Kurgu",
+      render: "MP4 Render",
+      publish: "YouTube Yayın",
+      channel_check: "Kanal Kontrol",
+      revise: "Yeni Versiyon",
+      package_ai: "AI Paket"
+    }
+  },
+  studio: {
+    backDrafts: "Taslaklar",
+    saved: "Değişiklikler kaydedildi.",
+    saveChanges: "Kaydet",
+    steps: {
+      1: "1. Medya",
+      2: "2. Stüdyo & Timeline",
+      3: "3. Başlık & Kapak",
+      4: "4. Yayınla"
+    },
+    layouts: {
+      balanced: "Dengeli",
+      gallery: "Galeri",
+      timeline: "Timeline"
+    },
+    step1: {
+      title: "Kaynak Medyalar",
+      subtitle: "Ham videoları ekleyin, ardından tam ekran kurgu stüdyosuna geçin.",
+      dropTitle: "Videoları buraya bırakın",
+      dropHint: "MP4, MOV, MKV, WEBM desteklenir",
+      pickFiles: "Video Seç",
+      emptyMedia: "Henüz kaynak video eklenmedi.",
+      remove: "Kaldır",
+      goToStudio: "Stüdyoya Geç"
+    },
+    step2: {
+      shelfVideos: "Videolar",
+      shelfShorts: "Shorts",
+      emptyShelf: "Öğe yok",
+      noPreviewMedia: "Önizleme için 1. Medya adımından video ekleyin.",
+      frame169: "16:9",
+      frame916: "9:16 Shorts",
+      playClipLoop: "Aktif Kesiti Oynat",
+      stopLoop: "Döngüyü Durdur",
+      actionsTitle: "Onay & İşlemler",
+      renderButton: "MP4 Render Al",
+      rendering: "Render Kuyruğunda...",
+      goPackage: "Başlık & Kapağa Geç",
+      aiCardTitle: "AI Shorts & Kurgu",
+      formatLabel: "Format",
+      targetClipsLabel: "Hedef Klip",
+      paceLabel: "Tempo",
+      generateButton: "AI Kurgu Oluştur",
+      generating: "Kuyruğa Ekleniyor...",
+      needMediaWarning: "Önce en az bir video ekleyin.",
+      tracksTitle: "Timeline & Kesitler",
+      addSegment: "Kesit Ekle",
+      emptySegments: "Henüz kesit yok. AI Kurgu çalıştırın veya + Kesit Ekle ile başlayın.",
+      hookScore: "Skor",
+      start: "Baş",
+      end: "Son",
+      included: "Dahil",
+      excluded: "Hariç",
+      moveLeft: "Sola taşı",
+      moveRight: "Sağa taşı",
+      deleteSegment: "Kesiti sil",
+      newSegmentDefault: "Kesit",
+      volume: "Ses"
+    },
+    revision: {
+      cardTitle: "Videoyu Düzenle · Yeni Versiyon",
+      targetVideo: "Video",
+      targetShort: "Short",
+      originalLabel: "Orijinal",
+      activeBadge: "Aktif",
+      notePlaceholder: "Ne değişsin?",
+      markTimestamp: "Şu Anı İşaretle",
+      createButton: "Yeni Versiyon Oluştur",
+      creating: "Oluşturuluyor...",
+      historyTitle: "Versiyon Geçmişi",
+      emptyHistory: "İlk düzenlemede mevcut hal otomatik v1 olarak saklanır.",
+      switchSuccess: "Versiyon değiştirildi.",
+      deleteTitle: "Versiyonu sil",
+      clearTimestamp: "Zaman damgasını kaldır",
+      presets: {
+        tighter_hook: "Daha Sıkı Kanca",
+        faster_pace: "Hızlı Tempo",
+        add_captions: "Altyazı Vurgusu",
+        punchier_audio: "Ses Dengele",
+        reframe_9_16: "9:16 Odakla"
+      }
+    },
+    step3: {
+      title: "YouTube Başlık & Kapak",
+      subtitle: "AI destekli başlık seçenekleri, açıklama, oynatma listeleri ve kapak önizlemesi.",
+      regenerateAll: "Tümünü AI ile Yenile",
+      regenerating: "AI Üretiyor...",
+      videoTitle: "Video Başlığı",
+      videoTitlePlaceholder: "Dikkat çekici bir YouTube başlığı...",
+      aiTitlesButton: "AI ile Başlık Üret",
+      titleOptionsLabel: "Başlık Seçenekleri",
+      titleOptionsHint: "Seçmek için tıklayın",
+      description: "Açıklama",
+      descriptionPlaceholder: "Video özeti, zaman damgaları ve bağlantılar...",
+      aiDescButton: "AI ile Açıklamayı Yenile",
+      pinnedComment: "Sabit Yorum",
+      pinnedCommentPlaceholder: "Yayın sonrası sabitlenecek ilk yorum...",
+      copy: "Kopyala",
+      copied: "Panoya kopyalandı.",
+      angleBracketWarning: "YouTube başlık ve açıklamasında < veya > karakteri kullanılamaz.",
+      cleanTags: "Etiketleri Temizle",
+      tagsCleaned: "Etiketler temizlendi.",
+      byteUnit: "byte",
+      tagsOverLimit: "500 byte sınırı aşıldı",
+      descOverLimit: "5000 byte sınırı aşıldı",
+      category: "Kategori",
+      defaultLanguage: "Video Dili",
+      madeForKids: "Çocuklara Özel",
+      madeForKidsHint: "COPPA uyumu: İçerik çocuklara yönelik mi?",
+      containsSyntheticMedia: "Yapay / Değiştirilmiş Medya",
+      containsSyntheticMediaHint: "Gerçekçi AI ses/görüntü içeriyorsa işaretleyin.",
+      relatedVideo: "İlgili Video / Bölüm",
+      relatedVideoNone: "İlgili proje seçin (opsiyonel)",
+      relatedVideoCustomId: "Özel YouTube Video ID",
+      relatedVideoCopyTitle: "Başlığı Kopyala",
+      tags: "Etiketler",
+      tagsPlaceholder: "Etiket ekle (Enter)",
+      addTag: "Ekle",
+      shortsToggle: "YouTube Shorts (#Shorts)",
+      shortsHint: "Dikey Shorts akışına uygun olarak işaretle.",
+      privacy: "Görünürlük",
+      privacyPrivate: "Gizli",
+      privacyUnlisted: "Liste Dışı",
+      privacyPublic: "Herkese Açık",
+      privacyScheduled: "Zamanlanmış",
+      scheduleAt: "Yayın Tarihi",
+      playlistsTitle: "YouTube Oynatma Listeleri",
+      playlistsSearchPlaceholder: "Liste ara...",
+      playlistsSelected: "seçili",
+      playlistsMaxHint: "En fazla 10 oynatma listesi seçebilirsiniz.",
+      playlistsEmpty: "Bu kanalda oynatma listesi yok.",
+      playlistsLoading: "Listeler yükleniyor...",
+      playlistsNoChannel: "Oynatma listeleri için bir YouTube kanalı bağlayın veya seçin.",
+      newPlaylistPlaceholder: "Yeni liste adı...",
+      addPlaylist: "Ekle",
+      playlistAdded: "Oynatma listesi oluşturuldu.",
+      thumbnailTitle: "Kapak Görseli",
+      thumbnailBriefPlaceholder: "Kapak vurgusu (opsiyonel)...",
+      aiThumbnailButton: "AI ile Yeni Kapak Oluştur",
+      uploadThumbnail: "Görsel Yükle",
+      captureFrame: "Oynatıcıdan Kare Al",
+      captureFrameNoMedia: "Kare almak için önce bir medya seçin.",
+      thumbnailUploaded: "Özel kapak yüklendi.",
+      frameCaptured: "Oynatıcı karesi kapak olarak eklendi.",
+      thumbnailTooLarge: "Görsel boyutu 4 MB sınırını aşıyor.",
+      frameLabel: "Video Karesi",
+      previewTitle: "Canlı YouTube Önizleme",
+      previewChannelFallback: "YouTube Kanalınız",
+      previewJustNow: "Az önce",
+      approvalTitle: "Paket Hazır",
+      approvalHint: "Başlık, açıklama ve görünürlük ayarları kaydedildiğinde yayın adımında kullanılır.",
+      savePackage: "Paketi Kaydet",
+      goPublish: "Yayınlamaya Geç",
+      aiQueued: "AI paket üretimi kuyruğa alındı."
+    },
+    step4: {
+      title: "Onayla & Yayınla",
+      subtitle: "Açık insan onayı olmadan YouTube'a hiçbir video yüklenmez.",
+      rendersTitle: "Render Edilmiş Çıktılar",
+      noRenders: "Henüz render alınmış MP4 çıktısı yok.",
+      goRender: "Stüdyo'da Render Al",
+      channelCardTitle: "Hedef Kanal & İzin Kontrolü",
+      permissionCheck: "Yükleme İzinleri",
+      approvalLabel: "Başlık, açıklama, seçili çıktı ve görünürlük ayarlarını kontrol ettim; YouTube'a yüklenmesini onaylıyorum.",
+      publishButton: "YouTube'a Yükle",
+      publishing: "Yükleniyor...",
+      receiptsTitle: "Canlı İş & Yayın Geçmişi",
+      noReceipts: "Henüz yayın kaydı yok.",
+      noChannelWarning: "Yayınlamak için önce Kanal Merkezi'nden bir YouTube kanalı bağlayın.",
+      selectRenderWarning: "En az bir MP4 çıktısı seçin.",
+      pinnedCommentTitle: "Sabit Yorum"
+    }
+  },
+  settings: {
+    title: "Ayarlar",
+    subtitle: "Çalışma klasörü, görünüm, YouTube OAuth ve medya motoru.",
+    workspaceSection: "Çalışma Klasörü",
+    workspacePathLabel: "Aktif Konum",
+    workspaceChange: "Klasörü Değiştir",
+    importModeLabel: "Varsayılan İçe Aktarma Modu",
+    appearanceSection: "Görünüm ve Dil",
+    themeLabel: "Tema",
+    themeDark: "Koyu",
+    themeLight: "Açık",
+    themeSystem: "Sistem",
+    languageLabel: "Dil",
+    oauthSection: "YouTube OAuth İstemcisi",
+    oauthDesc: "Kendi Google Cloud Desktop OAuth JSON dosyanızı yerel kasaya kaydedin.",
+    mediaEngineSection: "Medya Motoru",
+    mediaEngineDesc: "FFmpeg, FFprobe ve Whisper sistem durumu.",
+    audioSection: "OBS / Ses Profili",
+    audioProfileLabel: "Ses Kanalı Profili",
+    audioProfileHint: "Çok kanallı OBS kayıtlarında stem'leri çift karışım olmadan 48 kHz broadcast-safe işler.",
+    audioProfiles: {
+      auto: "Otomatik Algıla",
+      single: "Tek Kanal (Standart)",
+      obs_game_discord_mic: "OBS 4-Kanal: Oyun / Discord / Mik",
+      obs_discord_game_mic: "OBS 4-Kanal: Discord / Oyun / Mik"
+    },
+    available: "Hazır",
+    notFound: "Bulunamadı",
+    advancedSection: "Gelişmiş AI Sağlayıcı",
+    advancedHint: "Varsayılan: Otomatik (CLI / Yerel Motor)",
+    aiProviderLabel: "Tercih Edilen Sağlayıcı",
+    aiProviderAuto: "Otomatik (Önerilen)",
+    updatesSection: "Uygulama & Otomatik Güncelleme",
+    updatesDesc: "Yeni sürümleri arka planda indirir ve hazır olduğunda yeniden başlatarak uygular.",
+    currentVersion: "Mevcut Sürüm",
+    updateCheck: "Güncellemeleri Kontrol Et",
+    updateChecking: "Kontrol Ediliyor...",
+    updateDownloading: "İndiriliyor...",
+    updateInstall: "Yükle ve Yeniden Başlat",
+    updateInstalling: "Kuruluyor...",
+    updateStatusIdle: "Hazır",
+    updateStatusUpToDate: "Güncel",
+    updateStatusReady: "Hazır",
+    updateStatusDevelopment: "Geliştirme Modu",
+    updateStatusPackageManager: "Paket Yöneticisi",
+    updateStatusError: "Hata",
+    updateErrorDownload: "Güncelleme paketi indirilemedi.",
+    updateErrorInstall: "Güncelleme kurulamadı.",
+    updateErrorBusy: "Başka bir güncelleme işlemi devam ediyor.",
+    updateErrorGeneric: "Güncelleme kontrol edilemedi.",
+    updatePillTitle: "Yeni sürüm kurulum için hazır",
+    saved: "Ayarlar kaydedildi."
+  },
+  errors: {
+    bootstrapFailed: "Yerel API bağlantısı başlatılamadı.",
+    retry: "Tekrar Dene",
+    generic: "Beklenmeyen bir hata oluştu."
+  }
 };
-export type TextKey = keyof typeof tr;
-const en: Record<TextKey, string> = {
-  projectActions: "Project actions", renameProject: "Rename", editProjectInfo: "Edit project information",
-  projectTrash: "Trash", trashProject: "Move to trash", restoreProject: "Restore", activeProjects: "Active projects",
-  projectTrashTitle: "Move this project to trash?", projectRestoreTitle: "Restore this project?",
-  projectTrashHelp: "Source files, outputs and edit history are kept. Running local jobs are cancelled; access grants and future schedules are invalidated. A publication already accepted by a remote platform is not undone.",
-  projectRestoreHelp: "The project, media and edits become available again. Cancelled jobs and schedules are not restarted; start new work explicitly.",
-  projectInfoHelp: "The name and description are saved to this project. Names allow up to 100 characters and descriptions up to 500.",
-  projectTrashEmpty: "Trash is empty", projectTrashDescription: "Restore deleted projects here. Files are not permanently removed.",
-  projectSaved: "Project updated.", projectTrashed: "Project moved to trash.", projectRestored: "Project restored.",
-  projectConflict: "This project changed in another window. Load the latest revision and try again; your text is not automatically overwritten.",
-  reloadProject: "Load latest revision", projectUnavailable: "The project is no longer in this list. Refresh the workspace.",
-  updatedAt: "Last updated", deletedAt: "Deleted", createdAt: "Created",
-  localOnly: "Local", legacyLocal: "Legacy local target", localAccountNotice: "Your local video projects. Import, edit and export without connecting a social account.",
-  connectAccount: "Connect account", connectedAccounts: "connected accounts", appSetup: "App setup", googleSignIn: "Google sign-in", confirmChannel: "Confirm channel", chooseChannel: "Choose a channel to connect", confirmConnection: "Connect this channel",
-  expectedChannelOptional: "Advanced: restrict to a channel (optional)", connectedChannels: "Your YouTube channels", noConnectedChannels: "No channel connected yet. Sign in to Google using the steps above.",
-  youtubeNoChannel: "No YouTube channel was found for this Google account. Sign in with an account or Brand Account that owns a channel.", youtubeTokenFailed: "Google did not accept the app credentials. Check the Desktop client ID and its client secret.",
-  editorStartTitle: "Your video editing workspace", editorStartHelp: "Create a project or open an existing one. Import footage, trim, split, reframe and add captions.",
-  localProjectHelp: "No social account needed to get started. Footage and edits stay on this device.", startEditing: "New video project", recentProjects: "Continue your projects", projectTarget: "Project workspace", personalWorkspace: "Personal workspace", projectLocal: "Local workspace · no account needed",
-  workflowEdit: "Edit video", workflowEditHelp: "Trim, split, reframe and add captions", workflowConnect: "Connect accounts", workflowConnectHelp: "YouTube, X, LinkedIn and TikTok", workflowPublish: "Plan a publication", workflowPublishHelp: "Review, approve and add to your calendar",
-  social: "Compose", queue: "Queue & calendar", queueStartHelp: "Select an account and project. Schedule a review draft; each occurrence needs its own approval when due.",
-  connectedAccountNotice: "Provider identity and destination verified. Manage this connection in Accounts.",
-  disconnectedAccountNotice: "Projects and memory are preserved. Reconnect this destination in Accounts.",
-  studio: "Video editor", studioLabel: "Create & publish", studioTitle: "Video editor", studioDescription: "Edit footage, prepare clips and manage your publishing workflow.",
-  chooseStudioProject: "Choose a project. Start creating.", welcomeStudio: "A workspace for your content", studioStartHelp: "Every project's media, edits and publications stay bound to one account.", localDescription: "Your media and creative context stay on this device.",
-  workspace: "Workspace", memory: "Memory", accounts: "Accounts", settings: "Settings",
-  preview: "Local preview", local: "Local workspace", connected: "Local API ready",
-  account: "Workspace / account", project: "Project", accountScope: "All projects", noAccount: "No workspace selected",
-  addAccount: "Connect account", newProject: "Create project", newMemory: "Add note", open: "Open project",
-  homeTitle: "Projects", homeDescription: "Manage local video projects and workspaces for your connected accounts.",
-  projects: "Projects", projectsDescription: "Local workspaces belonging to the selected account.", noProjects: "Your first project starts here",
-  noProjectsDescription: "Create a project to keep decisions and creative context together.",
-  welcomeTitle: "Create your first project", welcomeDescription: "Start with a local project. Connect your accounts when you are ready to publish.",
-  demoNotice: "Local target preserved from an earlier version. Connect your real account in Accounts to publish.", demo: "Legacy local target", target: "Destination identity",
-  memoryTitle: "Content memory", memoryDescription: "Brand voice, audience and decisions. Only the selected account and scope are shown.",
-  memoryEmpty: "No notes in this scope yet", memoryEmptyDescription: "Save a preference or decision you’ll reuse. Suggested and confirmed knowledge stay distinct.",
-  recentMemory: "Memory in this scope", viewAll: "View all", search: "Search memory…", searchLabel: "Search memory notes",
-  allKinds: "All categories", allStates: "All states", noResults: "No notes match your search.",
-  brandVoice: "Brand voice", audience: "Audience", decision: "Decision", editHistory: "Edit history", publication: "Publishing history",
-  confirmed: "Confirmed", suggested: "Suggested", manual: "Added manually", revision: "Revision", source: "Source", saved: "Saved locally",
-  edit: "Edit", delete: "Delete", cancel: "Cancel", save: "Save", saving: "Saving…", close: "Close",
-  accountTitle: "Account connections", accountDescription: "Choose a platform, complete app setup and securely sign in through your browser. Manage all your connections here.",
-  selected: "Selected", selectAccount: "Select this target", accountFormDescription: "Create a destination for local testing. This does not sign in to a platform or call its API.",
-  displayName: "Target name", platform: "Platform", accountPlaceholder: "e.g. Atris Studio", name: "Project name", projectPlaceholder: "e.g. New series launch",
-  description: "Description", projectFormDescription: "This project will belong to the selected account, separate from other accounts’ projects.",
-  noteText: "Note", notePlaceholder: "e.g. Keep video language concise, direct and friendly.", category: "Category", state: "Knowledge state",
-  noteHelp: "Recognizable credentials are masked. Do not put passwords or tokens in memory.",
-  memoryFormDescription: "This note is saved to the current account and scope. Source and date are recorded automatically.",
-  deleteTitle: "Delete this note?", deleteDescription: "The note is removed from memory. The audit records only the deletion, never its content.",
-  settingsTitle: "Application settings", settingsDescription: "Appearance, desktop behavior and your local data.", storageHelp: "Storage and security information for the workspace on this device.",
-  appearance: "Appearance", appearanceHelp: "Choose your workspace theme and application language. Your preferences save automatically.", theme: "Theme", dark: "Dark", light: "Light", language: "Language", storage: "Data and session",
-  dataDirectory: "Data directory", database: "Database", vault: "Credential vault", vaultReady: "Windows DPAPI • verified",
-  vaultUnavailable: "Unavailable", vaultDescription: "Social account credentials are encrypted with Windows DPAPI.",
-  session: "API session", sessionDescription: "Rotates on every launch; kept in memory only.", audit: "Activity in this scope",
-  noAudit: "No activity in this scope yet.", auditDescription: "Last 50 events. Note content and credentials are never included.",
-  accountCreated: "Workspace created.", projectCreated: "Project created.", noteSaved: "Note saved.", noteDeleted: "Note deleted.",
-  loading: "Opening your local workspace…", retry: "Try again", connectionError: "The local API is unavailable. Reopen the app or reconnect.",
-  invalidInput: "Check the fields. Names allow up to 100 characters and notes up to 4000.",
-  revisionConflict: "This note changed in another operation. Refresh the list before editing again.",
-  missingContext: "The account or project scope was not found. Refresh the workspace.", operationFailed: "The operation could not be completed. Try again.",
-   scopeDescription: "This selection determines the account and project scope for all operations.", records: "notes", activity: "Last activity",
-  connectYouTube: "Connect a YouTube channel", youtubeDescription: "Sign in to Google in your browser. Select and confirm the discovered channel here to complete the connection.",
-  youtubeSetupLoading: "Reading YouTube configuration…", youtubeNotConfigured: "Google Desktop OAuth client is not configured",
-   youtubeSetupHelp: "Enable YouTube Data API v3 in Google Cloud and create a Desktop app client. Enter its details in the app settings above; they are stored encrypted and activate immediately. Advanced environment configuration: docs/YOUTUBE.md.",
-  youtubeVaultRequired: "Connecting requires a working Windows DPAPI vault. Credentials are never saved as plaintext.",
-  expectedChannel: "Expected YouTube channel ID", expectedChannelHelp: "The 24-character ID starting with UC in YouTube Studio / Settings / Channel / Advanced settings. Use the ID, not a channel name or @handle.",
-   youtubeScopeHelp: "Requested permissions: OpenID identity, channel read and video upload. Review and approve the destination and content for each video separately.",
-  continueGoogle: "Continue with Google", reconnectYouTube: "Reconnect", openBrowser: "Open browser",
-  socialConnected: "Connected", socialDisconnected: "Disconnected", socialReauth: "Sign-in required",
-  youtubeConnected: "Channel verified and connected.", youtubeVerifying: "Verifying Google identity and channel…", youtubeAwaiting: "Waiting for Google consent…",
-  youtubeCancelled: "Connection request cancelled.", youtubeFailed: "Connection could not be completed.", youtubeBrowserHelp: "Complete consent in your browser, then return here. This request is valid for 10 minutes.",
-  youtubeBrowserFailed: "The system browser could not be opened. Try the Open browser button.",
-   youtubeAccountNotice: "Google identity and channel verified through the API. Publishing starts only with your approval bound to the content and this destination.",
-  youtubeDisconnectedNotice: "Local projects and memory are preserved. Re-verify the connection before using this destination.",
-  verifiedIdentity: "Identity and granted permissions", verifyConnection: "Verify connection", youtubeVerified: "Token refreshed; identity and channel verified again.",
-  disconnectYouTube: "Disconnect", disconnectDescription: "Remove local credentials for this destination. Projects and memory are preserved.",
-  revokeGoogle: "Also revoke access at Google", revokeGoogleHelp: "Google revocation may also affect other channel/client permissions granted to the same Google Cloud project. On failure, the target is blocked and revocation can be retried.",
-  youtubeDisconnectDone: "Disconnected; local credentials removed.", youtubeMissingScope: "Not all required permissions were granted. Reconnect and check channel read and video upload permissions.",
-  youtubeChannelMismatch: "Google returned a different channel than the expected destination. Reconnect with the correct channel/Brand Account.",
-  youtubeIdentityMismatch: "The Google identity does not match this account’s saved identity. The account context was not changed.",
-  youtubeReauthHelp: "The permission or credential is no longer valid. Reconnect this destination.", youtubeConsentDenied: "Google access was not granted. You can start a new request.",
-  youtubeExpired: "The connection request expired or the application restarted. Start a new request.",
-  youtubeRefreshMissing: "Google did not return a persistent refresh grant. Start a new connection request and grant consent again.",
-  youtubeAccessDenied: "YouTube denied access. Check Data API enablement, permissions and application quota.",
-  youtubeRevokeFailed: "Google did not confirm revocation. The target is blocked; retry disconnect or remove access in Google account permissions.",
-  youtubeAlreadyConnected: "This channel is already saved. Use Reconnect on its existing card.",
-  youtubeSessionActive: "Complete or cancel the current connection request first.", youtubeConnectionConflict: "The connection changed in another operation. Refresh and try again.",
-  youtubeOperationFailed: "The Google/YouTube operation failed. Check your network, Desktop OAuth configuration and API access, then retry.",
-  "youtube.connected": "YouTube identity and channel verified", "youtube.reauth-required": "YouTube connection blocked", "youtube.disconnected": "YouTube disconnected",
-  "youtube.grant-revoked": "Google access grant revoked",
-  "media.imported": "Media added to library", "media.linked": "Source linked to channel video", "timeline.saved": "Edit revision saved",
-  "media.proxy-created": "Compatible preview linked to source", "ai.requested": "Edit proposal requested", "ai.accepted": "Edit proposal applied",
-  "ai.rejected": "Edit proposal rejected", "ai.cancel-requested": "AI request cancellation requested",
-  "publication.requested": "Publication draft ready for review", "publication.approved": "Publication approved", "publication.reconciling": "Existing publication status checked",
-  "publication.cancelled": "Publication draft cancelled", "publication.dispatch-stopped": "Publication byte dispatch stopped",
-  "account.created": "Local target created", "project.created": "Project created", "context.selected": "Scope selected",
-  "memory.created": "Note added", "memory.updated": "Note updated", "memory.deleted": "Note deleted"
+
+const en: Dictionary = {
+  appName: "AtrisShare",
+  nav: {
+    channels: "Channels",
+    drafts: "Drafts",
+    settings: "Settings",
+    queue: "Queue",
+    commandHint: "Commands"
+  },
+  commandPalette: {
+    title: "Command Palette",
+    placeholder: "Search commands or screens...",
+    empty: "No matching commands found.",
+    groupNavigation: "Navigation",
+    groupStudio: "Studio Steps",
+    groupActions: "Quick Actions",
+    goHub: "Go to Channel Hub",
+    goDrafts: "Go to Drafts",
+    openQueue: "Open Smart Queue",
+    openSettings: "Open Settings",
+    toggleTheme: "Toggle Dark / Light Theme",
+    toggleLanguage: "Toggle Language (TR / EN)",
+    shortcutHint: "↑↓ Navigate · Enter Select · Esc Close"
+  },
+  aiSelector: {
+    buttonPrefix: "AI",
+    tooltip: "Select AI Provider & Model",
+    title: "AI Engine & Model",
+    subtitle: "Applies globally across all screens",
+    installed: "Installed",
+    notInstalled: "Not Installed",
+    defaultModel: "Default",
+    modelsLabel: "Select Model",
+    refresh: "Refresh",
+    autoLabel: "Auto",
+    localLabel: "Local Engine",
+    emptyModels: "No extra models detected; default will be used.",
+    saved: "AI selection updated."
+  },
+  titlebar: {
+    themeDark: "Dark Theme",
+    themeLight: "Light Theme",
+    minimize: "Minimize",
+    maximize: "Maximize",
+    close: "Close"
+  },
+  status: {
+    connected: "Connected",
+    expired: "Expired",
+    missing_permissions: "Missing Perms",
+    disconnected: "Disconnected",
+    localWorkspace: "Local Space",
+    loading: "Loading...",
+    saving: "Saving...",
+    ready: "Ready",
+    draft: "draft",
+    approved: "approved",
+    queued: "Queued",
+    running: "Running",
+    completed: "Completed",
+    failed: "Failed",
+    cancelled: "Cancelled",
+    published: "Published",
+    rendering: "Rendering"
+  },
+  permissions: {
+    read: "Read",
+    analytics: "Analytics",
+    upload: "Upload",
+    thumbnails: "Thumbnails"
+  },
+  format: {
+    shorts: "Shorts 9:16",
+    shortsDesc: "Vertical high-retention short videos",
+    long: "Long 16:9",
+    longDesc: "Horizontal long-form YouTube video",
+    montage: "Montage",
+    montageDesc: "Dynamic highlight compilation"
+  },
+  pace: {
+    fast: "Fast",
+    balanced: "Balanced",
+    story: "Story"
+  },
+  importMode: {
+    copy: "Copy",
+    move: "Move",
+    copyHint: "Originals stay put and are copied to your workspace.",
+    moveHint: "Files are moved directly into your workspace."
+  },
+  hub: {
+    title: "Multi-YouTube Channel Hub",
+    subtitle: "Organize multiple channels in dedicated workspaces and jump straight into full-screen editing.",
+    createLocalChannel: "Create Channel Space",
+    connectYouTube: "Connect YouTube",
+    oauthSetup: "OAuth Setup",
+    clientConfigured: "OAuth Ready",
+    clientMissing: "OAuth Required",
+    workspaceLabel: "Workspace Folder",
+    changeFolder: "Change Folder",
+    subscribers: "Subscribers",
+    videos: "Videos",
+    draftsCount: "drafts",
+    lastChecked: "Last checked",
+    checkConnection: "Check",
+    disconnectChannel: "Disconnect",
+    enterStudio: "Enter Studio",
+    emptyTitle: "Create your first channel space or connect YouTube",
+    emptyDesc: "You can organize drafts under local channel spaces right now and link Google OAuth anytime.",
+    generalDrafts: "General Drafts",
+    generalDraftsDesc: "All unassigned videos and project drafts",
+    localModalTitle: "Create Channel Space",
+    localModalDesc: "Name a workspace for this YouTube channel. You can bind OAuth credentials later.",
+    channelNameLabel: "Channel Name",
+    channelNamePlaceholder: "e.g. Oynexa Gaming",
+    channelHandleLabel: "Handle (Optional)",
+    channelHandlePlaceholder: "@oynexagaming",
+    createButton: "Create Space",
+    cancel: "Cancel",
+    channelCreated: "Channel workspace created."
+  },
+  drafts: {
+    backToChannels: "Channels",
+    filters: {
+      all: "All",
+      drafts: "Drafts",
+      ready: "Ready"
+    },
+    dropzoneTitle: "Drop or Pick Video → New Draft",
+    dropzoneSubtitle: "Dropped videos instantly create a new draft under this channel.",
+    dropzoneHint: "MP4, MOV, MKV, WEBM",
+    pickVideos: "Pick Files",
+    newDraft: "Blank Draft",
+    emptyTitle: "No drafts in this channel yet",
+    emptyDesc: "Drop a video above or start with a Blank Draft.",
+    clips: "clips",
+    segments: "cuts",
+    exports: "exports",
+    openStudio: "Open in Studio",
+    deleteDraft: "Delete",
+    confirmDeleteDraft: "Delete this draft and its local segment data?",
+    unassigned: "General Drafts"
+  },
+  oauth: {
+    title: "YouTube OAuth Setup",
+    description: "AtrisShare is open-source and local-first. Bring your own Google Cloud Desktop OAuth client JSON to connect securely.",
+    step1: "1. Enable YouTube Data API v3 in Google Cloud Console.",
+    step2: "2. Create a Desktop App OAuth 2.0 Client ID and download JSON.",
+    step3: "3. Upload or paste the JSON below (stored locally in DPAPI vault).",
+    uploadJson: "Select JSON File",
+    pasteLabel: "Desktop Client JSON",
+    pastePlaceholder: "{\"installed\":{\"client_id\":\"...\",\"client_secret\":\"...\"}}",
+    saveButton: "Save Securely",
+    saving: "Saving...",
+    cancel: "Cancel",
+    invalidJson: "Enter a valid Google Desktop OAuth JSON payload.",
+    saved: "OAuth client saved to local vault.",
+    connectWindowOpened: "Authorization window opened in browser."
+  },
+  queue: {
+    title: "Smart Job Queue",
+    subtitle: "Parallel scheduler & conflict protection",
+    runningTitle: "Running (Parallel)",
+    queuedTitle: "Queued",
+    recentTitle: "Recent Activity",
+    emptyRunning: "No jobs running right now.",
+    emptyQueued: "Queue is empty.",
+    emptyRecent: "No completed jobs yet.",
+    heavyLimitLabel: "Parallel Heavy Job Limit",
+    heavyLimitHint: "Concurrent slots for FFmpeg render & AI edit tasks (1–4).",
+    reasonResource: "Resource limit",
+    reasonConflict: "Project lock",
+    heavyBadge: "Heavy",
+    lightBadge: "Light",
+    cancel: "Cancel",
+    retry: "Retry",
+    types: {
+      ai_generate: "AI Edit",
+      render: "MP4 Render",
+      publish: "YouTube Publish",
+      channel_check: "Channel Check",
+      revise: "New Version",
+      package_ai: "AI Package"
+    }
+  },
+  studio: {
+    backDrafts: "Drafts",
+    saved: "Changes saved.",
+    saveChanges: "Save",
+    steps: {
+      1: "1. Media",
+      2: "2. Studio & Timeline",
+      3: "3. Title & Cover",
+      4: "4. Publish"
+    },
+    layouts: {
+      balanced: "Balanced",
+      gallery: "Gallery",
+      timeline: "Timeline"
+    },
+    step1: {
+      title: "Source Media",
+      subtitle: "Add raw clips, then move into the full-screen editing workbench.",
+      dropTitle: "Drop videos here",
+      dropHint: "MP4, MOV, MKV, WEBM supported",
+      pickFiles: "Pick Videos",
+      emptyMedia: "No source videos added yet.",
+      remove: "Remove",
+      goToStudio: "Open Studio"
+    },
+    step2: {
+      shelfVideos: "Videos",
+      shelfShorts: "Shorts",
+      emptyShelf: "No items",
+      noPreviewMedia: "Add a video in 1. Media to preview.",
+      frame169: "16:9",
+      frame916: "9:16 Shorts",
+      playClipLoop: "Loop Active Cut",
+      stopLoop: "Stop Loop",
+      actionsTitle: "Approve & Actions",
+      renderButton: "Render MP4",
+      rendering: "Queued Render...",
+      goPackage: "Go to Title & Cover",
+      aiCardTitle: "AI Shorts & Edit",
+      formatLabel: "Format",
+      targetClipsLabel: "Target Clips",
+      paceLabel: "Pace",
+      generateButton: "Generate AI Edit",
+      generating: "Queueing...",
+      needMediaWarning: "Add at least one video first.",
+      tracksTitle: "Timeline & Cuts",
+      addSegment: "Add Cut",
+      emptySegments: "No cuts yet. Run AI Edit or click + Add Cut.",
+      hookScore: "Score",
+      start: "In",
+      end: "Out",
+      included: "Included",
+      excluded: "Excluded",
+      moveLeft: "Move left",
+      moveRight: "Move right",
+      deleteSegment: "Delete cut",
+      newSegmentDefault: "Cut",
+      volume: "Vol"
+    },
+    revision: {
+      cardTitle: "Edit Video · New Version",
+      targetVideo: "Video",
+      targetShort: "Short",
+      originalLabel: "Original",
+      activeBadge: "Active",
+      notePlaceholder: "What should change?",
+      markTimestamp: "Mark Current Time",
+      createButton: "Create New Version",
+      creating: "Creating...",
+      historyTitle: "Version History",
+      emptyHistory: "Your first edit saves the current version as v1 automatically.",
+      switchSuccess: "Version switched.",
+      deleteTitle: "Delete version",
+      clearTimestamp: "Clear timestamp",
+      presets: {
+        tighter_hook: "Tighter Hook",
+        faster_pace: "Faster Pace",
+        add_captions: "Caption Boost",
+        punchier_audio: "Punchier Audio",
+        reframe_9_16: "Reframe 9:16"
+      }
+    },
+    step3: {
+      title: "YouTube Title & Cover",
+      subtitle: "AI title options, description, playlists, and live card preview.",
+      regenerateAll: "Regenerate All with AI",
+      regenerating: "Generating...",
+      videoTitle: "Video Title",
+      videoTitlePlaceholder: "Write a compelling YouTube title...",
+      aiTitlesButton: "Generate Titles with AI",
+      titleOptionsLabel: "Title Options",
+      titleOptionsHint: "Click to select",
+      description: "Description",
+      descriptionPlaceholder: "Summary, timestamps, and links...",
+      aiDescButton: "Regenerate Description",
+      pinnedComment: "Pinned Comment",
+      pinnedCommentPlaceholder: "First comment to pin after publishing...",
+      copy: "Copy",
+      copied: "Copied to clipboard.",
+      angleBracketWarning: "YouTube titles and descriptions cannot contain < or > characters.",
+      cleanTags: "Clean Tags",
+      tagsCleaned: "Tags cleaned.",
+      byteUnit: "byte",
+      tagsOverLimit: "500 byte limit exceeded",
+      descOverLimit: "5000 byte limit exceeded",
+      category: "Category",
+      defaultLanguage: "Video Language",
+      madeForKids: "Made for Kids",
+      madeForKidsHint: "COPPA compliance: Is this video made for kids?",
+      containsSyntheticMedia: "Altered / Synthetic Media",
+      containsSyntheticMediaHint: "Label if it contains realistic AI audio or visuals.",
+      relatedVideo: "Related Video / Episode",
+      relatedVideoNone: "Select sibling project (optional)",
+      relatedVideoCustomId: "Custom YouTube Video ID",
+      relatedVideoCopyTitle: "Copy Title",
+      tags: "Tags",
+      tagsPlaceholder: "Add tag (Enter)",
+      addTag: "Add",
+      shortsToggle: "YouTube Shorts (#Shorts)",
+      shortsHint: "Mark for vertical Shorts feed.",
+      privacy: "Visibility",
+      privacyPrivate: "Private",
+      privacyUnlisted: "Unlisted",
+      privacyPublic: "Public",
+      privacyScheduled: "Scheduled",
+      scheduleAt: "Publish Date",
+      playlistsTitle: "YouTube Playlists",
+      playlistsSearchPlaceholder: "Search playlists...",
+      playlistsSelected: "selected",
+      playlistsMaxHint: "You can select up to 10 playlists.",
+      playlistsEmpty: "No playlists found for this channel.",
+      playlistsLoading: "Loading playlists...",
+      playlistsNoChannel: "Connect or select a YouTube channel to manage playlists.",
+      newPlaylistPlaceholder: "New playlist name...",
+      addPlaylist: "Add",
+      playlistAdded: "Playlist created.",
+      thumbnailTitle: "Thumbnail",
+      thumbnailBriefPlaceholder: "Thumbnail focus (optional)...",
+      aiThumbnailButton: "Generate New Thumbnail",
+      uploadThumbnail: "Upload Image",
+      captureFrame: "Capture Frame",
+      captureFrameNoMedia: "Select a video media first to capture a frame.",
+      thumbnailUploaded: "Custom thumbnail uploaded.",
+      frameCaptured: "Player frame added as thumbnail.",
+      thumbnailTooLarge: "Image exceeds the 4 MB size limit.",
+      frameLabel: "Video Frame",
+      previewTitle: "Live YouTube Preview",
+      previewChannelFallback: "Your YouTube Channel",
+      previewJustNow: "Just now",
+      approvalTitle: "Package Ready",
+      approvalHint: "Saved metadata is used when publishing to YouTube.",
+      savePackage: "Save Package",
+      goPublish: "Go to Publish",
+      aiQueued: "AI package generation queued."
+    },
+    step4: {
+      title: "Approve & Publish",
+      subtitle: "Nothing is uploaded to YouTube without your explicit approval.",
+      rendersTitle: "Rendered Exports",
+      noRenders: "No rendered MP4 exports yet.",
+      goRender: "Render in Studio",
+      channelCardTitle: "Target Channel & Permissions",
+      permissionCheck: "Upload Permissions",
+      approvalLabel: "I reviewed the title, description, selected export, and visibility settings and approve uploading to YouTube.",
+      publishButton: "Upload to YouTube",
+      publishing: "Uploading...",
+      receiptsTitle: "Live Job & Publish History",
+      noReceipts: "No publish records yet.",
+      noChannelWarning: "Connect a YouTube channel from the Channel Hub first.",
+      selectRenderWarning: "Select at least one MP4 export.",
+      pinnedCommentTitle: "Pinned Comment"
+    }
+  },
+  settings: {
+    title: "Settings",
+    subtitle: "Workspace folder, appearance, YouTube OAuth, and media engine.",
+    workspaceSection: "Workspace Folder",
+    workspacePathLabel: "Active Location",
+    workspaceChange: "Change Folder",
+    importModeLabel: "Default Import Mode",
+    appearanceSection: "Appearance & Language",
+    themeLabel: "Theme",
+    themeDark: "Dark",
+    themeLight: "Light",
+    themeSystem: "System",
+    languageLabel: "Language",
+    oauthSection: "YouTube OAuth Client",
+    oauthDesc: "Store your Google Cloud Desktop OAuth JSON locally.",
+    mediaEngineSection: "Media Engine",
+    mediaEngineDesc: "FFmpeg, FFprobe, and Whisper availability.",
+    audioSection: "OBS / Audio Profile",
+    audioProfileLabel: "Audio Track Profile",
+    audioProfileHint: "Mixes multi-track OBS stems cleanly at 48 kHz broadcast-safe without double-mixing track 0.",
+    audioProfiles: {
+      auto: "Auto Detect",
+      single: "Single Track (Standard)",
+      obs_game_discord_mic: "OBS 4-Track: Game / Discord / Mic",
+      obs_discord_game_mic: "OBS 4-Track: Discord / Game / Mic"
+    },
+    available: "Ready",
+    notFound: "Not found",
+    advancedSection: "Advanced AI Provider",
+    advancedHint: "Default: Auto (CLI / Local Engine)",
+    aiProviderLabel: "Preferred Provider",
+    aiProviderAuto: "Auto (Recommended)",
+    updatesSection: "App & Auto Updates",
+    updatesDesc: "Downloads new releases in the background and installs them on restart.",
+    currentVersion: "Current Version",
+    updateCheck: "Check for Updates",
+    updateChecking: "Checking...",
+    updateDownloading: "Downloading...",
+    updateInstall: "Install & Restart",
+    updateInstalling: "Installing...",
+    updateStatusIdle: "Idle",
+    updateStatusUpToDate: "Up to date",
+    updateStatusReady: "Ready",
+    updateStatusDevelopment: "Development Mode",
+    updateStatusPackageManager: "Package Manager",
+    updateStatusError: "Error",
+    updateErrorDownload: "Failed to download the update package.",
+    updateErrorInstall: "Failed to install the update.",
+    updateErrorBusy: "Another update operation is already running.",
+    updateErrorGeneric: "Could not check for updates.",
+    updatePillTitle: "New version ready to install",
+    saved: "Settings saved."
+  },
+  errors: {
+    bootstrapFailed: "Failed to connect to local API runtime.",
+    retry: "Retry",
+    generic: "An unexpected error occurred."
+  }
 };
-export type Language = "tr" | "en";
-export const dictionaries = { tr, en };
-export const kindKeys = { "brand-voice": "brandVoice", audience: "audience", decision: "decision", "edit-history": "editHistory", publication: "publication" } as const;
+
+export const dictionaries: Record<Language, Dictionary> = { tr, en };

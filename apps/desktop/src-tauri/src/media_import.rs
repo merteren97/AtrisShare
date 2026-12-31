@@ -1,5 +1,7 @@
 use crate::runtime::{Runtime, RuntimeConfig};
 use std::{fs::File, path::Path, time::Duration};
+use tauri::Manager;
+use tauri_plugin_dialog::DialogExt;
 
 fn import(
     config: RuntimeConfig,
@@ -74,6 +76,54 @@ pub async fn native_import_media(
     tauri::async_runtime::spawn_blocking(move || import(config, path, account_id, project_id))
         .await
         .map_err(|_| "operation_failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn native_pick_workspace_folder(window: tauri::Window) -> Result<Option<String>, String> {
+    if window.label() != "main" {
+        return Err("forbidden".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = app.dialog().file().blocking_pick_folder();
+        match selected {
+            Some(path) => path
+                .into_path()
+                .map(|p| Some(p.to_string_lossy().into_owned()))
+                .map_err(|_| "invalid_workspace_path".to_owned()),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|_| "operation_failed".to_owned())?
+}
+
+#[tauri::command]
+pub async fn native_pick_video_files(window: tauri::Window) -> Result<Vec<String>, String> {
+    if window.label() != "main" {
+        return Err("forbidden".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let selected = app
+            .dialog()
+            .file()
+            .add_filter("Video Files", &["mp4", "mov", "mkv", "webm", "avi", "m4v"])
+            .blocking_pick_files();
+        match selected {
+            Some(paths) => paths
+                .into_iter()
+                .map(|path| {
+                    path.into_path()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .map_err(|_| "invalid_media_path".to_owned())
+                })
+                .collect(),
+            None => Ok(Vec::new()),
+        }
+    })
+    .await
+    .map_err(|_| "operation_failed".to_owned())?
 }
 
 #[cfg(test)]
