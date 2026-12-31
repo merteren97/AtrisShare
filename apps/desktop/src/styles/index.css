@@ -147,14 +147,18 @@
   min-height: var(--topbar-h);
   max-height: var(--topbar-h);
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) auto minmax(180px, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 0 12px;
   border-radius: 14px;
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
   flex: none;
+}
+
+.topbar-shell > * {
+  min-width: 0;
 }
 
 .dark .topbar-shell {
@@ -165,9 +169,11 @@
   background: rgba(255, 255, 255, 0.88);
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 1440px) {
   .topbar-shell {
-    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     gap: 8px;
     padding: 0 10px;
   }

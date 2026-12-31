@@ -114,21 +114,19 @@ export function AiSelectorPopover({
           setOpen(next);
           if (next) onRefresh();
         }}
-        title={dict.aiSelector.tooltip}
+        title={`${dict.aiSelector.tooltip} (${pillLabel})`}
         aria-expanded={open}
         aria-haspopup="menu"
-        className={`flex h-7.5 items-center gap-1.5 rounded-full border px-2.5 text-[11.5px] font-semibold transition-all lg:px-3 ${
+        className={`flex h-7.5 items-center justify-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-semibold transition-all 2xl:rounded-full 2xl:px-3 ${
           open
             ? "border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)] shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]"
             : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
         }`}
       >
-        <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-        <span className="hidden lg:inline">{dict.aiSelector.buttonPrefix}</span>
-        <span className="hidden opacity-50 lg:inline">·</span>
-        <span className="hidden max-w-[116px] truncate lg:inline">{pillLabel}</span>
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+        <span className="hidden max-w-[132px] truncate 2xl:inline">{pillLabel}</span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 ${
+          className={`hidden h-3 w-3 shrink-0 opacity-70 transition-transform duration-150 2xl:inline ${
             open ? "rotate-180" : ""
           }`}
         />

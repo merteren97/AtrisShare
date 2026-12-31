@@ -2,34 +2,48 @@ import { useState, type DragEvent } from "react";
 import { motion } from "framer-motion";
 import {
   ArrowRight,
+  BarChart3,
   CheckCircle2,
   Clapperboard,
   Film,
+  FolderKanban,
+  Layers,
   Plus,
   Trash2,
   UploadCloud
 } from "lucide-react";
+import { BlueprintsView } from "../components/BlueprintsView.tsx";
+import { ChannelAnalyticsView } from "../components/ChannelAnalyticsView.tsx";
 import type { Dictionary } from "../i18n.ts";
 import { getMediaThumbUrl } from "../lib/api.ts";
 import { formatRelativeDate } from "../lib/format.ts";
 import type {
+  ChannelStrategyProfile,
   DraftFilter,
   Language,
   ProjectFormat,
-  ProjectSummary
+  ProjectSummary,
+  YouTubeChannel
 } from "../lib/types.ts";
+
+export type ChannelViewTab = "drafts" | "blueprints" | "analytics";
 
 interface ChannelDraftsViewProps {
   dict: Dictionary;
   language: Language;
   filter: DraftFilter;
   projects: ProjectSummary[];
+  activeChannel: YouTubeChannel | null;
+  syncJobActive: boolean;
   busyAction: string | null;
   onQuickImportFiles: (files: File[]) => void;
   onQuickPickVideos: () => void;
   onCreateDraft: () => void;
   onOpenProject: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
+  onSyncStarted: () => void;
+  onStartShortWithStrategy: (strategy: ChannelStrategyProfile) => void;
+  onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
 function formatBadge(dict: Dictionary, format: ProjectFormat): string {
@@ -43,14 +57,20 @@ export function ChannelDraftsView({
   language,
   filter,
   projects,
+  activeChannel,
+  syncJobActive,
   busyAction,
   onQuickImportFiles,
   onQuickPickVideos,
   onCreateDraft,
   onOpenProject,
-  onDeleteProject
+  onDeleteProject,
+  onSyncStarted,
+  onStartShortWithStrategy,
+  onNotify
 }: ChannelDraftsViewProps) {
   const [dragging, setDragging] = useState(false);
+  const [tab, setTab] = useState<ChannelViewTab>("drafts");
 
   const visibleProjects = projects.filter((p) => {
     if (filter === "ready") return p.exportCount > 0;
@@ -73,7 +93,69 @@ export function ChannelDraftsView({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto">
+    <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+      {/* Header Segmented Switcher: Taslaklar | Blueprints | Kanal & Analitik */}
+      <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 px-4 py-2.5 sm:px-6 md:px-8">
+        <div className="mx-auto flex w-full max-w-[1280px] items-center justify-between gap-3">
+          <div className="flex items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+            {(
+              [
+                ["drafts", dict.drafts.tabs.drafts, FolderKanban],
+                ["blueprints", dict.drafts.tabs.blueprints, Layers],
+                ["analytics", dict.drafts.tabs.analytics, BarChart3]
+              ] as const
+            ).map(([id, label, Icon]) => {
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  className={`relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors ${
+                    active ? "text-white" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="channel-view-tab-pill"
+                      className="btn-crimson absolute inset-0 rounded-full"
+                      transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                    />
+                  )}
+                  <Icon className="relative z-10 h-3.5 w-3.5" />
+                  <span className="relative z-10">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {activeChannel && (
+            <span className="hidden truncate text-[12px] font-medium text-[var(--text-muted)] sm:inline">
+              {activeChannel.title}
+              {activeChannel.handle ? ` · ${activeChannel.handle}` : ""}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {tab === "blueprints" ? (
+        <BlueprintsView
+          dict={dict}
+          channel={activeChannel}
+          onNotify={onNotify}
+        />
+      ) : tab === "analytics" ? (
+        <ChannelAnalyticsView
+          dict={dict}
+          language={language}
+          channel={activeChannel}
+          syncJobActive={syncJobActive}
+          onSyncStarted={onSyncStarted}
+          onStartShortWithStrategy={onStartShortWithStrategy}
+          onNotify={onNotify}
+        />
+      ) : (
+      <div className="flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-[1280px] flex-col gap-5 px-4 py-5 sm:px-6 md:px-8">
         {/* Floating Dashed-Border Dropzone Island */}
         <section
@@ -229,6 +311,8 @@ export function ChannelDraftsView({
           </section>
         )}
       </div>
+      </div>
+      )}
     </div>
   );
 }

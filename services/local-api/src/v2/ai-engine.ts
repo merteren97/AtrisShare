@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
@@ -17,6 +17,11 @@ import type {
   AiProvidersResponse,
   AspectRatio,
   AudioProfile,
+  BlueprintBlock,
+  BlueprintKind,
+  BlueprintSplitMode,
+  ChannelAnalyticsResponse,
+  ChannelStrategyProfile,
   InstallToolTarget,
   Language,
   Pacing,
@@ -25,6 +30,7 @@ import type {
   RevisionPreset,
   RevisionTargetType,
   ThumbnailOption,
+  V2Blueprint,
   V2Export,
   V2Job,
   V2Media,
@@ -32,6 +38,7 @@ import type {
   YouTubePackage
 } from "./types.js";
 import { resolveMediaToolBinary, type WorkspaceManager } from "./workspace.js";
+import { buildChannelStrategy } from "./youtube-hub.js";
 
 /** Internal background skill registry — never exposed as editable prompts/files in foreground UI. */
 interface InternalSkill {
@@ -229,24 +236,26 @@ function generateTitleOptions(
   projectTitle: string,
   format: ProjectFormat,
   language: Language,
-  brief?: string
+  brief?: string,
+  strategy?: ChannelStrategyProfile | null
 ): string[] {
   const isShorts = format === "shorts";
   const base = (projectTitle.replace(/#shorts/gi, "").trim() || (language === "tr" ? "Yeni Video" : "New Video")).slice(0, 62);
   const briefHint = brief?.trim() ? brief.trim().slice(0, 28) : "";
+  const topKeyword = strategy?.topKeywords.find(kw => !base.toLowerCase().includes(kw.toLowerCase())) ?? "";
   const suffix = isShorts ? " #Shorts" : "";
 
   const raw = language === "tr"
     ? [
         briefHint ? `${base}: ${briefHint} — Bunu Beklemiyordunuz` : `${base}: Kimsenin Konuşmadığı Detay`,
         `${base} | 60 Saniyede Net Özet`,
-        `3 Adımda ${base}${briefHint ? ` (${briefHint})` : ""}`,
+        topKeyword ? `${base} (${topKeyword}) — 3 Kritik İpucu` : `3 Adımda ${base}${briefHint ? ` (${briefHint})` : ""}`,
         `${base}${suffix || " — Hızlı Bakış"}`
       ]
     : [
         briefHint ? `${base}: ${briefHint} — What Everyone Missed` : `${base}: The Detail Everyone Missed`,
         `${base} | Clear Breakdown in 60 Seconds`,
-        `3 Fast Takeaways From ${base}${briefHint ? ` (${briefHint})` : ""}`,
+        topKeyword ? `${base} (${topKeyword}) — 3 Fast Takeaways` : `3 Fast Takeaways From ${base}${briefHint ? ` (${briefHint})` : ""}`,
         `${base}${suffix || " — Quick Cut"}`
       ];
 
@@ -263,7 +272,8 @@ function generateDescriptionAndMeta(
   format: ProjectFormat,
   segments: V2Segment[],
   language: Language,
-  brief?: string
+  brief?: string,
+  strategy?: ChannelStrategyProfile | null
 ): { description: string; tags: string[]; pinnedComment: string } {
   const isShorts = format === "shorts";
   const cleanTitle = projectTitle.replace(/#shorts/gi, "").trim() || (language === "tr" ? "Yeni Video" : "New Video");
@@ -301,10 +311,11 @@ function generateDescriptionAndMeta(
   }
 
   const baseTag = cleanTitle.toLowerCase().replace(/[^a-z0-9ğüşıöç\s]/gi, "").split(/\s+/).filter(Boolean).slice(0, 3);
+  const strategyTags = strategy?.topKeywords.slice(0, 5) ?? [];
   const defaultTags = language === "tr"
     ? (isShorts ? ["shorts", "youtube shorts", "kısa video", "türkçe", "atrisshare"] : ["youtube", "video kurgu", "türkçe", "atrisshare"])
     : (isShorts ? ["shorts", "youtube shorts", "short clip", "atrisshare"] : ["youtube", "video editing", "atrisshare"]);
-  const tags = [...new Set([...baseTag, ...defaultTags])].slice(0, 12);
+  const tags = [...new Set([...baseTag, ...strategyTags, ...defaultTags])].slice(0, 12);
 
   const pinnedComment = language === "tr"
     ? (brief?.trim()
@@ -747,14 +758,32 @@ function computeRevisionTransform(input: {
   };
 }
 
+function parseGoalDurationSec(goal: string, fallbackSec: number): number {
+  const minMatch = /(\d+(?:[.,]\d+)?)\s*(?:dk|dakika|min|mins|minute|minutes)\b/i.exec(goal);
+  if (minMatch?.[1]) {
+    const val = Number(minMatch[1].replace(",", "."));
+    if (Number.isFinite(val) && val > 0) return Math.min(36000, Math.max(10, Math.round(val * 60)));
+  }
+  const secMatch = /(\d+(?:[.,]\d+)?)\s*(?:sn|saniye|sec|secs|second|seconds)\b/i.exec(goal);
+  if (secMatch?.[1]) {
+    const val = Number(secMatch[1].replace(",", "."));
+    if (Number.isFinite(val) && val > 0) return Math.min(36000, Math.max(10, Math.round(val)));
+  }
+  return fallbackSec;
+}
+
 function buildSegmentsFromMedia(
   media: V2Media[],
   targetClips: number,
   format: ProjectFormat,
   pacing: Pacing,
-  language: Language
+  language: Language,
+  strategy?: ChannelStrategyProfile | null,
+  blueprint?: V2Blueprint | null,
+  sourceMediaId?: string | null
 ): Array<{
   mediaId: string;
+  parentMediaId: string | null;
   label: string;
   startSec: number;
   endSec: number;
@@ -763,10 +792,76 @@ function buildSegmentsFromMedia(
   included: boolean;
   orderIndex: number;
 }> {
-  const aspectRatio: AspectRatio = format === "shorts" ? "9:16" : "16:9";
-  const desiredLen = format === "shorts"
-    ? (pacing === "fast" ? 18 : pacing === "balanced" ? 32 : 48)
-    : (pacing === "fast" ? 45 : pacing === "balanced" ? 90 : 150);
+  const aspectRatio: AspectRatio = blueprint
+    ? (blueprint.kind === "short" ? "9:16" : "16:9")
+    : (format === "shorts" ? "9:16" : "16:9");
+
+  const segments: Array<{
+    mediaId: string;
+    parentMediaId: string | null;
+    label: string;
+    startSec: number;
+    endSec: number;
+    aspectRatio: AspectRatio;
+    hookScore: number;
+    included: boolean;
+    orderIndex: number;
+  }> = [];
+
+  if (media.length === 0) return segments;
+
+  const sourcePool = sourceMediaId
+    ? (() => {
+        const hit = media.find(m => m.id === sourceMediaId);
+        return hit ? [hit] : media;
+      })()
+    : media;
+
+  if (blueprint && blueprint.structure.length > 0 && blueprint.splitMode !== "single") {
+    const totalMediaDur = Math.max(4, sourcePool[0]!.durationSec || 60);
+    const totalBlockDur = Math.max(1, blueprint.structure.reduce((acc, b) => acc + Math.max(1, b.durationSec), 0));
+    const scale = totalBlockDur > totalMediaDur ? totalMediaDur / totalBlockDur : 1;
+    let cursor = 0;
+
+    for (let i = 0; i < blueprint.structure.length; i++) {
+      const block = blueprint.structure[i]!;
+      const item = sourcePool[i % sourcePool.length]!;
+      const dur = Math.max(4, item.durationSec || 60);
+      const rawLen = Math.max(1, block.durationSec * scale);
+      const startSec = round2(Math.min(cursor, Math.max(0, dur - 1)));
+      const endSec = round2(Math.min(dur, Math.max(startSec + 0.5, startSec + rawLen)));
+      cursor = endSec;
+      const hookScore = block.type === "cold_open"
+        ? 96
+        : block.type === "intro"
+          ? 88
+          : block.type === "chapter"
+            ? 84
+            : block.type === "effects_audio"
+              ? 80
+              : 76;
+      segments.push({
+        mediaId: item.id,
+        parentMediaId: sourceMediaId ?? null,
+        label: block.label,
+        startSec,
+        endSec,
+        aspectRatio,
+        hookScore,
+        included: true,
+        orderIndex: i
+      });
+    }
+    return segments;
+  }
+
+  const desiredLen = blueprint
+    ? Math.max(5, blueprint.targetDurationSec)
+    : format === "shorts"
+      ? (strategy
+        ? Math.min(55, Math.max(18, strategy.optimalShortDurationSec))
+        : (pacing === "fast" ? 18 : pacing === "balanced" ? 32 : 48))
+      : (pacing === "fast" ? 45 : pacing === "balanced" ? 90 : 150);
 
   const labelTemplatesTr = {
     shorts: ["Güçlü Giriş Kancası", "Ana Vurgu Anı", "Zirve Tepki Kesiti", "Sürpriz Dönüş", "Kapanış Çağrısı"],
@@ -780,34 +875,24 @@ function buildSegmentsFromMedia(
   };
   const labels = (language === "tr" ? labelTemplatesTr : labelTemplatesEn)[format];
 
-  const segments: Array<{
-    mediaId: string;
-    label: string;
-    startSec: number;
-    endSec: number;
-    aspectRatio: AspectRatio;
-    hookScore: number;
-    included: boolean;
-    orderIndex: number;
-  }> = [];
-
-  if (media.length === 0) return segments;
-
   const count = Math.min(Math.max(1, targetClips), 12);
   for (let i = 0; i < count; i++) {
-    const item = media[i % media.length]!;
+    const item = sourcePool[i % sourcePool.length]!;
     const dur = Math.max(4, item.durationSec || 15);
-    const slotCount = Math.ceil(count / media.length);
-    const slotIndex = Math.floor(i / media.length);
+    const slotCount = Math.ceil(count / sourcePool.length);
+    const slotIndex = Math.floor(i / sourcePool.length);
     const maxSeg = Math.max(2, Math.min(desiredLen, dur / Math.max(1, slotCount)));
     const startRaw = (dur / Math.max(1, slotCount)) * slotIndex;
     const startSec = Math.round(Math.min(Math.max(0, startRaw), Math.max(0, dur - 2)) * 100) / 100;
     const endSec = Math.round(Math.min(dur, Math.max(startSec + 1, startSec + maxSeg)) * 100) / 100;
     const hookScore = Math.max(62, Math.min(98, 94 - i * 4 + (pacing === "fast" ? 2 : 0)));
-    const baseLabel = labels[i % labels.length] ?? `Clip ${i + 1}`;
+    const baseLabel = (blueprint?.structure[i % Math.max(1, blueprint.structure.length)]?.label)
+      ?? labels[i % labels.length]
+      ?? `Clip ${i + 1}`;
     segments.push({
       mediaId: item.id,
-      label: i >= labels.length ? `${baseLabel} #${i + 1}` : baseLabel,
+      parentMediaId: sourceMediaId ?? null,
+      label: i >= labels.length && !blueprint ? `${baseLabel} #${i + 1}` : baseLabel,
       startSec,
       endSec,
       aspectRatio,
@@ -824,7 +909,8 @@ function buildYouTubePackage(
   projectTitle: string,
   format: ProjectFormat,
   segmentCount: number,
-  language: Language
+  language: Language,
+  strategy?: ChannelStrategyProfile | null
 ): YouTubePackage {
   const isShorts = format === "shorts";
   const aspectRatio: AspectRatio = isShorts ? "9:16" : "16:9";
@@ -841,9 +927,11 @@ function buildYouTubePackage(
       ? `${cleanTitle} — Packaged for YouTube Shorts with ${segmentCount} high-retention cuts.\n\nSubscribe and leave a comment!\n#Shorts #YouTubeShorts #AtrisShare`
       : `${cleanTitle} — Edited with AtrisShare across ${segmentCount} structured chapters.\n\nShare your thoughts in the comments!\n#YouTube #Video #AtrisShare`);
 
-  const tags = language === "tr"
+  const strategyTags = strategy?.topKeywords.slice(0, 4) ?? [];
+  const defaultTags = language === "tr"
     ? (isShorts ? ["shorts", "youtube shorts", "kısa video", "türkçe", "atrisshare"] : ["youtube", "video kurgu", "türkçe", "atrisshare"])
     : (isShorts ? ["shorts", "youtube shorts", "short clip", "atrisshare"] : ["youtube", "video editing", "atrisshare"]);
+  const tags = [...new Set([...strategyTags, ...defaultTags])].slice(0, 12);
 
   return {
     title,
@@ -890,10 +978,22 @@ export class AiEngine {
         pacing: Pacing;
         language: Language;
         provider?: string;
+        blueprintId?: string | null;
+        sourceMediaId?: string | null;
       };
       const projectId = job.projectId;
       const provider = payload.provider ?? this.store.getSettings().aiProvider;
-      return (ctx) => this.runAiJob(ctx, projectId, payload.format, payload.targetClips, payload.pacing, payload.language, provider);
+      return (ctx) => this.runAiJob(
+        ctx,
+        projectId,
+        payload.format,
+        payload.targetClips,
+        payload.pacing,
+        payload.language,
+        provider,
+        payload.blueprintId ?? null,
+        payload.sourceMediaId ?? null
+      );
     });
 
     this.queue.registerRetryFactory("render", (job) => {
@@ -947,6 +1047,134 @@ export class AiEngine {
   async discoverProviders(forceRefresh = false): Promise<AiProvidersResponse> {
     const settings = this.store.getSettings();
     return discoverAiProviders(settings.aiProvider, settings.aiModel, { forceRefresh });
+  }
+
+  generateBlueprint(
+    channelId: string,
+    input: { kind: BlueprintKind; goal: string },
+    analytics: ChannelAnalyticsResponse
+  ): V2Blueprint {
+    const { kind, goal } = input;
+    const strategy = analytics.strategy;
+    const keywords = strategy.topKeywords.slice(0, 5);
+    const keywordHint = keywords.length > 0 ? keywords.join(", ") : "";
+    const goalClean = goal.trim();
+
+    if (kind === "short") {
+      const fallbackDur = Math.min(59, Math.max(15, strategy.optimalShortDurationSec || 30));
+      const targetDurationSec = Math.min(180, parseGoalDurationSec(goalClean, fallbackDur));
+      const hookSec = Math.min(5, Math.max(2, Math.round(targetDurationSec * 0.12)));
+      const outroSec = Math.min(6, Math.max(2, Math.round(targetDurationSec * 0.15)));
+      const coreSec = Math.max(5, targetDurationSec - hookSec - outroSec);
+      const structure: BlueprintBlock[] = [
+        {
+          id: `blk-${randomUUID().slice(0, 8)}`,
+          type: "cold_open",
+          label: "Yüksek Etkili Kanca",
+          durationSec: hookSec,
+          notes: `Hedef: ${goalClean.slice(0, 120)}`
+        },
+        {
+          id: `blk-${randomUUID().slice(0, 8)}`,
+          type: "chapter",
+          label: "Ana Vurgu & Tempo",
+          durationSec: coreSec,
+          notes: `Önerilen tempo: ${strategy.recommendedPacing}${keywordHint ? ` · Anahtar kelimeler: ${keywordHint}` : ""}`
+        },
+        {
+          id: `blk-${randomUUID().slice(0, 8)}`,
+          type: "outro",
+          label: "Kapanış / CTA",
+          durationSec: outroSec,
+          notes: "Hızlı yorum/abone çağrısı veya döngü geçişi"
+        }
+      ];
+      const rulesParts = [
+        `Hedef: ${goalClean}`,
+        `Analiz verisine göre ideal Short süresi: ~${targetDurationSec} sn, tempo: ${strategy.recommendedPacing}.`,
+        keywordHint ? `Öne çıkan kanal anahtar kelimeleri: ${keywordHint}.` : ""
+      ].filter(Boolean);
+      return this.store.createBlueprint({
+        channelId,
+        name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${targetDurationSec} sn Short)`,
+        kind: "short",
+        targetDurationSec,
+        splitMode: "single",
+        structure,
+        rulesText: rulesParts.join(" "),
+        audioSfxNotes: strategy.recommendedPacing === "fast"
+          ? "İlk 1. saniyede hit efekti, hızlı kesitlerde mikro whoosh, konuşma öne çıkarılmış miks."
+          : "Temiz konuşma miksi, yumuşak geçiş efektleri ve arka planda -18 dB tempo müziği.",
+        isDefault: false
+      });
+    }
+
+    const fallbackVideoDur = strategy.recommendedPacing === "fast" ? 900 : strategy.recommendedPacing === "story" ? 1500 : 1200;
+    const targetDurationSec = Math.max(60, parseGoalDurationSec(goalClean, fallbackVideoDur));
+    const coldOpenSec = Math.min(35, Math.max(15, Math.round(targetDurationSec * 0.025)));
+    const introSec = Math.min(30, Math.max(12, Math.round(targetDurationSec * 0.02)));
+    const effectsSec = Math.min(90, Math.max(20, Math.round(targetDurationSec * 0.04)));
+    const outroSec = Math.min(45, Math.max(15, Math.round(targetDurationSec * 0.03)));
+    const chaptersTotal = Math.max(30, targetDurationSec - coldOpenSec - introSec - effectsSec - outroSec);
+    const splitMode: BlueprintSplitMode = /sahne|scene/i.test(goalClean) ? "scenes" : "chapters";
+    const minsLabel = Math.max(1, Math.round(targetDurationSec / 60));
+
+    const structure: BlueprintBlock[] = [
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "cold_open",
+        label: "Cold Open / Önizleme",
+        durationSec: coldOpenSec,
+        notes: `En güçlü anı ilk ${coldOpenSec} saniyede göster (${goalClean.slice(0, 100)})`
+      },
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "intro",
+        label: "Intro / Bölüm Vaadi",
+        durationSec: introSec,
+        notes: keywordHint ? `Kanal anahtar kelimelerini doğal kullan: ${keywordHint}` : "Bölümün konusunu ve kazanımını net aktar"
+      },
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "chapter",
+        label: splitMode === "scenes" ? "Ana Sahneler" : "Ana Bölümler",
+        durationSec: chaptersTotal,
+        notes: `Önerilen tempo: ${strategy.recommendedPacing}. İzleyici tutma ortalaması: ${analytics.summary.avgRetentionPct !== null ? `${analytics.summary.avgRetentionPct}%` : "yeni kanal"}`
+      },
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "effects_audio",
+        label: "Efekt & Müzik Vurguları",
+        durationSec: effectsSec,
+        notes: "Geçişlerde riser/whoosh ve doruk noktalarda vurgu"
+      },
+      {
+        id: `blk-${randomUUID().slice(0, 8)}`,
+        type: "outro",
+        label: "Outro / Sonraki Video",
+        durationSec: outroSec,
+        notes: "Kısa özet ve bitiş ekranı yönlendirmesi"
+      }
+    ];
+
+    const rulesParts = [
+      `Hedef: ${goalClean}`,
+      `Önerilen süre: ~${minsLabel} dk (${targetDurationSec} sn), tempo: ${strategy.recommendedPacing}.`,
+      keywordHint ? `Kanal analitiğinden top anahtar kelimeler: ${keywordHint}.` : "",
+      analytics.summary.avgRetentionPct !== null ? `Kanal ortalama tutma oranı: %${analytics.summary.avgRetentionPct}.` : ""
+    ].filter(Boolean);
+
+    return this.store.createBlueprint({
+      channelId,
+      name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${minsLabel} dk)`,
+      kind: "video",
+      targetDurationSec,
+      splitMode,
+      structure,
+      rulesText: rulesParts.join(" "),
+      audioSfxNotes: "Cold open sonunda riser, bölüm geçişlerinde whoosh, konuşma altında -18 dB müzik yatağı.",
+      isDefault: false
+    });
   }
 
   startToolInstall(tool: InstallToolTarget): V2Job {
@@ -1200,6 +1428,8 @@ export class AiEngine {
     targetClips: number;
     pacing: Pacing;
     language?: Language | undefined;
+    blueprintId?: string | null | undefined;
+    sourceMediaId?: string | null | undefined;
   }): V2Job {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
@@ -1208,13 +1438,17 @@ export class AiEngine {
     const settings = this.store.getSettings();
     const language = input.language ?? settings.language;
     const format = input.format ?? project.format;
+    const blueprintId = input.blueprintId ?? null;
+    const sourceMediaId = input.sourceMediaId ?? null;
     const firstSkill = INTERNAL_SKILLS[0]!;
     const payload = {
       format,
       targetClips: input.targetClips,
       pacing: input.pacing,
       language,
-      provider: settings.aiProvider
+      provider: settings.aiProvider,
+      blueprintId,
+      sourceMediaId
     };
 
     return this.queue.enqueue(
@@ -1230,7 +1464,7 @@ export class AiEngine {
         message: null,
         payloadJson: JSON.stringify(payload)
       },
-      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider)
+      (ctx) => this.runAiJob(ctx, projectId, format, input.targetClips, input.pacing, language, settings.aiProvider, blueprintId, sourceMediaId)
     );
   }
 
@@ -1241,7 +1475,9 @@ export class AiEngine {
     targetClips: number,
     pacing: Pacing,
     language: Language,
-    provider: string
+    provider: string,
+    blueprintId: string | null = null,
+    sourceMediaId: string | null = null
   ): Promise<void> {
     try {
       const detectedClis = provider === "local" ? [] : await detectLocalAiClis();
@@ -1268,11 +1504,31 @@ export class AiEngine {
         return;
       }
 
-      const generatedSegments = buildSegmentsFromMedia(project.media, targetClips, format, pacing, language);
+      const blueprint = blueprintId ? this.store.getBlueprint(blueprintId) : null;
+      const effectiveFormat: ProjectFormat = blueprint
+        ? (blueprint.kind === "short" ? "shorts" : "long")
+        : format;
+
+      const channelVideos = project.channelId ? this.store.listChannelVideos(project.channelId) : [];
+      const strategy = channelVideos.length > 0 ? buildChannelStrategy(channelVideos) : null;
+
+      const generatedSegments = buildSegmentsFromMedia(
+        project.media,
+        targetClips,
+        effectiveFormat,
+        pacing,
+        language,
+        strategy,
+        blueprint,
+        sourceMediaId
+      );
       const savedSegments = this.store.replaceSegments(projectId, generatedSegments);
-      const youtubePackage = buildYouTubePackage(project.title, format, savedSegments.length, language);
-      const aspectRatio: AspectRatio = format === "shorts" ? "9:16" : "16:9";
-      this.store.updateProject(projectId, { format, aspectRatio, youtubePackage });
+      const youtubePackage = buildYouTubePackage(project.title, effectiveFormat, savedSegments.length, language, strategy);
+      if (blueprint?.rulesText) {
+        youtubePackage.description = `${youtubePackage.description}\n\n[${blueprint.name}] ${blueprint.rulesText.slice(0, 240)}`.slice(0, 5000);
+      }
+      const aspectRatio: AspectRatio = effectiveFormat === "shorts" ? "9:16" : "16:9";
+      this.store.updateProject(projectId, { format: effectiveFormat, aspectRatio, youtubePackage });
 
       const finalStage = language === "tr" ? "Tamamlandı" : "Completed";
       ctx.complete({
@@ -1283,9 +1539,18 @@ export class AiEngine {
         resultJson: JSON.stringify({
           engine: engineLabel,
           segmentCount: savedSegments.length,
-          format,
+          format: effectiveFormat,
           aspectRatio,
-          detectedClis
+          blueprintId: blueprint?.id ?? null,
+          sourceMediaId,
+          detectedClis,
+          appliedStrategy: strategy
+            ? {
+                optimalShortDurationSec: strategy.optimalShortDurationSec,
+                recommendedPacing: strategy.recommendedPacing,
+                topKeywords: strategy.topKeywords
+              }
+            : null
         })
       });
     } catch (err) {
@@ -1539,11 +1804,14 @@ export class AiEngine {
       await this.sleep(Math.min(this.stageDelayMs, 40), ctx.signal);
       if (this.closed || ctx.isCancelled()) return;
 
+      const channelVideos = project.channelId ? this.store.listChannelVideos(project.channelId) : [];
+      const strategy = channelVideos.length > 0 ? buildChannelStrategy(channelVideos) : null;
+
       const current = project.youtubePackage;
       let nextPkg: YouTubePackage = { ...current };
 
       if (target === "titles" || target === "all") {
-        const titleOptions = generateTitleOptions(project.title, project.format, language, brief);
+        const titleOptions = generateTitleOptions(project.title, project.format, language, brief, strategy);
         nextPkg = {
           ...nextPkg,
           titleOptions,
@@ -1552,7 +1820,7 @@ export class AiEngine {
       }
 
       if (target === "description" || target === "all") {
-        const meta = generateDescriptionAndMeta(project.title, project.format, project.segments, language, brief);
+        const meta = generateDescriptionAndMeta(project.title, project.format, project.segments, language, brief, strategy);
         nextPkg = {
           ...nextPkg,
           description: meta.description,
@@ -1873,10 +2141,35 @@ export class AiEngine {
         error: null
       });
 
+      const renderedMediaId = randomUUID();
+      const probe = await this.workspace.probeMedia(outputPath);
+      const thumbPath = await this.workspace.extractThumbnail(projectId, outputPath, renderedMediaId);
+      const sourceParentMediaId = firstSeg.parentMediaId ?? firstMedia.id;
+      const renderedRole = aspectRatio === "9:16" ? "short" : "produced";
+      const safeOriginalName = label.toLowerCase().endsWith(".mp4") ? label : `${label}.mp4`;
+      const renderedMedia = this.store.addMedia({
+        id: renderedMediaId,
+        projectId,
+        filename: basename(outputPath),
+        originalName: safeOriginalName,
+        filePath: outputPath,
+        mimeType: "video/mp4",
+        bytes: fileInfo.size,
+        durationSec: probe.durationSec > 0 ? probe.durationSec : totalDuration,
+        width: probe.width,
+        height: probe.height,
+        fps: probe.fps,
+        hasAudio: probe.hasAudio,
+        thumbPath,
+        role: renderedRole,
+        parentMediaId: sourceParentMediaId,
+        blueprintId: null
+      });
+
       ctx.complete({
         stage: language === "tr" ? "Render tamamlandı" : "Render completed",
         message: label,
-        resultJson: JSON.stringify({ exportId: savedExport.id, bytes: savedExport.bytes })
+        resultJson: JSON.stringify({ exportId: savedExport.id, bytes: savedExport.bytes, renderedMediaId: renderedMedia.id })
       });
     } catch (err) {
       if (this.closed || ctx.isCancelled()) return;

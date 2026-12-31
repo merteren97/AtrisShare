@@ -6,11 +6,17 @@ import type {
   AiProvidersResponse,
   AppSettings,
   AspectRatio,
+  BlueprintBlock,
+  BlueprintKind,
+  BlueprintSplitMode,
+  ChannelAnalyticsResponse,
   ChannelPlaylist,
+  ChannelVideo,
   ExportItem,
   ImportMode,
   JobItem,
   MediaItem,
+  MediaRole,
   PaceMode,
   PackageAiTarget,
   PrepareNativeUpdateResult,
@@ -26,6 +32,7 @@ import type {
   ThumbnailOption,
   TimelineSegment,
   UpdateProgressPayload,
+  V2Blueprint,
   V2Revision,
   YouTubeHubState,
   YouTubePackage
@@ -311,10 +318,30 @@ export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSe
 }
 
 /* ── Response Normalizers (Backend v2 -> Frontend) ── */
-function normalizeMedia(raw: MediaItem & { bytes?: number }): MediaItem {
+function normalizeMedia(
+  raw: MediaItem & {
+    bytes?: number;
+    parent_media_id?: string | null;
+    blueprint_id?: string | null;
+  }
+): MediaItem {
+  const role: MediaRole =
+    raw.role === "produced" || raw.role === "short" ? raw.role : "raw";
   return {
     ...raw,
-    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0)
+    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0),
+    role,
+    parentMediaId: raw.parentMediaId ?? raw.parent_media_id ?? null,
+    blueprintId: raw.blueprintId ?? raw.blueprint_id ?? null
+  };
+}
+
+function normalizeSegment(
+  raw: TimelineSegment & { parent_media_id?: string | null }
+): TimelineSegment {
+  return {
+    ...raw,
+    parentMediaId: raw.parentMediaId ?? raw.parent_media_id ?? null
   };
 }
 
@@ -418,7 +445,7 @@ function normalizeProject(
     targetClips: raw.targetClips ?? Math.max(raw.segments?.length ?? 3, 1),
     media: (raw.media ?? []).map(normalizeMedia),
     exports: (raw.exports ?? []).map(normalizeExport),
-    segments: raw.segments ?? [],
+    segments: (raw.segments ?? []).map(normalizeSegment),
     revisions: (raw.revisions ?? []).map(normalizeRevision),
     youtubePackage: normalizePackage(raw.youtubePackage)
   };
@@ -476,6 +503,77 @@ export async function disconnectYouTubeChannel(channelId: string): Promise<YouTu
     { method: "DELETE" }
   );
   return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+}
+
+function normalizeChannelVideo(raw: Partial<ChannelVideo> & Record<string, unknown>): ChannelVideo {
+  return {
+    id: String(raw.id ?? ""),
+    channelId: String(raw.channelId ?? raw.channel_id ?? ""),
+    youtubeVideoId: String(raw.youtubeVideoId ?? raw.youtube_video_id ?? ""),
+    title: String(raw.title ?? ""),
+    thumbnailUrl: (raw.thumbnailUrl ?? raw.thumbnail_url ?? null) as string | null,
+    publishedAt: (raw.publishedAt ?? raw.published_at ?? null) as string | null,
+    durationSec: Number(raw.durationSec ?? raw.duration_sec ?? 0),
+    isShort: Boolean(raw.isShort ?? raw.is_short),
+    views: Number(raw.views ?? 0),
+    likes: Number(raw.likes ?? 0),
+    comments: Number(raw.comments ?? 0),
+    shares: Number(raw.shares ?? 0),
+    avgViewDurationSec:
+      raw.avgViewDurationSec !== undefined
+        ? (raw.avgViewDurationSec as number | null)
+        : raw.avg_view_duration_sec !== undefined
+          ? (raw.avg_view_duration_sec as number | null)
+          : null,
+    avgViewPercentage:
+      raw.avgViewPercentage !== undefined
+        ? (raw.avgViewPercentage as number | null)
+        : raw.avg_view_percentage !== undefined
+          ? (raw.avg_view_percentage as number | null)
+          : null,
+    subscribersGained: Number(raw.subscribersGained ?? raw.subscribers_gained ?? 0),
+    syncedAt: String(raw.syncedAt ?? raw.synced_at ?? "")
+  };
+}
+
+export async function getChannelAnalytics(channelId: string): Promise<ChannelAnalyticsResponse> {
+  const res = await apiRequest<ChannelAnalyticsResponse>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/analytics`
+  );
+  return {
+    summary: {
+      totalVideos: res.summary?.totalVideos ?? 0,
+      shortsCount: res.summary?.shortsCount ?? 0,
+      longformCount: res.summary?.longformCount ?? 0,
+      totalViews: res.summary?.totalViews ?? 0,
+      avgRetentionPct: res.summary?.avgRetentionPct ?? null,
+      avgEngagementPct: res.summary?.avgEngagementPct ?? null,
+      lastSyncedAt: res.summary?.lastSyncedAt ?? null
+    },
+    videos: Array.isArray(res.videos) ? res.videos.map((v) => normalizeChannelVideo(v as unknown as Record<string, unknown>)) : [],
+    strategy: {
+      optimalShortDurationSec: res.strategy?.optimalShortDurationSec ?? 28,
+      recommendedPacing: res.strategy?.recommendedPacing ?? "fast",
+      topKeywords: Array.isArray(res.strategy?.topKeywords) ? res.strategy.topKeywords : [],
+      shortsAvgViews: res.strategy?.shortsAvgViews ?? 0,
+      longformAvgViews: res.strategy?.longformAvgViews ?? 0,
+      shortsAvgRetentionPct: res.strategy?.shortsAvgRetentionPct ?? null,
+      longformAvgRetentionPct: res.strategy?.longformAvgRetentionPct ?? null,
+      insights: Array.isArray(res.strategy?.insights) ? res.strategy.insights : [],
+      topClipCandidates: Array.isArray(res.strategy?.topClipCandidates)
+        ? res.strategy.topClipCandidates.map((v) => normalizeChannelVideo(v as unknown as Record<string, unknown>))
+        : []
+    }
+  };
+}
+
+export async function syncChannelAnalytics(channelId: string): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/sync`,
+    { method: "POST" }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
 }
 
 /* ── Smart Queue API ── */
@@ -644,8 +742,11 @@ export async function uploadMediaFile(projectId: string, file: File): Promise<Me
   return normalizeMedia("media" in data ? data.media : data);
 }
 
-export async function deleteMedia(projectId: string, mediaId: string): Promise<void> {
-  await apiRequest<void>(
+export async function deleteMedia(
+  projectId: string,
+  mediaId: string
+): Promise<{ ok?: boolean; deletedMediaIds?: string[] }> {
+  return apiRequest<{ ok?: boolean; deletedMediaIds?: string[] }>(
     `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}`,
     { method: "DELETE" }
   );
@@ -654,7 +755,14 @@ export async function deleteMedia(projectId: string, mediaId: string): Promise<v
 /* ── AI, Jobs, Render & Publish API ── */
 export async function generateAiEdit(
   projectId: string,
-  payload: { format: ProjectFormat; targetClips: number; pace: PaceMode; language: "tr" | "en" }
+  payload: {
+    format: ProjectFormat;
+    targetClips: number;
+    pace: PaceMode;
+    language: "tr" | "en";
+    blueprintId?: string | null;
+    sourceMediaId?: string | null;
+  }
 ): Promise<{ job: JobItem }> {
   const res = await apiRequest<RawJob | { job: RawJob }>(
     `/api/v2/projects/${encodeURIComponent(projectId)}/ai/generate`,
@@ -664,7 +772,9 @@ export async function generateAiEdit(
         format: payload.format,
         targetClips: payload.targetClips,
         pacing: payload.pace,
-        language: payload.language
+        language: payload.language,
+        ...(payload.blueprintId ? { blueprintId: payload.blueprintId } : {}),
+        ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {})
       })
     }
   );
@@ -870,6 +980,131 @@ export async function createChannelPlaylist(
   );
   const item = "playlist" in res && res.playlist ? res.playlist : (res as RawPlaylist);
   return normalizePlaylist(item);
+}
+
+/* ── Channel Blueprints API ── */
+type RawBlueprint = Partial<V2Blueprint> & {
+  channel_id?: string;
+  target_duration_sec?: number;
+  split_mode?: BlueprintSplitMode;
+  structure_json?: string;
+  rules_text?: string;
+  audio_sfx_notes?: string;
+  is_default?: boolean | number;
+  created_at?: string;
+  updated_at?: string;
+};
+
+function normalizeBlueprint(raw: RawBlueprint): V2Blueprint {
+  let structure: BlueprintBlock[] = [];
+  if (Array.isArray(raw.structure)) {
+    structure = raw.structure;
+  } else if (typeof raw.structure_json === "string") {
+    try {
+      const parsed = JSON.parse(raw.structure_json);
+      if (Array.isArray(parsed)) structure = parsed;
+    } catch {
+      structure = [];
+    }
+  }
+  const kind: BlueprintKind = raw.kind === "short" ? "short" : "video";
+  const splitMode: BlueprintSplitMode =
+    raw.splitMode === "single" || raw.splitMode === "scenes" || raw.splitMode === "chapters"
+      ? raw.splitMode
+      : raw.split_mode === "single" || raw.split_mode === "scenes"
+        ? raw.split_mode
+        : "chapters";
+  return {
+    id: String(raw.id ?? ""),
+    channelId: String(raw.channelId ?? raw.channel_id ?? ""),
+    name: String(raw.name ?? ""),
+    kind,
+    targetDurationSec: Number(raw.targetDurationSec ?? raw.target_duration_sec ?? (kind === "short" ? 30 : 1500)),
+    splitMode,
+    structure,
+    rulesText: String(raw.rulesText ?? raw.rules_text ?? ""),
+    audioSfxNotes: String(raw.audioSfxNotes ?? raw.audio_sfx_notes ?? ""),
+    isDefault: Boolean(raw.isDefault ?? raw.is_default),
+    createdAt: String(raw.createdAt ?? raw.created_at ?? ""),
+    updatedAt: String(raw.updatedAt ?? raw.updated_at ?? "")
+  };
+}
+
+export async function listBlueprints(channelId: string): Promise<V2Blueprint[]> {
+  const res = await apiRequest<RawBlueprint[] | { blueprints: RawBlueprint[] }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/blueprints`
+  );
+  const list = Array.isArray(res) ? res : (res.blueprints ?? []);
+  return list.map(normalizeBlueprint);
+}
+
+export async function createBlueprint(
+  channelId: string,
+  payload: {
+    name: string;
+    kind: BlueprintKind;
+    targetDurationSec: number;
+    splitMode: BlueprintSplitMode;
+    structure: BlueprintBlock[];
+    rulesText?: string;
+    audioSfxNotes?: string;
+    isDefault?: boolean;
+  }
+): Promise<V2Blueprint> {
+  const res = await apiRequest<RawBlueprint | { blueprint: RawBlueprint }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/blueprints`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
+  return normalizeBlueprint(item);
+}
+
+export async function updateBlueprint(
+  blueprintId: string,
+  payload: Partial<{
+    name: string;
+    kind: BlueprintKind;
+    targetDurationSec: number;
+    splitMode: BlueprintSplitMode;
+    structure: BlueprintBlock[];
+    rulesText: string;
+    audioSfxNotes: string;
+    isDefault: boolean;
+  }>
+): Promise<V2Blueprint> {
+  const res = await apiRequest<RawBlueprint | { blueprint: RawBlueprint }>(
+    `/api/v2/blueprints/${encodeURIComponent(blueprintId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }
+  );
+  const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
+  return normalizeBlueprint(item);
+}
+
+export async function deleteBlueprint(blueprintId: string): Promise<void> {
+  await apiRequest<unknown>(`/api/v2/blueprints/${encodeURIComponent(blueprintId)}`, {
+    method: "DELETE"
+  });
+}
+
+export async function generateBlueprintWithAi(
+  channelId: string,
+  payload: { kind: BlueprintKind; goal: string }
+): Promise<V2Blueprint> {
+  const res = await apiRequest<RawBlueprint | { blueprint: RawBlueprint }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/blueprints/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
+  return normalizeBlueprint(item);
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

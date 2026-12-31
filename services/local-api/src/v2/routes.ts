@@ -6,10 +6,12 @@ import { getQueueForStore } from "./queue.js";
 import type { V2Store } from "./store.js";
 import {
   aiGenerateSchema,
+  createBlueprintSchema,
   createLocalChannelSchema,
   createPlaylistSchema,
   createProjectSchema,
   createRevisionSchema,
+  generateBlueprintSchema,
   importPathsSchema,
   installToolSchema,
   packageGenerateRequestSchema,
@@ -17,6 +19,7 @@ import {
   renderRequestSchema,
   thumbnailCaptureSchema,
   thumbnailUploadSchema,
+  updateBlueprintSchema,
   updateProjectSchema,
   updateQueueLimitsSchema,
   updateSettingsSchema,
@@ -79,6 +82,26 @@ export async function handleV2Route(
     return true;
   }
 
+  // ---- Unified AI Context ----
+  if (path === "/api/v2/ai/context" && method === "GET") {
+    const settings = ctx.store.getSettings();
+    const projectIdParam = url.searchParams.get("projectId");
+    const channelIdParam = url.searchParams.get("channelId");
+    const project = projectIdParam ? ctx.store.getProject(projectIdParam) : null;
+    const resolvedChannelId = channelIdParam || project?.channelId || settings.activeChannelId || null;
+    const rawChannel = resolvedChannelId ? ctx.store.getChannel(resolvedChannelId) : null;
+    const activeChannel = rawChannel
+      ? (() => {
+          const { vaultRef: _vaultRef, ...pub } = rawChannel;
+          return pub;
+        })()
+      : null;
+    const analytics = activeChannel ? ctx.youtubeHub.getChannelAnalytics(activeChannel.id) : null;
+    const blueprints = activeChannel ? ctx.store.listBlueprints(activeChannel.id) : [];
+    ctx.sendJson(200, { settings, activeChannel, analytics, blueprints, project });
+    return true;
+  }
+
   // ---- Smart Queue ----
   if (path === "/api/v2/queue" && method === "GET") {
     const queue = getQueueForStore(ctx.store);
@@ -133,6 +156,18 @@ export async function handleV2Route(
     ctx.sendJson(200, await ctx.youtubeHub.checkChannel(decodeURIComponent(checkChannelMatch[1]!)));
     return true;
   }
+  const syncChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/sync$/.exec(path);
+  if (syncChannelMatch && method === "POST") {
+    const job = ctx.youtubeHub.syncChannelAnalytics(decodeURIComponent(syncChannelMatch[1]!));
+    ctx.sendJson(202, { job });
+    return true;
+  }
+  const channelAnalyticsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/analytics$/.exec(path);
+  if (channelAnalyticsMatch && method === "GET") {
+    const analytics = ctx.youtubeHub.getChannelAnalytics(decodeURIComponent(channelAnalyticsMatch[1]!));
+    ctx.sendJson(200, analytics);
+    return true;
+  }
   const channelPlaylistsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/playlists$/.exec(path);
   if (channelPlaylistsMatch) {
     const channelId = decodeURIComponent(channelPlaylistsMatch[1]!);
@@ -144,6 +179,50 @@ export async function handleV2Route(
     if (method === "POST") {
       const input = createPlaylistSchema.parse(await ctx.readJson());
       ctx.sendJson(201, ctx.youtubeHub.createChannelPlaylist(channelId, input));
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+  const channelBlueprintsGenerateMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/blueprints\/generate$/.exec(path);
+  if (channelBlueprintsGenerateMatch && method === "POST") {
+    const channelId = decodeURIComponent(channelBlueprintsGenerateMatch[1]!);
+    if (!ctx.store.getChannel(channelId)) throw new WorkspaceError(404, "channel_not_found");
+    const input = generateBlueprintSchema.parse(await ctx.readJson());
+    const analytics = ctx.youtubeHub.getChannelAnalytics(channelId);
+    const blueprint = ctx.aiEngine.generateBlueprint(channelId, input, analytics);
+    ctx.sendJson(201, blueprint);
+    return true;
+  }
+  const channelBlueprintsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/blueprints$/.exec(path);
+  if (channelBlueprintsMatch) {
+    const channelId = decodeURIComponent(channelBlueprintsMatch[1]!);
+    if (!ctx.store.getChannel(channelId)) throw new WorkspaceError(404, "channel_not_found");
+    if (method === "GET") {
+      ctx.sendJson(200, { blueprints: ctx.store.listBlueprints(channelId) });
+      return true;
+    }
+    if (method === "POST") {
+      const input = createBlueprintSchema.parse(await ctx.readJson());
+      const created = ctx.store.createBlueprint({ channelId, ...input });
+      ctx.sendJson(201, created);
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
+  }
+  const blueprintItemMatch = /^\/api\/v2\/blueprints\/([^/]+)$/.exec(path);
+  if (blueprintItemMatch) {
+    const blueprintId = decodeURIComponent(blueprintItemMatch[1]!);
+    if (method === "PATCH") {
+      const input = updateBlueprintSchema.parse(await ctx.readJson());
+      const updated = ctx.store.updateBlueprint(blueprintId, input);
+      if (!updated) throw new WorkspaceError(404, "blueprint_not_found");
+      ctx.sendJson(200, updated);
+      return true;
+    }
+    if (method === "DELETE") {
+      const deleted = ctx.store.deleteBlueprint(blueprintId);
+      if (!deleted) throw new WorkspaceError(404, "blueprint_not_found");
+      ctx.sendJson(200, { ok: true });
       return true;
     }
     throw new WorkspaceError(405, "method_not_allowed");
@@ -260,11 +339,13 @@ export async function handleV2Route(
   if (deleteMediaMatch && method === "DELETE") {
     const projectId = decodeURIComponent(deleteMediaMatch[1]!);
     const mediaId = decodeURIComponent(deleteMediaMatch[2]!);
-    const removed = ctx.store.deleteMedia(projectId, mediaId);
-    if (!removed) throw new WorkspaceError(404, "media_not_found");
-    await ctx.workspace.removeMediaFile(removed.filePath);
-    await ctx.workspace.removeMediaFile(ctx.workspace.getThumbPath(projectId, mediaId));
-    ctx.sendJson(200, { deleted: true });
+    const result = ctx.store.deleteMediaLifecycle(projectId, mediaId);
+    if (!result) throw new WorkspaceError(404, "media_not_found");
+    for (const removed of result.deletedMedia) {
+      await ctx.workspace.removeMediaFile(removed.filePath);
+      await ctx.workspace.removeMediaFile(ctx.workspace.getThumbPath(projectId, removed.id));
+    }
+    ctx.sendJson(200, { ok: true, deletedMediaIds: result.deletedMediaIds });
     return true;
   }
 

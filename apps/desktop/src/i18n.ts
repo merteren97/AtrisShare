@@ -140,6 +140,11 @@ export interface Dictionary {
   };
   drafts: {
     backToChannels: string;
+    tabs: {
+      drafts: string;
+      blueprints: string;
+      analytics: string;
+    };
     filters: {
       all: string;
       drafts: string;
@@ -199,6 +204,131 @@ export interface Dictionary {
     invalidJson: string;
     saved: string;
     connectWindowOpened: string;
+    connectedToast: string;
+  };
+  dropOverlay: {
+    title: string;
+    subtitle: string;
+    hint: string;
+  };
+  importProgress: {
+    copying: string;
+    analyzing: string;
+    done: string;
+    filesLabel: string;
+  };
+  analytics: {
+    title: string;
+    subtitle: string;
+    syncButton: string;
+    syncing: string;
+    syncQueued: string;
+    syncComplete: string;
+    lastSynced: string;
+    neverSynced: string;
+    localChannelNotice: string;
+    kpiTotalViews: string;
+    kpiAvgRetention: string;
+    kpiAvgEngagement: string;
+    kpiShortsVsLong: string;
+    kpiShortsShort: string;
+    kpiLongShort: string;
+    strategyTitle: string;
+    strategyBadge: string;
+    optimalDuration: string;
+    recommendedPace: string;
+    topKeywords: string;
+    noKeywords: string;
+    insightsTitle: string;
+    clipCandidatesTitle: string;
+    clipCandidatesEmpty: string;
+    startShortCta: string;
+    videosTitle: string;
+    filterAll: string;
+    filterShorts: string;
+    filterLongform: string;
+    sortViews: string;
+    sortRetention: string;
+    sortDate: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    badgeShort: string;
+    badgeLongform: string;
+    badgeHighRetention: string;
+    badgeTopPerformer: string;
+    viewsLabel: string;
+    retentionLabel: string;
+    engagementLabel: string;
+    subsLabel: string;
+    secUnit: string;
+  };
+  blueprints: {
+    title: string;
+    subtitle: string;
+    noChannelNotice: string;
+    filterAll: string;
+    filterVideo: string;
+    filterShort: string;
+    newButton: string;
+    aiBarLabel: string;
+    aiGoalPlaceholder: string;
+    aiGenerateButton: string;
+    aiGenerating: string;
+    aiGeneratedToast: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    kindVideo: string;
+    kindShort: string;
+    defaultBadge: string;
+    splitModes: {
+      single: string;
+      chapters: string;
+      scenes: string;
+    };
+    blockTypes: {
+      cold_open: string;
+      intro: string;
+      chapter: string;
+      effects_audio: string;
+      outro: string;
+      custom: string;
+    };
+    durationMin: string;
+    durationSec: string;
+    edit: string;
+    delete: string;
+    confirmDelete: string;
+    createdToast: string;
+    updatedToast: string;
+    deletedToast: string;
+    editor: {
+      createTitle: string;
+      editTitle: string;
+      nameLabel: string;
+      namePlaceholder: string;
+      kindLabel: string;
+      durationLabel: string;
+      splitModeLabel: string;
+      structureTitle: string;
+      addBlock: string;
+      blockType: string;
+      blockTitle: string;
+      blockDuration: string;
+      blockInstructions: string;
+      blockAssetPath: string;
+      moveUp: string;
+      moveDown: string;
+      removeBlock: string;
+      audioNotesLabel: string;
+      audioNotesPlaceholder: string;
+      rulesLabel: string;
+      rulesPlaceholder: string;
+      defaultToggle: string;
+      save: string;
+      saving: string;
+      cancel: string;
+      nameRequired: string;
+    };
   };
   queue: {
     title: string;
@@ -222,6 +352,7 @@ export interface Dictionary {
       render: string;
       publish: string;
       channel_check: string;
+      channel_sync: string;
       revise: string;
       package_ai: string;
       tool_install: string;
@@ -285,6 +416,17 @@ export interface Dictionary {
       deleteSegment: string;
       newSegmentDefault: string;
       volume: string;
+      roleRaw: string;
+      roleProduced: string;
+      roleShort: string;
+      deleteMedia: string;
+      confirmDeleteRawWithProduced: string;
+      confirmDeleteProducedCascade: string;
+      confirmDeleteShort: string;
+      confirmDeleteRaw: string;
+      blueprintLabel: string;
+      blueprintDefault: string;
+      sourceProducedHint: string;
     };
     revision: {
       cardTitle: string;
@@ -618,6 +760,11 @@ const tr: Dictionary = {
   },
   drafts: {
     backToChannels: "Kanallar",
+    tabs: {
+      drafts: "Taslaklar",
+      blueprints: "Blueprints",
+      analytics: "Kanal & Analitik"
+    },
     filters: {
       all: "Tümü",
       drafts: "Taslaklar",
@@ -676,7 +823,132 @@ const tr: Dictionary = {
     cancel: "İptal",
     invalidJson: "Geçerli bir Google Desktop OAuth JSON içeriği girin (installed.client_id gerekli).",
     saved: "OAuth istemcisi güvenli kasaya kaydedildi.",
-    connectWindowOpened: "Tarayıcıda yetkilendirme penceresi açıldı."
+    connectWindowOpened: "Tarayıcıda yetkilendirme penceresi açıldı.",
+    connectedToast: "YouTube kanalı bağlandı"
+  },
+  dropOverlay: {
+    title: "Videoları Buraya Bırak",
+    subtitle: "Dosyalar otomatik olarak çalışma klasörüne aktarılacak.",
+    hint: "MP4 · MOV · MKV · WEBM · AVI · M4V"
+  },
+  importProgress: {
+    copying: "Çalışma klasörüne aktarılıyor...",
+    analyzing: "Kapak ve medya analizi hazırlanıyor...",
+    done: "İçe aktarma tamamlandı.",
+    filesLabel: "dosya"
+  },
+  analytics: {
+    title: "Kanal Performansı & Analitik",
+    subtitle: "Gerçek YouTube verileriyle Shorts süresini, tempoyu ve anahtar kelimeleri otomatik optimize edin.",
+    syncButton: "YouTube'dan Senkronize Et",
+    syncing: "Senkronize Ediliyor...",
+    syncQueued: "Kanal analizi senkronizasyonu kuyruğa alındı.",
+    syncComplete: "Kanal analitiği güncellendi.",
+    lastSynced: "Son senkronizasyon",
+    neverSynced: "Henüz senkronize edilmedi",
+    localChannelNotice: "Bu yerel bir kanal alanıdır. YouTube Analytics verilerini çekmek için OAuth ile kanalınızı bağlayın.",
+    kpiTotalViews: "Toplam İzlenme",
+    kpiAvgRetention: "Ort. Tutma %",
+    kpiAvgEngagement: "Etkileşim %",
+    kpiShortsVsLong: "Shorts vs Normal Ort.",
+    kpiShortsShort: "Shorts",
+    kpiLongShort: "Video",
+    strategyTitle: "Dinamik AI Shorts Stratejisi",
+    strategyBadge: "Veriye Dayalı",
+    optimalDuration: "Önerilen Short Süresi",
+    recommendedPace: "Önerilen Tempo",
+    topKeywords: "En Çok Tutan Anahtar Kelimeler",
+    noKeywords: "Anahtar kelime analizi için kanalınızı senkronize edin.",
+    insightsTitle: "Öne Çıkan İçgörüler",
+    clipCandidatesTitle: "Shorts'a Dönüştürülebilecek En İyi Normal Videolar",
+    clipCandidatesEmpty: "Henüz normal video adayı bulunamadı.",
+    startShortCta: "Bu Stratejiyle Yeni Short Başlat",
+    videosTitle: "Yayınlanan Videolar & Shorts",
+    filterAll: "Tümü",
+    filterShorts: "Shorts",
+    filterLongform: "Normal Videolar",
+    sortViews: "İzlenme",
+    sortRetention: "Tutma %",
+    sortDate: "Tarih",
+    emptyTitle: "Henüz senkronize edilmiş video yok",
+    emptyDesc: "YouTube'dan son videolarınızı ve izlenme/tutma metriklerini çekmek için yukarıdaki Senkronize Et butonuna tıklayın.",
+    badgeShort: "Short",
+    badgeLongform: "Video",
+    badgeHighRetention: "Yüksek Tutma",
+    badgeTopPerformer: "En İyi",
+    viewsLabel: "izlenme",
+    retentionLabel: "tutma",
+    engagementLabel: "etkileşim",
+    subsLabel: "abone",
+    secUnit: "sn"
+  },
+  blueprints: {
+    title: "Kanal Blueprint'leri",
+    subtitle: "Video ve Shorts yapısını, kurgu bloklarını, ses/efekt notlarını ve AI kurallarını kanala özel yönetin.",
+    noChannelNotice: "Blueprint yönetmek için önce bir YouTube veya yerel kanal alanı seçin.",
+    filterAll: "Tümü",
+    filterVideo: "Video Blueprint",
+    filterShort: "Shorts Blueprint",
+    newButton: "+ Yeni Blueprint",
+    aiBarLabel: "AI ile Blueprint Tasarla",
+    aiGoalPlaceholder: "Örn: Yüksek tutmalı, 20 sn önizlemeli ve dinamik müzik geçişli oyun bölümü...",
+    aiGenerateButton: "AI ile Oluştur",
+    aiGenerating: "Tasarlanıyor...",
+    aiGeneratedToast: "AI kanal analitiğine göre Blueprint oluşturdu.",
+    emptyTitle: "Bu filtrede Blueprint bulunamadı",
+    emptyDesc: "Yeni bir Blueprint oluşturun veya AI ile kanal analitiğinize uygun bir şablon tasarlatın.",
+    kindVideo: "Video",
+    kindShort: "Short",
+    defaultBadge: "Varsayılan",
+    splitModes: {
+      single: "Tek Parça",
+      chapters: "Bölümlü",
+      scenes: "Sahne Bazlı"
+    },
+    blockTypes: {
+      cold_open: "Önizleme",
+      intro: "Intro",
+      chapter: "Ana Bölümler",
+      effects_audio: "Efekt / Ses",
+      outro: "Outro",
+      custom: "Özel Blok"
+    },
+    durationMin: "dk",
+    durationSec: "sn",
+    edit: "Düzenle",
+    delete: "Sil",
+    confirmDelete: "Bu Blueprint silinsin mi?",
+    createdToast: "Blueprint oluşturuldu.",
+    updatedToast: "Blueprint güncellendi.",
+    deletedToast: "Blueprint silindi.",
+    editor: {
+      createTitle: "Yeni Blueprint Oluştur",
+      editTitle: "Blueprint Düzenle",
+      nameLabel: "Blueprint Adı",
+      namePlaceholder: "Örn: Önizlemeli Bölüm (25 dk)",
+      kindLabel: "Format Türü",
+      durationLabel: "Hedef Süre (saniye)",
+      splitModeLabel: "Bölme Modu",
+      structureTitle: "Kurgu Akış Blokları",
+      addBlock: "Blok Ekle",
+      blockType: "Blok Tipi",
+      blockTitle: "Başlık",
+      blockDuration: "Süre (sn)",
+      blockInstructions: "AI Yönergesi / Notlar",
+      blockAssetPath: "Dosya Yolu (Opsiyonel Intro/Outro)",
+      moveUp: "Yukarı taşı",
+      moveDown: "Aşağı taşı",
+      removeBlock: "Bloğu kaldır",
+      audioNotesLabel: "Ses & SFX Notları",
+      audioNotesPlaceholder: "Müzik geçişleri, ducking, ses efektleri...",
+      rulesLabel: "AI Kuralları & Tempo",
+      rulesPlaceholder: "Kesim kuralları, kanca stratejisi, kaçınılacak kısımlar...",
+      defaultToggle: "Varsayılan olarak işaretle",
+      save: "Kaydet",
+      saving: "Kaydediliyor...",
+      cancel: "İptal",
+      nameRequired: "Lütfen bir Blueprint adı girin."
+    }
   },
   queue: {
     title: "Akıllı İş Kuyruğu",
@@ -700,6 +972,7 @@ const tr: Dictionary = {
       render: "MP4 Render",
       publish: "YouTube Yayın",
       channel_check: "Kanal Kontrol",
+      channel_sync: "Kanal Senkronizasyon",
       revise: "Yeni Versiyon",
       package_ai: "AI Paket",
       tool_install: "Araç Kurulumu"
@@ -762,7 +1035,18 @@ const tr: Dictionary = {
       moveRight: "Sağa taşı",
       deleteSegment: "Kesiti sil",
       newSegmentDefault: "Kesit",
-      volume: "Ses"
+      volume: "Ses",
+      roleRaw: "Ham Kayıt",
+      roleProduced: "Üretilen Video",
+      roleShort: "Short",
+      deleteMedia: "Medyayı Sil",
+      confirmDeleteRawWithProduced: "Ham kayıt silinir, üretilen videolar korunur. Devam edilsin mi?",
+      confirmDeleteProducedCascade: "Bu video ve bağlı {count} Short birlikte silinecek. Devam edilsin mi?",
+      confirmDeleteShort: "Bu Short klibi silinsin mi?",
+      confirmDeleteRaw: "Bu ham kayıt silinsin mi?",
+      blueprintLabel: "Blueprint",
+      blueprintDefault: "Varsayılan / Blueprint seç...",
+      sourceProducedHint: "Kaynak: {name} → Bağlı Shorts Üret"
     },
     revision: {
       cardTitle: "Videoyu Düzenle · Yeni Versiyon",
@@ -1096,6 +1380,11 @@ const en: Dictionary = {
   },
   drafts: {
     backToChannels: "Channels",
+    tabs: {
+      drafts: "Drafts",
+      blueprints: "Blueprints",
+      analytics: "Channel & Analytics"
+    },
     filters: {
       all: "All",
       drafts: "Drafts",
@@ -1154,7 +1443,132 @@ const en: Dictionary = {
     cancel: "Cancel",
     invalidJson: "Enter a valid Google Desktop OAuth JSON payload (installed.client_id required).",
     saved: "OAuth client saved to local vault.",
-    connectWindowOpened: "Authorization window opened in browser."
+    connectWindowOpened: "Authorization window opened in browser.",
+    connectedToast: "YouTube channel connected"
+  },
+  dropOverlay: {
+    title: "Drop Videos Here",
+    subtitle: "Files will be imported into your workspace automatically.",
+    hint: "MP4 · MOV · MKV · WEBM · AVI · M4V"
+  },
+  importProgress: {
+    copying: "Copying to workspace...",
+    analyzing: "Preparing thumbnail & media analysis...",
+    done: "Import complete.",
+    filesLabel: "files"
+  },
+  analytics: {
+    title: "Channel Performance & Analytics",
+    subtitle: "Automatically optimize Short duration, pacing, and keywords from real YouTube data.",
+    syncButton: "Sync from YouTube",
+    syncing: "Syncing...",
+    syncQueued: "Channel analytics sync queued.",
+    syncComplete: "Channel analytics updated.",
+    lastSynced: "Last synced",
+    neverSynced: "Never synced",
+    localChannelNotice: "This is a local channel space. Connect a YouTube channel via OAuth to pull live analytics.",
+    kpiTotalViews: "Total Views",
+    kpiAvgRetention: "Avg. Retention %",
+    kpiAvgEngagement: "Engagement %",
+    kpiShortsVsLong: "Shorts vs Long Avg.",
+    kpiShortsShort: "Shorts",
+    kpiLongShort: "Video",
+    strategyTitle: "Dynamic AI Shorts Strategy",
+    strategyBadge: "Data-Driven",
+    optimalDuration: "Optimal Short Duration",
+    recommendedPace: "Recommended Pacing",
+    topKeywords: "Top Performing Keywords",
+    noKeywords: "Sync your channel to unlock keyword insights.",
+    insightsTitle: "Key Takeaways",
+    clipCandidatesTitle: "Top Normal Videos to Clip into Shorts",
+    clipCandidatesEmpty: "No long-form clip candidates yet.",
+    startShortCta: "Start New Short with This Strategy",
+    videosTitle: "Published Videos & Shorts",
+    filterAll: "All",
+    filterShorts: "Shorts",
+    filterLongform: "Normal Videos",
+    sortViews: "Views",
+    sortRetention: "Retention %",
+    sortDate: "Date",
+    emptyTitle: "No synced videos yet",
+    emptyDesc: "Click Sync from YouTube above to pull your recent videos, views, and retention metrics.",
+    badgeShort: "Short",
+    badgeLongform: "Video",
+    badgeHighRetention: "High Retention",
+    badgeTopPerformer: "Top",
+    viewsLabel: "views",
+    retentionLabel: "retention",
+    engagementLabel: "engagement",
+    subsLabel: "subs",
+    secUnit: "s"
+  },
+  blueprints: {
+    title: "Channel Blueprints",
+    subtitle: "Define reusable video and Shorts structures, audio/SFX notes, and AI editing rules per channel.",
+    noChannelNotice: "Select a YouTube or local channel space first to manage Blueprints.",
+    filterAll: "All",
+    filterVideo: "Video Blueprint",
+    filterShort: "Shorts Blueprint",
+    newButton: "+ New Blueprint",
+    aiBarLabel: "Design Blueprint with AI",
+    aiGoalPlaceholder: "e.g. High-retention gaming episode with a 20s cold open and punchy music transitions...",
+    aiGenerateButton: "Generate with AI",
+    aiGenerating: "Designing...",
+    aiGeneratedToast: "AI created a Blueprint using channel analytics.",
+    emptyTitle: "No Blueprints match this filter",
+    emptyDesc: "Create a Blueprint manually or let AI design one tailored to your channel analytics.",
+    kindVideo: "Video",
+    kindShort: "Short",
+    defaultBadge: "Default",
+    splitModes: {
+      single: "Single",
+      chapters: "Chapters",
+      scenes: "Scenes"
+    },
+    blockTypes: {
+      cold_open: "Cold Open",
+      intro: "Intro",
+      chapter: "Chapters",
+      effects_audio: "Effects / Audio",
+      outro: "Outro",
+      custom: "Custom"
+    },
+    durationMin: "min",
+    durationSec: "s",
+    edit: "Edit",
+    delete: "Delete",
+    confirmDelete: "Delete this Blueprint?",
+    createdToast: "Blueprint created.",
+    updatedToast: "Blueprint updated.",
+    deletedToast: "Blueprint deleted.",
+    editor: {
+      createTitle: "Create Blueprint",
+      editTitle: "Edit Blueprint",
+      nameLabel: "Blueprint Name",
+      namePlaceholder: "e.g. Cold-Open Episode (25 min)",
+      kindLabel: "Format Kind",
+      durationLabel: "Target Duration (sec)",
+      splitModeLabel: "Split Mode",
+      structureTitle: "Structure Flow Blocks",
+      addBlock: "Add Block",
+      blockType: "Block Type",
+      blockTitle: "Title",
+      blockDuration: "Duration (s)",
+      blockInstructions: "AI Instructions / Notes",
+      blockAssetPath: "Asset Path (Optional Intro/Outro)",
+      moveUp: "Move up",
+      moveDown: "Move down",
+      removeBlock: "Remove block",
+      audioNotesLabel: "Audio & SFX Notes",
+      audioNotesPlaceholder: "Music transitions, ducking, SFX cues...",
+      rulesLabel: "AI Rules & Pacing",
+      rulesPlaceholder: "Cut rules, hook strategy, sections to avoid...",
+      defaultToggle: "Set as default",
+      save: "Save",
+      saving: "Saving...",
+      cancel: "Cancel",
+      nameRequired: "Please enter a Blueprint name."
+    }
   },
   queue: {
     title: "Smart Job Queue",
@@ -1178,6 +1592,7 @@ const en: Dictionary = {
       render: "MP4 Render",
       publish: "YouTube Publish",
       channel_check: "Channel Check",
+      channel_sync: "Channel Sync",
       revise: "New Version",
       package_ai: "AI Package",
       tool_install: "Tool Install"
@@ -1240,7 +1655,18 @@ const en: Dictionary = {
       moveRight: "Move right",
       deleteSegment: "Delete cut",
       newSegmentDefault: "Cut",
-      volume: "Vol"
+      volume: "Vol",
+      roleRaw: "Raw Recording",
+      roleProduced: "Produced Video",
+      roleShort: "Short",
+      deleteMedia: "Delete Media",
+      confirmDeleteRawWithProduced: "The raw recording will be deleted while produced videos are preserved. Continue?",
+      confirmDeleteProducedCascade: "This video and its {count} linked Short(s) will be deleted together. Continue?",
+      confirmDeleteShort: "Delete this Short clip?",
+      confirmDeleteRaw: "Delete this raw recording?",
+      blueprintLabel: "Blueprint",
+      blueprintDefault: "Default / Select blueprint...",
+      sourceProducedHint: "Source: {name} → Generate Linked Shorts"
     },
     revision: {
       cardTitle: "Edit Video · New Version",

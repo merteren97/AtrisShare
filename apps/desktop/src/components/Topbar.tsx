@@ -125,24 +125,24 @@ export function Topbar({
       </div>
 
       {/* Center slot */}
-      <div data-tauri-drag-region className="flex min-w-0 items-center justify-center overflow-hidden">
+      <div data-tauri-drag-region className="flex min-w-0 items-center justify-center gap-2 overflow-hidden px-1">
         {center}
       </div>
 
       {/* Right slot */}
-      <div data-tauri-drag-region className="flex items-center justify-end gap-1.5">
+      <div data-tauri-drag-region className="flex min-w-0 shrink-0 items-center justify-end gap-1.5">
         {rightExtra}
 
-        {/* Subtle Ctrl+K Command Palette hint (hidden below xl to keep topbar overlap-free) */}
+        {/* Subtle Ctrl+K Command Palette hint (icon-only below 2xl) */}
         {onOpenCommandPalette && (
           <button
             type="button"
             onClick={onOpenCommandPalette}
-            className="app-no-drag hidden h-7.5 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] xl:flex"
-            title={dict.commandPalette.title}
+            className="app-no-drag hidden h-7.5 items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] lg:flex"
+            title={`${dict.commandPalette.title} (Ctrl+K)`}
           >
-            <Search className="h-3 w-3 shrink-0" />
-            <kbd className="font-mono text-[10px] font-semibold">Ctrl+K</kbd>
+            <Search className="h-3.5 w-3.5 shrink-0" />
+            <kbd className="hidden font-mono text-[10px] font-semibold 2xl:inline">Ctrl+K</kbd>
           </button>
         )}
 
@@ -159,16 +159,16 @@ export function Topbar({
           />
         </div>
 
-        {/* Live Queue Glass Pill */}
+        {/* Live Queue Glass Pill (icon + badge below 2xl) */}
         <button
           type="button"
           onClick={onOpenQueue}
-          className={`app-no-drag flex h-7.5 items-center gap-1.5 rounded-full border px-3 text-[11.5px] font-semibold tabular-nums transition-all ${
+          className={`app-no-drag flex h-7.5 items-center gap-1.5 rounded-lg border px-2 text-[11.5px] font-semibold tabular-nums transition-all 2xl:rounded-full 2xl:px-3 ${
             activeJobCount > 0
               ? "btn-crimson border-transparent text-white"
               : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
           }`}
-          title={dict.queue.title}
+          title={`${dict.queue.title} (${activeJobCount})`}
         >
           <span className="relative flex h-2 w-2 items-center justify-center">
             {activeJobCount > 0 && (
@@ -181,8 +181,8 @@ export function Topbar({
             />
           </span>
           <Activity className="h-3 w-3 shrink-0" />
-          <span className="hidden lg:inline">{dict.nav.queue}</span>
-          <span className="hidden opacity-70 lg:inline">·</span>
+          <span className="hidden 2xl:inline">{dict.nav.queue}</span>
+          <span className="hidden opacity-70 2xl:inline">·</span>
           <span>{activeJobCount}</span>
         </button>
 

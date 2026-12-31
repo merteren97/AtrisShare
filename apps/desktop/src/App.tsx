@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { Topbar } from "./components/Topbar.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
+import { DropOverlay } from "./components/DropOverlay.tsx";
+import { ImportProgressCard } from "./components/ImportProgressCard.tsx";
 import { QueueDrawer } from "./components/QueueDrawer.tsx";
 import { SettingsDrawer } from "./components/SettingsDrawer.tsx";
 import { OAuthSetupModal } from "./components/OAuthSetupModal.tsx";
@@ -70,7 +72,9 @@ import type {
   AppSettings,
   AppStage,
   AspectRatio,
+  ChannelStrategyProfile,
   DraftFilter,
+  ImportProgressState,
   JobItem,
   Language,
   PaceMode,
@@ -100,6 +104,8 @@ function resolveTheme(mode: ThemeMode): "dark" | "light" {
   }
   return mode;
 }
+
+const VIDEO_EXT_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
 
 const EMPTY_QUEUE: QueueState = {
   limits: { maxHeavy: 1, maxLight: 4 },
@@ -153,10 +159,19 @@ export function App() {
   const [queue, setQueue] = useState<QueueState>(EMPTY_QUEUE);
   const [updatingLimit, setUpdatingLimit] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [dragOverlayActive, setDragOverlayActive] = useState(false);
+  const [importState, setImportState] = useState<ImportProgressState | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(0);
   const startupUpdateCheckedRef = useRef(false);
   const prevToolInstallActiveRef = useRef(false);
+  const dragCounterRef = useRef(0);
+  const importClearTimerRef = useRef<number | null>(null);
+  const oauthCleanupRef = useRef<(() => void) | null>(null);
+  const stageRef = useRef<AppStage>(stage);
+  const activeProjectRef = useRef<ProjectDetail | null>(activeProject);
+  const selectedChannelIdRef = useRef<string | null>(selectedChannelId);
+  const settingsRef = useRef<AppSettings | null>(settings);
 
   const dict = dictionaries[language];
   const resolvedTheme = useMemo(() => resolveTheme(themeMode), [themeMode]);
@@ -179,6 +194,42 @@ export function App() {
   useEffect(() => {
     setTitleDraft(activeProject?.title ?? "");
   }, [activeProject?.id, activeProject?.title]);
+
+  useEffect(() => {
+    stageRef.current = stage;
+    activeProjectRef.current = activeProject;
+    selectedChannelIdRef.current = selectedChannelId;
+    settingsRef.current = settings;
+  }, [stage, activeProject, selectedChannelId, settings]);
+
+  useEffect(() => {
+    return () => {
+      if (importClearTimerRef.current !== null) {
+        window.clearTimeout(importClearTimerRef.current);
+      }
+      if (oauthCleanupRef.current) {
+        oauthCleanupRef.current();
+        oauthCleanupRef.current = null;
+      }
+    };
+  }, []);
+
+  const showImportProgress = useCallback(
+    (next: ImportProgressState | null) => {
+      if (importClearTimerRef.current !== null) {
+        window.clearTimeout(importClearTimerRef.current);
+        importClearTimerRef.current = null;
+      }
+      setImportState(next);
+      if (next && next.stage === "done") {
+        importClearTimerRef.current = window.setTimeout(() => {
+          setImportState(null);
+          importClearTimerRef.current = null;
+        }, 1400);
+      }
+    },
+    []
+  );
 
   // Global Ctrl+K / Cmd+K Command Palette shortcut
   useEffect(() => {
@@ -462,6 +513,12 @@ export function App() {
       queue.queued.some((j) => j.type === "tool_install"),
     [queue.running, queue.queued]
   );
+  const channelSyncActive = useMemo(
+    () =>
+      queue.running.some((j) => j.type === "channel_sync") ||
+      queue.queued.some((j) => j.type === "channel_sync"),
+    [queue.running, queue.queued]
+  );
 
   useEffect(() => {
     const wasActive = prevToolInstallActiveRef.current;
@@ -633,71 +690,137 @@ export function App() {
     }
   };
 
-  const importFilesIntoProject = async (projectId: string, files: File[]) => {
+  const importFilesIntoProject = useCallback(async (projectId: string, files: File[]) => {
+    if (files.length === 0) return;
     setBusyAction("upload");
+    showImportProgress({
+      active: true,
+      total: files.length,
+      currentName: files[0]?.name ?? "",
+      stage: "copying"
+    });
     try {
       for (const file of files) {
+        showImportProgress({
+          active: true,
+          total: files.length,
+          currentName: file.name,
+          stage: "copying"
+        });
         await uploadMediaFile(projectId, file);
       }
+      showImportProgress({
+        active: true,
+        total: files.length,
+        currentName: files[files.length - 1]?.name ?? "",
+        stage: "analyzing"
+      });
       const [updated, pj] = await Promise.all([
         getProject(projectId),
         getProjectJobs(projectId)
       ]);
       setActiveProject(updated);
       setProjectJobs(pj);
-      await refreshProjects(selectedChannelId);
+      await refreshProjects(selectedChannelIdRef.current);
+      showImportProgress({
+        active: true,
+        total: files.length,
+        currentName: files[files.length - 1]?.name ?? "",
+        stage: "done"
+      });
     } catch (err) {
+      showImportProgress(null);
       notify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
       setBusyAction(null);
     }
-  };
+  }, [dict.errors.generic, notify, refreshProjects, showImportProgress]);
 
-  const handleQuickImportFiles = async (files: File[]) => {
+  const importNativePathsFlow = useCallback(async (nativePaths: string[], targetProjectId?: string | null) => {
+    if (nativePaths.length === 0) return;
+    const firstName = nativePaths[0]?.split(/[\\/]/).pop() || "Video";
+    const baseName = firstName.replace(/\.[^.]+$/, "") || "Video";
+    setBusyAction(targetProjectId ? "upload" : "create");
+    showImportProgress({
+      active: true,
+      total: nativePaths.length,
+      currentName: firstName,
+      stage: "copying"
+    });
+    try {
+      let projectId = targetProjectId ?? null;
+      if (!projectId) {
+        const created = await createProject({
+          title: baseName,
+          format: "shorts",
+          channelId: selectedChannelIdRef.current
+        });
+        projectId = created.id;
+      }
+      await importMediaPaths(projectId, nativePaths, settingsRef.current?.importMode ?? "copy");
+      showImportProgress({
+        active: true,
+        total: nativePaths.length,
+        currentName: firstName,
+        stage: "analyzing"
+      });
+      const [updated, pj] = await Promise.all([
+        getProject(projectId),
+        getProjectJobs(projectId)
+      ]);
+      setActiveProject(updated);
+      setProjectJobs(pj);
+      await refreshProjects(selectedChannelIdRef.current);
+      if (!targetProjectId) {
+        setStudioStep(2);
+        setStage("studio");
+      }
+      showImportProgress({
+        active: true,
+        total: nativePaths.length,
+        currentName: firstName,
+        stage: "done"
+      });
+    } catch (err) {
+      showImportProgress(null);
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  }, [dict.errors.generic, notify, refreshProjects, showImportProgress]);
+
+  const handleQuickImportFiles = useCallback(async (files: File[]) => {
     if (files.length === 0) return;
     const baseName = files[0]?.name.replace(/\.[^.]+$/, "") || "Video";
     setBusyAction("create");
+    showImportProgress({
+      active: true,
+      total: files.length,
+      currentName: files[0]?.name ?? baseName,
+      stage: "copying"
+    });
     try {
       const created = await createProject({
         title: baseName,
         format: "shorts",
-        channelId: selectedChannelId
+        channelId: selectedChannelIdRef.current
       });
       await importFilesIntoProject(created.id, files);
       setStudioStep(2);
       setStage("studio");
     } catch (err) {
+      showImportProgress(null);
       notify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
       setBusyAction(null);
     }
-  };
+  }, [dict.errors.generic, importFilesIntoProject, notify, showImportProgress]);
 
   const handleQuickPickVideos = async () => {
     const nativePaths = await pickVideoFilesNative();
     if (nativePaths !== null) {
       if (nativePaths.length === 0) return;
-      const firstName =
-        nativePaths[0]?.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") || "Video";
-      setBusyAction("create");
-      try {
-        const created = await createProject({
-          title: firstName,
-          format: "shorts",
-          channelId: selectedChannelId
-        });
-        await importMediaPaths(created.id, nativePaths, settings?.importMode ?? "copy");
-        const updated = await getProject(created.id);
-        setActiveProject(updated);
-        setProjectJobs([]);
-        await refreshProjects(selectedChannelId);
-        setStudioStep(2);
-        setStage("studio");
-      } catch (err) {
-        notify("error", err instanceof Error ? err.message : dict.errors.generic);
-      } finally {
-        setBusyAction(null);
-      }
+      await importNativePathsFlow(nativePaths, null);
       return;
     }
     const files = await pickVideoFilesBrowser();
@@ -709,22 +832,193 @@ export function App() {
     const nativePaths = await pickVideoFilesNative();
     if (nativePaths !== null) {
       if (nativePaths.length === 0) return;
-      setBusyAction("upload");
-      try {
-        await importMediaPaths(activeProject.id, nativePaths, settings?.importMode ?? "copy");
-        const updated = await getProject(activeProject.id);
-        setActiveProject(updated);
-        await refreshProjects(selectedChannelId);
-      } catch (err) {
-        notify("error", err instanceof Error ? err.message : dict.errors.generic);
-      } finally {
-        setBusyAction(null);
-      }
+      await importNativePathsFlow(nativePaths, activeProject.id);
       return;
     }
     const files = await pickVideoFilesBrowser();
     if (files.length > 0) await importFilesIntoProject(activeProject.id, files);
   };
+
+  const handleStartShortWithStrategy = async (strategy: ChannelStrategyProfile) => {
+    setBusyAction("create");
+    try {
+      const name = `${language === "tr" ? "AI Short" : "AI Short"} · ${strategy.optimalShortDurationSec}${dict.analytics.secUnit}`;
+      const created = await createProject({
+        title: name,
+        format: "shorts",
+        channelId: selectedChannelId
+      });
+      const updated = await updateProject(created.id, {
+        pace: strategy.recommendedPacing
+      });
+      await refreshProjects(selectedChannelId);
+      setActiveProject(updated);
+      setProjectJobs([]);
+      setStudioStep(1);
+      setStage("studio");
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const startOAuthWatcher = useCallback(
+    (baselineHub: YouTubeHubState | null) => {
+      if (oauthCleanupRef.current) {
+        oauthCleanupRef.current();
+        oauthCleanupRef.current = null;
+      }
+      const baselineConnected = new Set(
+        (baselineHub?.channels ?? [])
+          .filter((ch) => ch.status === "connected")
+          .map((ch) => ch.id)
+      );
+      let stopped = false;
+      const startedAt = Date.now();
+      const maxDurationMs = 180_000;
+
+      const checkHub = async () => {
+        if (stopped) return;
+        if (Date.now() - startedAt > maxDurationMs) {
+          cleanup();
+          return;
+        }
+        try {
+          const next = await getYouTubeHub();
+          if (stopped) return;
+          setHub(next);
+          const newlyConnected = next.channels.find(
+            (ch) => ch.status === "connected" && !baselineConnected.has(ch.id)
+          );
+          if (newlyConnected) {
+            cleanup();
+            notify("success", `${dict.oauth.connectedToast}: ${newlyConnected.title}!`);
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      };
+
+      const intervalId = window.setInterval(() => {
+        void checkHub();
+      }, 2000);
+
+      const onFocus = () => {
+        void checkHub();
+      };
+      const onVisibilityChange = () => {
+        if (document.visibilityState === "visible") {
+          void checkHub();
+        }
+      };
+
+      const cleanup = () => {
+        if (stopped) return;
+        stopped = true;
+        window.clearInterval(intervalId);
+        window.removeEventListener("focus", onFocus);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        if (oauthCleanupRef.current === cleanup) {
+          oauthCleanupRef.current = null;
+        }
+      };
+
+      window.addEventListener("focus", onFocus);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      oauthCleanupRef.current = cleanup;
+    },
+    [dict.oauth.connectedToast, notify]
+  );
+
+  // Global Native Tauri 2 Drag-and-Drop + HTML5 fallback for browser dev mode
+  useEffect(() => {
+    if (bootState !== "ready") return;
+    let active = true;
+    let unlistenNative: (() => void) | null = null;
+
+    if (isTauri()) {
+      void import("@tauri-apps/api/webview")
+        .then(({ getCurrentWebview }) =>
+          getCurrentWebview().onDragDropEvent((event) => {
+            if (!active) return;
+            const payload = event.payload;
+            if (payload.type === "enter" || payload.type === "over") {
+              setDragOverlayActive(true);
+            } else if (payload.type === "leave") {
+              setDragOverlayActive(false);
+            } else if (payload.type === "drop") {
+              setDragOverlayActive(false);
+              const paths = (payload.paths ?? []).filter((p) => VIDEO_EXT_RE.test(p));
+              if (paths.length === 0) return;
+              const targetProjectId =
+                stageRef.current === "studio" ? (activeProjectRef.current?.id ?? null) : null;
+              void importNativePathsFlow(paths, targetProjectId);
+            }
+          })
+        )
+        .then((fn) => {
+          if (!active) {
+            fn();
+          } else {
+            unlistenNative = fn;
+          }
+        })
+        .catch(() => {
+          // ignore if native webview drag listener is unavailable
+        });
+    }
+
+    const hasFiles = (event: DragEvent) =>
+      Array.from(event.dataTransfer?.types ?? []).includes("Files");
+
+    const onDragEnter = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragCounterRef.current += 1;
+      setDragOverlayActive(true);
+    };
+    const onDragOver = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+      if (dragCounterRef.current === 0) {
+        setDragOverlayActive(false);
+      }
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragCounterRef.current = 0;
+      setDragOverlayActive(false);
+      const files = Array.from(event.dataTransfer?.files ?? []).filter(
+        (f) => f.type.startsWith("video/") || VIDEO_EXT_RE.test(f.name)
+      );
+      if (files.length === 0) return;
+      if (stageRef.current === "studio" && activeProjectRef.current) {
+        void importFilesIntoProject(activeProjectRef.current.id, files);
+      } else {
+        void handleQuickImportFiles(files);
+      }
+    };
+
+    window.addEventListener("dragenter", onDragEnter);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+
+    return () => {
+      active = false;
+      if (unlistenNative) unlistenNative();
+      window.removeEventListener("dragenter", onDragEnter);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [bootState, handleQuickImportFiles, importFilesIntoProject, importNativePathsFlow]);
 
   const handleUpdateProject = async (
     patch: Partial<{
@@ -763,6 +1057,8 @@ export function App() {
     format: ProjectFormat;
     targetClips: number;
     pace: PaceMode;
+    blueprintId?: string | null;
+    sourceMediaId?: string | null;
   }) => {
     if (!activeProject) return;
     setBusyAction("ai");
@@ -1214,11 +1510,13 @@ export function App() {
                         return;
                       }
                       setBusyAction("connect");
+                      const baselineHub = hub;
                       void connectYouTubeChannel()
                         .then((res) => {
                           if (res.authUrl) {
                             void openExternalUrl(res.authUrl);
                             notify("info", dict.oauth.connectWindowOpened);
+                            startOAuthWatcher(baselineHub);
                           } else if (res.message) {
                             notify("info", res.message);
                           }
@@ -1249,12 +1547,17 @@ export function App() {
                     language={language}
                     filter={draftFilter}
                     projects={channelProjects}
+                    activeChannel={activeChannel}
+                    syncJobActive={channelSyncActive}
                     busyAction={busyAction}
                     onQuickImportFiles={(files) => void handleQuickImportFiles(files)}
                     onQuickPickVideos={() => void handleQuickPickVideos()}
                     onCreateDraft={() => void handleCreateProject()}
                     onOpenProject={(id) => void handleOpenProject(id)}
                     onDeleteProject={(id) => void handleDeleteProject(id)}
+                    onSyncStarted={() => void refreshQueue()}
+                    onStartShortWithStrategy={(strategy) => void handleStartShortWithStrategy(strategy)}
+                    onNotify={notify}
                   />
                 </motion.div>
               )}
@@ -1395,11 +1698,13 @@ export function App() {
             await refreshHub();
             notify("success", dict.oauth.saved);
             setBusyAction("connect");
+            const baselineHub = hub;
             try {
               const res = await connectYouTubeChannel();
               if (res.authUrl) {
                 void openExternalUrl(res.authUrl);
                 notify("info", dict.oauth.connectWindowOpened);
+                startOAuthWatcher(baselineHub);
               } else if (res.message) {
                 notify("info", res.message);
               }
@@ -1419,9 +1724,19 @@ export function App() {
           onCreate={handleCreateLocalChannel}
         />
 
+        {/* Full-window Drop Overlay */}
+        <DropOverlay active={dragOverlayActive} dict={dict} />
+
+        {/* Floating Import Progress Card */}
+        <ImportProgressCard state={importState} dict={dict} />
+
         {/* Toast notifications */}
         {toasts.length > 0 && (
-          <div className="pointer-events-none fixed bottom-4 right-4 z-[60] flex flex-col gap-2">
+          <div
+            className={`pointer-events-none fixed right-4 z-[60] flex flex-col gap-2 transition-all ${
+              importState?.active ? "bottom-24" : "bottom-4"
+            }`}
+          >
             {toasts.map((toast) => (
               <div
                 key={toast.id}

@@ -7,7 +7,9 @@ import { describe, it, afterEach } from "node:test";
 import { startApi } from "../dist/services/local-api/src/server.js";
 import { V2Store } from "../dist/services/local-api/src/v2/store.js";
 import { SmartJobQueue } from "../dist/services/local-api/src/v2/queue.js";
-import { YouTubeHubService } from "../dist/services/local-api/src/v2/youtube-hub.js";
+import { YouTubeHubService, parseIsoDurationSec, buildChannelAnalyticsResponse } from "../dist/services/local-api/src/v2/youtube-hub.js";
+import { AiEngine } from "../dist/services/local-api/src/v2/ai-engine.js";
+import { WorkspaceManager } from "../dist/services/local-api/src/v2/workspace.js";
 import { parseAntigravityModels, parseOpenCodeModels } from "../dist/services/local-api/src/v2/ai-engine.js";
 import { resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
 
@@ -1219,5 +1221,547 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(job.kind, "tool_install");
     assert.equal(job.resourceClass, "light");
     assert.equal(job.conflictKey, "tools:install");
+  });
+
+  it("parses ISO-8601 durations, syncs channel videos + analytics gracefully, computes strategy, and cleans up on deleteChannel", async () => {
+    assert.equal(parseIsoDurationSec("PT42S"), 42);
+    assert.equal(parseIsoDurationSec("PT1M5S"), 65);
+    assert.equal(parseIsoDurationSec("PT1H2M3S"), 3723);
+    assert.equal(parseIsoDurationSec("INVALID"), 0);
+
+    const dir = await createTempDir();
+    const store = new V2Store(join(dir, "analytics.sqlite"), join(dir, "ws"));
+    const vault = createMemoryVault();
+    let analyticsStatus = 200;
+
+    const hub = new YouTubeHubService(store, vault, async (rawUrl) => {
+      const u = String(rawUrl);
+      if (u.includes("youtube/v3/channels?")) {
+        return new Response(JSON.stringify({
+          items: [{
+            id: "UC_STRAT",
+            contentDetails: { relatedPlaylists: { uploads: "UU_STRAT" } },
+            statistics: { subscriberCount: "4200", videoCount: "4" }
+          }]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("youtube/v3/playlistItems?")) {
+        return new Response(JSON.stringify({
+          items: [
+            { contentDetails: { videoId: "short_top_1" } },
+            { contentDetails: { videoId: "short_top_2" } },
+            { contentDetails: { videoId: "short_low_3" } },
+            { contentDetails: { videoId: "long_hero_1" } }
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("youtube/v3/videos?")) {
+        return new Response(JSON.stringify({
+          items: [
+            {
+              id: "short_top_1",
+              snippet: { title: "Valorant Clutch Taktik #Shorts", publishedAt: "2026-01-10T10:00:00Z", thumbnails: { medium: { url: "https://img/1.jpg" } } },
+              contentDetails: { duration: "PT24S" },
+              statistics: { viewCount: "12000", likeCount: "800", commentCount: "90" }
+            },
+            {
+              id: "short_top_2",
+              snippet: { title: "Valorant Aim Rehber #Shorts", publishedAt: "2026-01-09T10:00:00Z", thumbnails: { medium: { url: "https://img/2.jpg" } } },
+              contentDetails: { duration: "PT30S" },
+              statistics: { viewCount: "8000", likeCount: "500", commentCount: "60" }
+            },
+            {
+              id: "short_low_3",
+              snippet: { title: "Hızlı Deneme #Shorts", publishedAt: "2026-01-08T10:00:00Z" },
+              contentDetails: { duration: "PT58S" },
+              statistics: { viewCount: "500", likeCount: "12", commentCount: "2" }
+            },
+            {
+              id: "long_hero_1",
+              snippet: { title: "Valorant Sezon Analizi ve Taktik Rehberi", publishedAt: "2026-01-07T10:00:00Z" },
+              contentDetails: { duration: "PT12M30S" },
+              statistics: { viewCount: "15000", likeCount: "900", commentCount: "120" }
+            }
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("youtubeanalytics.googleapis.com/v2/reports")) {
+        if (analyticsStatus !== 200) {
+          return new Response(JSON.stringify({ error: { code: analyticsStatus } }), { status: analyticsStatus });
+        }
+        return new Response(JSON.stringify({
+          columnHeaders: [
+            { name: "video" },
+            { name: "views" },
+            { name: "estimatedMinutesWatched" },
+            { name: "averageViewDuration" },
+            { name: "averageViewPercentage" },
+            { name: "shares" },
+            { name: "subscribersGained" }
+          ],
+          rows: [
+            ["short_top_1", 12500, 4000, 21, 87.5, 140, 65],
+            ["long_hero_1", 15000, 12000, 420, 56.0, 210, 110]
+          ]
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("not found", { status: 404 });
+    });
+    cleanups.push(async () => {
+      store.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const vaultRef = "account:22222222-2222-4222-8222-222222222222";
+    await vault.set(vaultRef, JSON.stringify({
+      accessToken: "mock-access",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      scopes: [
+        "https://www.googleapis.com/auth/youtube.readonly",
+        "https://www.googleapis.com/auth/yt-analytics.readonly",
+        "https://www.googleapis.com/auth/youtube.upload"
+      ]
+    }));
+    store.upsertChannel({
+      id: "UC_STRAT",
+      title: "Strat Channel",
+      handle: "@strat",
+      avatarUrl: null,
+      subscriberCount: 100,
+      videoCount: 1,
+      status: "connected",
+      permissions: { read: true, analytics: true, upload: true, thumbnails: true },
+      vaultRef,
+      lastCheckedAt: null,
+      tokenExpiresAt: null
+    });
+
+    const waitJob = async (jobId) => {
+      for (let i = 0; i < 40; i++) {
+        const j = store.getJob(jobId);
+        if (j && (j.status === "completed" || j.status === "failed")) return j;
+        await new Promise(r => setTimeout(r, 30));
+      }
+      return null;
+    };
+
+    // 1. Full sync with Analytics API v2
+    const syncJob = hub.syncChannelAnalytics("UC_STRAT");
+    assert.equal(syncJob.kind, "channel_sync");
+    assert.equal(syncJob.resourceClass, "light");
+    assert.equal(syncJob.conflictKey, "channel:UC_STRAT:sync");
+    const done1 = await waitJob(syncJob.id);
+    assert.equal(done1?.status, "completed");
+
+    // Channel stats updated from channels.list
+    const updatedCh = store.getChannel("UC_STRAT");
+    assert.equal(updatedCh.subscriberCount, 4200);
+    assert.equal(updatedCh.videoCount, 4);
+
+    const analytics = hub.getChannelAnalytics("UC_STRAT");
+    assert.equal(analytics.summary.totalVideos, 4);
+    assert.equal(analytics.summary.shortsCount, 3);
+    assert.equal(analytics.summary.longformCount, 1);
+    assert.equal(analytics.summary.totalViews, 12500 + 8000 + 500 + 15000);
+    assert.ok(analytics.summary.avgRetentionPct > 50);
+    assert.ok(analytics.summary.avgEngagementPct > 0);
+    assert.ok(analytics.summary.lastSyncedAt);
+
+    // Weighted optimal short duration of top half (short_top_1: 24s@12500, short_top_2: 30s@8000) -> ~26s
+    assert.equal(analytics.strategy.optimalShortDurationSec, 26);
+    assert.equal(analytics.strategy.recommendedPacing, "fast");
+    assert.ok(analytics.strategy.topKeywords.includes("valorant"));
+    assert.ok(analytics.strategy.topKeywords.includes("taktik"));
+    assert.equal(analytics.strategy.topClipCandidates.length, 1);
+    assert.equal(analytics.strategy.topClipCandidates[0].youtubeVideoId, "long_hero_1");
+    assert.ok(analytics.strategy.insights.length >= 3);
+    assert.ok(analytics.strategy.insights[0].tr.length > 0 && analytics.strategy.insights[0].en.length > 0);
+
+    // 2. Analytics API returning 403 must NOT fail the sync
+    analyticsStatus = 403;
+    const syncJob2 = hub.syncChannelAnalytics("UC_STRAT");
+    const done2 = await waitJob(syncJob2.id);
+    assert.equal(done2?.status, "completed");
+    assert.equal(store.listChannelVideos("UC_STRAT").length, 4);
+
+    // 3. Upsert uniqueness + deleteChannel cleans up v2_channel_videos
+    await hub.deleteChannel("UC_STRAT");
+    assert.equal(store.listChannelVideos("UC_STRAT").length, 0);
+  });
+
+  it("wires GET /analytics + POST /sync routes, feeds channel strategy into AI generation, and styles /oauth/youtube/result", async () => {
+    const { dir, origin, token } = await boot();
+
+    // Styled OAuth completion HTML
+    const oauthHtmlRes = await fetch(`${origin}/oauth/youtube/result`);
+    assert.equal(oauthHtmlRes.status, 200);
+    const oauthHtml = await oauthHtmlRes.text();
+    assert.ok(oauthHtml.includes("#09090B"));
+    assert.ok(oauthHtml.includes("#E11D48"));
+    assert.ok(oauthHtml.includes("AtrisShare"));
+
+    // Create local channel and verify empty analytics endpoint
+    const ch = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Strateji Kanalı",
+      handle: "strateji"
+    })).json();
+    const emptyRes = await request(origin, token, "GET", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/analytics`);
+    assert.equal(emptyRes.status, 200);
+    const emptyData = await emptyRes.json();
+    assert.equal(emptyData.summary.totalVideos, 0);
+    assert.equal(emptyData.strategy.optimalShortDurationSec, 28);
+    assert.equal(emptyData.strategy.recommendedPacing, "fast");
+
+    // Sync on local channel returns 202 job (which fails cleanly with missing_oauth_token)
+    const syncRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/sync`, {});
+    assert.equal(syncRes.status, 202);
+    const { job: syncJob } = await syncRes.json();
+    assert.equal(syncJob.kind, "channel_sync");
+
+    // Direct strategy integration into AiEngine (optimalShortDurationSec + topKeywords)
+    const unitDir = await createTempDir();
+    const store = new V2Store(join(unitDir, "ai-strat.sqlite"), join(unitDir, "ws"));
+    const ws = new WorkspaceManager(store, {});
+    const ai = new AiEngine(store, ws, { stageDelayMs: 0 });
+    cleanups.push(async () => {
+      await ai.close();
+      store.close();
+      await rm(unitDir, { recursive: true, force: true });
+    });
+
+    const stratCh = store.upsertChannel({
+      id: "UC_AI_STRAT",
+      title: "AI Strat",
+      handle: "@aistrat",
+      avatarUrl: null,
+      subscriberCount: 1000,
+      videoCount: 2,
+      status: "connected",
+      permissions: { read: true, analytics: true, upload: true, thumbnails: true },
+      vaultRef: null,
+      lastCheckedAt: null,
+      tokenExpiresAt: null
+    });
+
+    store.upsertChannelVideos(stratCh.id, [
+      {
+        youtubeVideoId: "v1",
+        title: "Rust Performans Optimizasyon #Shorts",
+        thumbnailUrl: null,
+        publishedAt: "2026-01-10T10:00:00Z",
+        durationSec: 44,
+        isShort: true,
+        views: 25000,
+        likes: 1200,
+        comments: 80,
+        shares: 40,
+        avgViewDurationSec: 39,
+        avgViewPercentage: 88.6,
+        subscribersGained: 95
+      },
+      {
+        youtubeVideoId: "v2",
+        title: "Rust Bellek Yönetimi Rehberi",
+        thumbnailUrl: null,
+        publishedAt: "2026-01-05T10:00:00Z",
+        durationSec: 640,
+        isShort: false,
+        views: 18000,
+        likes: 900,
+        comments: 75,
+        shares: 50,
+        avgViewDurationSec: 340,
+        avgViewPercentage: 53.1,
+        subscribersGained: 120
+      }
+    ]);
+
+    const strategyCheck = buildChannelAnalyticsResponse(store.listChannelVideos(stratCh.id));
+    assert.equal(strategyCheck.strategy.optimalShortDurationSec, 44);
+    assert.equal(strategyCheck.strategy.recommendedPacing, "story");
+
+    const proj = store.createProject({ title: "Yeni Video", format: "shorts", channelId: stratCh.id });
+    const dummyMedia = join(unitDir, "src.mp4");
+    await writeFile(dummyMedia, Buffer.from("BYTES"));
+    store.addMedia({
+      id: "m1",
+      projectId: proj.id,
+      filename: "src.mp4",
+      originalName: "src.mp4",
+      filePath: dummyMedia,
+      mimeType: "video/mp4",
+      bytes: 5,
+      durationSec: 120,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true
+    });
+
+    const aiJob = ai.startAiGeneration(proj.id, { format: "shorts", targetClips: 2, pacing: "fast", language: "tr" });
+    for (let i = 0; i < 40; i++) {
+      const cur = store.getJob(aiJob.id);
+      if (cur && (cur.status === "completed" || cur.status === "failed")) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const doneAi = store.getJob(aiJob.id);
+    assert.equal(doneAi?.status, "completed");
+
+    const updatedProj = store.getProject(proj.id);
+    // Target Short duration came from channel strategy (44s) rather than hardcoded fast pacing (18s)
+    const segLen = updatedProj.segments[0].endSec - updatedProj.segments[0].startSec;
+    assert.equal(Math.round(segLen), 44);
+    assert.ok(updatedProj.youtubePackage.tags.includes("rust"));
+
+    // package_ai also blends topKeywords into tags
+    const pkgJob = ai.generatePackage(proj.id, { target: "all" });
+    for (let i = 0; i < 40; i++) {
+      const cur = store.getJob(pkgJob.id);
+      if (cur && (cur.status === "completed" || cur.status === "failed")) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const afterPkg = store.getProject(proj.id);
+    assert.ok(afterPkg.youtubePackage.tags.includes("rust"));
+  });
+
+  it("supports channel blueprints CRUD, auto-seeding, AI generation from analytics, and delete cleanup", async () => {
+    const { origin, token } = await boot();
+
+    const ch = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Blueprint Kanalı",
+      handle: "blueprint"
+    })).json();
+
+    // Auto-seeds 2 starter blueprints on first GET
+    const listRes = await request(origin, token, "GET", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints`);
+    assert.equal(listRes.status, 200);
+    const { blueprints } = await listRes.json();
+    assert.equal(blueprints.length, 2);
+    const videoStarter = blueprints.find(b => b.kind === "video");
+    const shortStarter = blueprints.find(b => b.kind === "short");
+    assert.ok(videoStarter && videoStarter.name === "Önizlemeli Bölüm (25 dk)");
+    assert.equal(videoStarter.structure[0].type, "cold_open");
+    assert.equal(videoStarter.structure[0].durationSec, 25);
+    assert.ok(shortStarter && shortStarter.name === "Hızlı Kanca Short (30 sn)");
+
+    // Create custom blueprint
+    const createRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints`, {
+      name: "Özel Analiz Şablonu",
+      kind: "video",
+      targetDurationSec: 1200,
+      splitMode: "chapters",
+      structure: [
+        { id: "b1", type: "cold_open", label: "Kanca", durationSec: 20, notes: "İlk vurgu" },
+        { id: "b2", type: "chapter", label: "Derin İnceleme", durationSec: 1180, notes: "Ana bölüm" }
+      ],
+      rulesText: "Tempolu anlatım",
+      audioSfxNotes: "Hafif riser",
+      isDefault: false
+    });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.name, "Özel Analiz Şablonu");
+
+    // Patch blueprint
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/blueprints/${encodeURIComponent(created.id)}`, {
+      name: "Güncel Analiz Şablonu",
+      isDefault: true
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = await patchRes.json();
+    assert.equal(patched.name, "Güncel Analiz Şablonu");
+    assert.equal(patched.isDefault, true);
+
+    // AI generate blueprint using channel analytics
+    const genRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints/generate`, {
+      kind: "video",
+      goal: "15 dk belgesel tarzı bölüm"
+    });
+    assert.equal(genRes.status, 201);
+    const generated = await genRes.json();
+    assert.equal(generated.kind, "video");
+    assert.equal(generated.targetDurationSec, 900);
+    assert.ok(generated.structure.length >= 4);
+    assert.ok(generated.rulesText.includes("15 dk belgesel"));
+
+    // Delete custom blueprint
+    const delRes = await request(origin, token, "DELETE", `/api/v2/blueprints/${encodeURIComponent(created.id)}`);
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { ok: true });
+
+    // Deleting missing blueprint returns 404
+    const delMissing = await request(origin, token, "DELETE", `/api/v2/blueprints/${encodeURIComponent(created.id)}`);
+    assert.equal(delMissing.status, 404);
+
+    // Deleting channel cleans up its blueprints
+    const delCh = await request(origin, token, "DELETE", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}`);
+    assert.equal(delCh.status, 200);
+  });
+
+  it("enforces raw -> produced -> short lifecycle, cascade delete, blueprint AI gen, and unified /api/v2/ai/context", async () => {
+    const unitDir = await createTempDir();
+    const store = new V2Store(join(unitDir, "lifecycle.sqlite"), join(unitDir, "ws"));
+    const ws = new WorkspaceManager(store, {});
+    const ai = new AiEngine(store, ws, { stageDelayMs: 0 });
+    const hub = new YouTubeHubService(store, createMemoryVault());
+    cleanups.push(async () => {
+      await ai.close();
+      store.close();
+      await rm(unitDir, { recursive: true, force: true });
+    });
+
+    const ch = store.upsertChannel({
+      id: "UC_LIFECYCLE",
+      title: "Lifecycle Channel",
+      handle: "@lifecycle",
+      avatarUrl: null,
+      subscriberCount: 5000,
+      videoCount: 1,
+      status: "connected",
+      permissions: { read: true, analytics: true, upload: true, thumbnails: true },
+      vaultRef: null,
+      lastCheckedAt: null,
+      tokenExpiresAt: null
+    });
+    store.upsertChannelVideos(ch.id, [
+      {
+        youtubeVideoId: "lc1",
+        title: "TypeScript Mimari #Shorts",
+        thumbnailUrl: null,
+        publishedAt: "2026-01-12T10:00:00Z",
+        durationSec: 36,
+        isShort: true,
+        views: 15000,
+        likes: 800,
+        comments: 45,
+        shares: 25,
+        avgViewDurationSec: 31,
+        avgViewPercentage: 86.1,
+        subscribersGained: 60
+      }
+    ]);
+    store.updateSettings({ activeChannelId: ch.id });
+
+    // Auto-seed starter blueprints first, then generate short blueprint from analytics
+    const starterBlueprints = store.listBlueprints(ch.id);
+    assert.equal(starterBlueprints.length, 2);
+    const bp = ai.generateBlueprint(ch.id, { kind: "short", goal: "Hızlı ipucu Short" }, hub.getChannelAnalytics(ch.id));
+    assert.equal(bp.targetDurationSec, 36);
+    assert.ok(bp.rulesText.toLowerCase().includes("typescript"));
+
+    const proj = store.createProject({ title: "Lifecycle Projesi", format: "long", channelId: ch.id });
+    const rawFile = join(unitDir, "raw.mp4");
+    const prodFile = join(unitDir, "produced.mp4");
+    const shortFile = join(unitDir, "short.mp4");
+    await writeFile(rawFile, Buffer.from("RAW"));
+    await writeFile(prodFile, Buffer.from("PROD"));
+    await writeFile(shortFile, Buffer.from("SHORT"));
+
+    const rawMedia = store.addMedia({
+      id: "m_raw",
+      projectId: proj.id,
+      filename: "raw.mp4",
+      originalName: "raw.mp4",
+      filePath: rawFile,
+      mimeType: "video/mp4",
+      bytes: 3,
+      durationSec: 1800,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true,
+      role: "raw"
+    });
+    const prodMedia = store.addMedia({
+      id: "m_prod",
+      projectId: proj.id,
+      filename: "produced.mp4",
+      originalName: "produced.mp4",
+      filePath: prodFile,
+      mimeType: "video/mp4",
+      bytes: 4,
+      durationSec: 1500,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true,
+      role: "produced",
+      parentMediaId: rawMedia.id
+    });
+    const shortMedia = store.addMedia({
+      id: "m_short",
+      projectId: proj.id,
+      filename: "short.mp4",
+      originalName: "short.mp4",
+      filePath: shortFile,
+      mimeType: "video/mp4",
+      bytes: 5,
+      durationSec: 36,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      hasAudio: true,
+      role: "short",
+      parentMediaId: prodMedia.id
+    });
+
+    // Blueprint-driven AI generation binding segments to prodMedia
+    const videoBp = store.listBlueprints(ch.id).find(b => b.kind === "video");
+    const aiJob = ai.startAiGeneration(proj.id, {
+      targetClips: 3,
+      pacing: "balanced",
+      language: "tr",
+      blueprintId: videoBp.id,
+      sourceMediaId: prodMedia.id
+    });
+    for (let i = 0; i < 40; i++) {
+      const cur = store.getJob(aiJob.id);
+      if (cur && (cur.status === "completed" || cur.status === "failed")) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const afterAi = store.getProject(proj.id);
+    assert.equal(afterAi.segments.length, videoBp.structure.length);
+    assert.equal(afterAi.segments[0].label, videoBp.structure[0].label);
+    assert.ok(afterAi.segments.every(s => s.parentMediaId === prodMedia.id));
+
+    // 1. Delete RAW media -> produced & child short survive, prodMedia.parentMediaId becomes null
+    const rawDel = store.deleteMediaLifecycle(proj.id, rawMedia.id);
+    assert.deepEqual(rawDel.deletedMediaIds, [rawMedia.id]);
+    assert.equal(store.getMedia(proj.id, prodMedia.id)?.parentMediaId, null);
+    assert.ok(store.getMedia(proj.id, shortMedia.id));
+
+    // 2. Delete PRODUCED video -> cascade-deletes child short & segments referencing it
+    const prodDel = store.deleteMediaLifecycle(proj.id, prodMedia.id);
+    assert.deepEqual(prodDel.deletedMediaIds.sort(), [prodMedia.id, shortMedia.id].sort());
+    assert.equal(store.getMedia(proj.id, prodMedia.id), null);
+    assert.equal(store.getMedia(proj.id, shortMedia.id), null);
+    assert.equal(store.listSegments(proj.id).length, 0);
+
+    // 3. Unified /api/v2/ai/context HTTP endpoint
+    const { origin, token } = await boot();
+    const ctxCh = await (await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Ctx Kanalı",
+      handle: "ctx"
+    })).json();
+    const ctxProj = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Ctx Proje",
+      format: "shorts",
+      channelId: ctxCh.id
+    })).json();
+
+    const ctxRes = await request(
+      origin,
+      token,
+      "GET",
+      `/api/v2/ai/context?channelId=${encodeURIComponent(ctxCh.id)}&projectId=${encodeURIComponent(ctxProj.id)}`
+    );
+    assert.equal(ctxRes.status, 200);
+    const ctxBody = await ctxRes.json();
+    assert.ok(ctxBody.settings);
+    assert.equal(ctxBody.activeChannel.id, ctxCh.id);
+    assert.equal(ctxBody.activeChannel.vaultRef, undefined);
+    assert.ok(ctxBody.analytics);
+    assert.equal(ctxBody.blueprints.length, 2);
+    assert.equal(ctxBody.project.id, ctxProj.id);
   });
 });

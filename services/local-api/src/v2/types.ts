@@ -25,6 +25,69 @@ export type PrivacyStatus = z.infer<typeof privacyStatusSchema>;
 export type ChannelStatus = z.infer<typeof channelStatusSchema>;
 
 export const revisionTargetTypeSchema = z.enum(["video", "short"]);
+export const mediaRoleSchema = z.enum(["raw", "produced", "short"]);
+export type MediaRole = z.infer<typeof mediaRoleSchema>;
+
+export const blueprintKindSchema = z.enum(["video", "short"]);
+export type BlueprintKind = z.infer<typeof blueprintKindSchema>;
+
+export const blueprintSplitModeSchema = z.enum(["single", "chapters", "scenes"]);
+export type BlueprintSplitMode = z.infer<typeof blueprintSplitModeSchema>;
+
+export const blueprintBlockTypeSchema = z.enum(["cold_open", "intro", "chapter", "effects_audio", "outro", "custom"]);
+export type BlueprintBlockType = z.infer<typeof blueprintBlockTypeSchema>;
+
+export const blueprintBlockSchema = z.object({
+  id: z.string().trim().min(1).max(100),
+  type: blueprintBlockTypeSchema,
+  label: z.string().trim().min(1).max(120),
+  durationSec: z.number().finite().min(0).max(36000),
+  notes: z.string().max(1000).default("")
+}).strict();
+export type BlueprintBlock = z.infer<typeof blueprintBlockSchema>;
+
+export interface V2Blueprint {
+  id: string;
+  channelId: string;
+  name: string;
+  kind: BlueprintKind;
+  targetDurationSec: number;
+  splitMode: BlueprintSplitMode;
+  structure: BlueprintBlock[];
+  rulesText: string;
+  audioSfxNotes: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const createBlueprintSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  kind: blueprintKindSchema,
+  targetDurationSec: z.number().finite().min(5).max(36000),
+  splitMode: blueprintSplitModeSchema.default("chapters"),
+  structure: z.array(blueprintBlockSchema).min(1).max(40),
+  rulesText: z.string().max(4000).default(""),
+  audioSfxNotes: z.string().max(2000).default(""),
+  isDefault: z.boolean().default(false)
+}).strict();
+
+export const updateBlueprintSchema = z.object({
+  name: z.string().trim().min(1).max(160).optional(),
+  kind: blueprintKindSchema.optional(),
+  targetDurationSec: z.number().finite().min(5).max(36000).optional(),
+  splitMode: blueprintSplitModeSchema.optional(),
+  structure: z.array(blueprintBlockSchema).min(1).max(40).optional(),
+  rulesText: z.string().max(4000).optional(),
+  audioSfxNotes: z.string().max(2000).optional(),
+  isDefault: z.boolean().optional()
+}).strict();
+
+export const generateBlueprintSchema = z.object({
+  kind: blueprintKindSchema,
+  goal: z.string().trim().min(1).max(1000)
+}).strict();
+
 export const revisionPresetSchema = z.enum([
   "tighter_hook",
   "faster_pace",
@@ -124,6 +187,58 @@ export interface V2YouTubeHub {
   clientConfigured: boolean;
   activeChannelId: string | null;
   channels: V2YouTubeChannel[];
+}
+
+export interface V2ChannelVideo {
+  id: string;
+  channelId: string;
+  youtubeVideoId: string;
+  title: string;
+  thumbnailUrl: string | null;
+  publishedAt: string | null;
+  durationSec: number;
+  isShort: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  avgViewDurationSec: number | null;
+  avgViewPercentage: number | null;
+  subscribersGained: number;
+  syncedAt: string;
+}
+
+export interface ChannelAnalyticsSummary {
+  totalVideos: number;
+  shortsCount: number;
+  longformCount: number;
+  totalViews: number;
+  avgRetentionPct: number | null;
+  avgEngagementPct: number | null;
+  lastSyncedAt: string | null;
+}
+
+export interface ChannelStrategyInsight {
+  tr: string;
+  en: string;
+}
+
+export interface ChannelStrategyProfile {
+  optimalShortDurationSec: number;
+  recommendedPacing: Pacing;
+  topKeywords: string[];
+  shortsAvgViews: number;
+  longformAvgViews: number;
+  shortsAvgRetentionPct: number | null;
+  longformAvgRetentionPct: number | null;
+  insights: ChannelStrategyInsight[];
+  topClipCandidates: V2ChannelVideo[];
+}
+
+export interface ChannelAnalyticsResponse {
+  summary: ChannelAnalyticsSummary;
+  videos: V2ChannelVideo[];
+  strategy: ChannelStrategyProfile;
 }
 
 export interface ThumbnailOption {
@@ -231,6 +346,9 @@ export interface V2Media {
   fps: number;
   hasAudio: boolean;
   hasThumbnail: boolean;
+  role: MediaRole;
+  parentMediaId: string | null;
+  blueprintId: string | null;
   createdAt: string;
 }
 
@@ -238,6 +356,7 @@ export interface V2Segment {
   id: string;
   projectId: string;
   mediaId: string;
+  parentMediaId: string | null;
   label: string;
   startSec: number;
   endSec: number;
@@ -250,6 +369,7 @@ export interface V2Segment {
 export const segmentInputSchema = z.object({
   id: z.string().min(1).max(100).optional(),
   mediaId: z.string().min(1).max(100),
+  parentMediaId: z.string().trim().min(1).max(120).nullable().optional(),
   label: z.string().trim().min(1).max(200),
   startSec: z.number().finite().min(0),
   endSec: z.number().finite().positive(),
@@ -273,7 +393,7 @@ export interface V2Export {
   createdAt: string;
 }
 
-export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "probe" | "revise" | "package_ai" | "tool_install";
+export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "channel_sync" | "probe" | "revise" | "package_ai" | "tool_install";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ResourceClass = "heavy" | "light";
 export type QueueReason = "project_conflict" | "resource_limit" | null;
@@ -402,7 +522,9 @@ export const aiGenerateSchema = z.object({
   format: projectFormatSchema.optional(),
   targetClips: z.number().int().min(1).max(12).default(3),
   pacing: pacingSchema.default("balanced"),
-  language: languageSchema.optional()
+  language: languageSchema.optional(),
+  blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
+  sourceMediaId: z.string().trim().min(1).max(120).nullable().optional()
 }).strict();
 
 export const renderRequestSchema = z.object({

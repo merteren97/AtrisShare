@@ -32,6 +32,7 @@ function jobTypeLabel(dict: Dictionary, type: string): string {
   if (type === "render") return dict.queue.types.render;
   if (type === "publish") return dict.queue.types.publish;
   if (type === "channel_check" || type === "channel-check") return dict.queue.types.channel_check;
+  if (type === "channel_sync" || type === "channel-sync") return dict.queue.types.channel_sync;
   if (type === "revise") return dict.queue.types.revise;
   if (type === "package_ai") return dict.queue.types.package_ai;
   if (type === "tool_install") return dict.queue.types.tool_install;

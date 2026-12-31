@@ -20,6 +20,40 @@ export type ResourceClass = "heavy" | "light";
 export type QueueReason = "resource_limit" | "project_conflict" | null;
 export type AiProviderId = "auto" | "local" | "agy" | "codex" | "opencode";
 export type PackageAiTarget = "all" | "titles" | "description" | "thumbnails";
+export type MediaRole = "raw" | "produced" | "short";
+export type BlueprintKind = "video" | "short";
+export type BlueprintSplitMode = "single" | "chapters" | "scenes";
+export type BlueprintBlockType =
+  | "cold_open"
+  | "intro"
+  | "chapter"
+  | "effects_audio"
+  | "outro"
+  | "custom";
+
+export interface BlueprintBlock {
+  id: string;
+  type: BlueprintBlockType;
+  title: string;
+  durationSec?: number | null;
+  instructions?: string;
+  assetPath?: string | null;
+}
+
+export interface V2Blueprint {
+  id: string;
+  channelId: string;
+  name: string;
+  kind: BlueprintKind;
+  targetDurationSec: number;
+  splitMode: BlueprintSplitMode;
+  structure: BlueprintBlock[];
+  rulesText: string;
+  audioSfxNotes: string;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
 export type RevisionTargetType = "video" | "short";
 export type RevisionPreset =
   | "tighter_hook"
@@ -125,6 +159,9 @@ export interface MediaItem {
   width: number | null;
   height: number | null;
   hasThumbnail?: boolean;
+  role?: MediaRole;
+  parentMediaId?: string | null;
+  blueprintId?: string | null;
   createdAt: string;
 }
 
@@ -138,6 +175,7 @@ export interface TimelineSegment {
   hookScore: number;
   included: boolean;
   orderIndex: number;
+  parentMediaId?: string | null;
 }
 
 export interface ThumbnailOption {
@@ -191,7 +229,7 @@ export interface ExportItem {
 export interface JobItem {
   id: string;
   projectId: string;
-  type: "ai_generate" | "render" | "publish" | "channel_check" | "revise" | "package_ai" | "tool_install" | string;
+  type: "ai_generate" | "render" | "publish" | "channel_check" | "channel_sync" | "revise" | "package_ai" | "tool_install" | string;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   stage: string;
   progress: number;
@@ -276,6 +314,65 @@ export interface UpdateStatus {
 export interface UpdateProgressPayload {
   downloaded: number;
   total: number | null;
+}
+
+export interface ChannelVideo {
+  id: string;
+  channelId: string;
+  youtubeVideoId: string;
+  title: string;
+  thumbnailUrl: string | null;
+  publishedAt: string | null;
+  durationSec: number;
+  isShort: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  avgViewDurationSec: number | null;
+  avgViewPercentage: number | null;
+  subscribersGained: number;
+  syncedAt: string;
+}
+
+export interface ChannelAnalyticsSummary {
+  totalVideos: number;
+  shortsCount: number;
+  longformCount: number;
+  totalViews: number;
+  avgRetentionPct: number | null;
+  avgEngagementPct: number | null;
+  lastSyncedAt: string | null;
+}
+
+export interface ChannelStrategyInsight {
+  tr: string;
+  en: string;
+}
+
+export interface ChannelStrategyProfile {
+  optimalShortDurationSec: number;
+  recommendedPacing: PaceMode;
+  topKeywords: string[];
+  shortsAvgViews: number;
+  longformAvgViews: number;
+  shortsAvgRetentionPct: number | null;
+  longformAvgRetentionPct: number | null;
+  insights: ChannelStrategyInsight[];
+  topClipCandidates: ChannelVideo[];
+}
+
+export interface ChannelAnalyticsResponse {
+  summary: ChannelAnalyticsSummary;
+  videos: ChannelVideo[];
+  strategy: ChannelStrategyProfile;
+}
+
+export interface ImportProgressState {
+  active: boolean;
+  total: number;
+  currentName: string;
+  stage: "copying" | "analyzing" | "done";
 }
 
 export type PrepareNativeUpdateResult =

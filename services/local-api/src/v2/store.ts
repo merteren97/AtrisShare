@@ -7,12 +7,16 @@ import type {
   AiProvider,
   AspectRatio,
   AudioProfile,
+  BlueprintBlock,
+  BlueprintKind,
+  BlueprintSplitMode,
   ChannelPlaylistPrivacy,
   ChannelStatus,
   ImportMode,
   JobKind,
   JobStatus,
   Language,
+  MediaRole,
   ProjectFormat,
   QueueLimits,
   QueueReason,
@@ -21,7 +25,9 @@ import type {
   RevisionTargetType,
   ThemeMode,
   UpdateMode,
+  V2Blueprint,
   V2ChannelPlaylist,
+  V2ChannelVideo,
   V2Export,
   V2Job,
   V2Media,
@@ -151,6 +157,46 @@ export class V2Store {
 
       CREATE INDEX IF NOT EXISTS idx_v2_channel_playlists_channel
         ON v2_channel_playlists (channel_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS v2_blueprints (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        target_duration_sec REAL NOT NULL,
+        split_mode TEXT NOT NULL,
+        structure_json TEXT NOT NULL,
+        rules_text TEXT NOT NULL DEFAULT '',
+        audio_sfx_notes TEXT NOT NULL DEFAULT '',
+        is_default INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_v2_blueprints_channel
+        ON v2_blueprints (channel_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS v2_channel_videos (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        youtube_video_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        thumbnail_url TEXT,
+        published_at TEXT,
+        duration_sec REAL NOT NULL DEFAULT 0,
+        is_short INTEGER NOT NULL DEFAULT 0,
+        views INTEGER NOT NULL DEFAULT 0,
+        likes INTEGER NOT NULL DEFAULT 0,
+        comments INTEGER NOT NULL DEFAULT 0,
+        shares INTEGER NOT NULL DEFAULT 0,
+        avg_view_duration_sec REAL,
+        avg_view_percentage REAL,
+        subscribers_gained INTEGER NOT NULL DEFAULT 0,
+        synced_at TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_v2_channel_videos_unique
+        ON v2_channel_videos (channel_id, youtube_video_id);
 
       CREATE TABLE IF NOT EXISTS v2_projects (
         id TEXT PRIMARY KEY,
@@ -286,6 +332,10 @@ export class V2Store {
     this.ensureColumn("v2_settings", "max_light_jobs", "INTEGER NOT NULL DEFAULT 4");
     this.ensureColumn("v2_projects", "channel_id", "TEXT");
     this.ensureColumn("v2_media", "thumb_path", "TEXT");
+    this.ensureColumn("v2_media", "role", "TEXT NOT NULL DEFAULT 'raw'");
+    this.ensureColumn("v2_media", "parent_media_id", "TEXT");
+    this.ensureColumn("v2_media", "blueprint_id", "TEXT");
+    this.ensureColumn("v2_segments", "parent_media_id", "TEXT");
 
     const jobCols = this.tableColumns("v2_jobs");
     const projectIdCol = jobCols.find(c => c.name === "project_id");
@@ -487,11 +537,271 @@ export class V2Store {
   deleteChannel(id: string): boolean {
     const info = this.db.prepare("DELETE FROM v2_youtube_channels WHERE id = ?").run(id);
     this.db.prepare("DELETE FROM v2_channel_playlists WHERE channel_id = ?").run(id);
+    this.db.prepare("DELETE FROM v2_channel_videos WHERE channel_id = ?").run(id);
+    this.db.prepare("DELETE FROM v2_blueprints WHERE channel_id = ?").run(id);
     if (this.getSettings().activeChannelId === id) {
       const first = this.listChannels()[0];
       this.updateSettings({ activeChannelId: first?.id ?? null });
     }
     return Number(info.changes) > 0;
+  }
+
+  // ---- Channel Blueprints ----
+  private blueprintFromRow(r: Row): V2Blueprint {
+    let structure: BlueprintBlock[] = [];
+    try {
+      const parsed = JSON.parse(String(r.structure_json));
+      if (Array.isArray(parsed)) structure = parsed as BlueprintBlock[];
+    } catch {
+      structure = [];
+    }
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      name: String(r.name),
+      kind: String(r.kind) as BlueprintKind,
+      targetDurationSec: Number(r.target_duration_sec ?? 0),
+      splitMode: String(r.split_mode) as BlueprintSplitMode,
+      structure,
+      rulesText: String(r.rules_text ?? ""),
+      audioSfxNotes: String(r.audio_sfx_notes ?? ""),
+      isDefault: Boolean(r.is_default),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    };
+  }
+
+  private seedStarterBlueprints(channelId: string): void {
+    const videoBlocks: BlueprintBlock[] = [
+      { id: "blk-cold-open", type: "cold_open", label: "Cold Open / Önizleme", durationSec: 25, notes: "En güçlü 1-2 anı ilk 25 saniyede göster" },
+      { id: "blk-intro", type: "intro", label: "Intro / Giriş", durationSec: 20, notes: "Bölüm konusunu ve vaadini net ver" },
+      { id: "blk-chapters", type: "chapter", label: "Ana Bölümler", durationSec: 1365, notes: "Konu akışına göre tempolu kesitler ve geçişler" },
+      { id: "blk-effects", type: "effects_audio", label: "Efekt & Müzik", durationSec: 60, notes: "Vurgu noktalarında riser, whoosh ve temiz miks" },
+      { id: "blk-outro", type: "outro", label: "Outro / Kapanış", durationSec: 30, notes: "Kısa özet ve sonraki video yönlendirmesi" }
+    ];
+    const shortBlocks: BlueprintBlock[] = [
+      { id: "blk-s-hook", type: "cold_open", label: "Hızlı Kanca", durationSec: 3, notes: "İlk 3 saniyede merak uyandırıcı açılış" },
+      { id: "blk-s-core", type: "chapter", label: "Ana Vurgu Anı", durationSec: 22, notes: "Tek fikir, gereksiz boşluksuz hızlı tempo" },
+      { id: "blk-s-outro", type: "outro", label: "Kapanış / CTA", durationSec: 5, notes: "Yorum veya abone çağrısı / döngü sonu" }
+    ];
+
+    this.createBlueprint({
+      channelId,
+      name: "Önizlemeli Bölüm (25 dk)",
+      kind: "video",
+      targetDurationSec: 1500,
+      splitMode: "chapters",
+      structure: videoBlocks,
+      rulesText: "İlk 25 saniyede yüksek tempolu önizleme ile başla. Gereksiz sessizlikleri temizle ve bölüm geçişlerini net tut.",
+      audioSfxNotes: "Cold open sonunda kısa riser; bölüm başlarında hafif whoosh; konuşma altında -18 dB arka plan müziği.",
+      isDefault: true
+    });
+    this.createBlueprint({
+      channelId,
+      name: "Hızlı Kanca Short (30 sn)",
+      kind: "short",
+      targetDurationSec: 30,
+      splitMode: "single",
+      structure: shortBlocks,
+      rulesText: "9:16 dikey kadraj, ilk 3 saniyede güçlü kanca ve büyük okunabilir altyazı.",
+      audioSfxNotes: "Girişte kısa vurgu sesi (hit), konuşma netliği ön planda.",
+      isDefault: true
+    });
+  }
+
+  listBlueprints(channelId: string): V2Blueprint[] {
+    let rows = this.db.prepare(
+      "SELECT * FROM v2_blueprints WHERE channel_id = ? ORDER BY is_default DESC, created_at ASC, rowid ASC"
+    ).all(channelId) as Row[];
+    if (rows.length === 0) {
+      this.seedStarterBlueprints(channelId);
+      rows = this.db.prepare(
+        "SELECT * FROM v2_blueprints WHERE channel_id = ? ORDER BY is_default DESC, created_at ASC, rowid ASC"
+      ).all(channelId) as Row[];
+    }
+    return rows.map(r => this.blueprintFromRow(r));
+  }
+
+  getBlueprint(blueprintId: string): V2Blueprint | null {
+    const r = this.db.prepare("SELECT * FROM v2_blueprints WHERE id = ?").get(blueprintId) as Row | undefined;
+    return r ? this.blueprintFromRow(r) : null;
+  }
+
+  createBlueprint(input: {
+    id?: string | undefined;
+    channelId: string;
+    name: string;
+    kind: BlueprintKind;
+    targetDurationSec: number;
+    splitMode: BlueprintSplitMode;
+    structure: BlueprintBlock[];
+    rulesText?: string | undefined;
+    audioSfxNotes?: string | undefined;
+    isDefault?: boolean | undefined;
+  }): V2Blueprint {
+    const id = input.id ?? `bp:${randomUUID().slice(0, 12)}`;
+    const ts = now();
+    const isDefault = Boolean(input.isDefault);
+    if (isDefault) {
+      this.db.prepare("UPDATE v2_blueprints SET is_default = 0 WHERE channel_id = ? AND kind = ?").run(input.channelId, input.kind);
+    }
+    this.db.prepare(`
+      INSERT INTO v2_blueprints (
+        id, channel_id, name, kind, target_duration_sec, split_mode,
+        structure_json, rules_text, audio_sfx_notes, is_default, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      input.channelId,
+      input.name,
+      input.kind,
+      Math.max(5, Number(input.targetDurationSec) || 30),
+      input.splitMode,
+      JSON.stringify(input.structure),
+      input.rulesText ?? "",
+      input.audioSfxNotes ?? "",
+      isDefault ? 1 : 0,
+      ts,
+      ts
+    );
+    return this.getBlueprint(id)!;
+  }
+
+  updateBlueprint(blueprintId: string, patch: {
+    name?: string | undefined;
+    kind?: BlueprintKind | undefined;
+    targetDurationSec?: number | undefined;
+    splitMode?: BlueprintSplitMode | undefined;
+    structure?: BlueprintBlock[] | undefined;
+    rulesText?: string | undefined;
+    audioSfxNotes?: string | undefined;
+    isDefault?: boolean | undefined;
+  }): V2Blueprint | null {
+    const existing = this.getBlueprint(blueprintId);
+    if (!existing) return null;
+    const nextKind = patch.kind ?? existing.kind;
+    const nextDefault = patch.isDefault !== undefined ? patch.isDefault : existing.isDefault;
+    if (nextDefault) {
+      this.db.prepare("UPDATE v2_blueprints SET is_default = 0 WHERE channel_id = ? AND kind = ? AND id != ?")
+        .run(existing.channelId, nextKind, blueprintId);
+    }
+    const next = {
+      name: patch.name ?? existing.name,
+      kind: nextKind,
+      targetDurationSec: patch.targetDurationSec !== undefined ? Math.max(5, Number(patch.targetDurationSec) || 30) : existing.targetDurationSec,
+      splitMode: patch.splitMode ?? existing.splitMode,
+      structure: patch.structure ?? existing.structure,
+      rulesText: patch.rulesText !== undefined ? patch.rulesText : existing.rulesText,
+      audioSfxNotes: patch.audioSfxNotes !== undefined ? patch.audioSfxNotes : existing.audioSfxNotes,
+      isDefault: nextDefault,
+      updatedAt: now()
+    };
+    this.db.prepare(`
+      UPDATE v2_blueprints
+      SET name = ?, kind = ?, target_duration_sec = ?, split_mode = ?,
+          structure_json = ?, rules_text = ?, audio_sfx_notes = ?, is_default = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      next.name,
+      next.kind,
+      next.targetDurationSec,
+      next.splitMode,
+      JSON.stringify(next.structure),
+      next.rulesText,
+      next.audioSfxNotes,
+      next.isDefault ? 1 : 0,
+      next.updatedAt,
+      blueprintId
+    );
+    return this.getBlueprint(blueprintId);
+  }
+
+  deleteBlueprint(blueprintId: string): boolean {
+    const info = this.db.prepare("DELETE FROM v2_blueprints WHERE id = ?").run(blueprintId);
+    return Number(info.changes) > 0;
+  }
+
+  // ---- Channel Videos & Analytics ----
+  private channelVideoFromRow(r: Row): V2ChannelVideo {
+    return {
+      id: String(r.id),
+      channelId: String(r.channel_id),
+      youtubeVideoId: String(r.youtube_video_id),
+      title: String(r.title),
+      thumbnailUrl: r.thumbnail_url ? String(r.thumbnail_url) : null,
+      publishedAt: r.published_at ? String(r.published_at) : null,
+      durationSec: Number(r.duration_sec ?? 0),
+      isShort: Boolean(r.is_short),
+      views: Number(r.views ?? 0),
+      likes: Number(r.likes ?? 0),
+      comments: Number(r.comments ?? 0),
+      shares: Number(r.shares ?? 0),
+      avgViewDurationSec: r.avg_view_duration_sec !== null ? Number(r.avg_view_duration_sec) : null,
+      avgViewPercentage: r.avg_view_percentage !== null ? Number(r.avg_view_percentage) : null,
+      subscribersGained: Number(r.subscribers_gained ?? 0),
+      syncedAt: String(r.synced_at)
+    };
+  }
+
+  listChannelVideos(channelId: string): V2ChannelVideo[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM v2_channel_videos WHERE channel_id = ? ORDER BY views DESC, published_at DESC, rowid DESC"
+    ).all(channelId) as Row[];
+    return rows.map(r => this.channelVideoFromRow(r));
+  }
+
+  upsertChannelVideos(
+    channelId: string,
+    videos: Array<Omit<V2ChannelVideo, "id" | "channelId" | "syncedAt"> & { id?: string | undefined; syncedAt?: string | undefined }>
+  ): V2ChannelVideo[] {
+    const syncedAtFallback = now();
+    const stmt = this.db.prepare(`
+      INSERT INTO v2_channel_videos (
+        id, channel_id, youtube_video_id, title, thumbnail_url, published_at,
+        duration_sec, is_short, views, likes, comments, shares,
+        avg_view_duration_sec, avg_view_percentage, subscribers_gained, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(channel_id, youtube_video_id) DO UPDATE SET
+        title = excluded.title,
+        thumbnail_url = excluded.thumbnail_url,
+        published_at = excluded.published_at,
+        duration_sec = excluded.duration_sec,
+        is_short = excluded.is_short,
+        views = excluded.views,
+        likes = excluded.likes,
+        comments = excluded.comments,
+        shares = excluded.shares,
+        avg_view_duration_sec = excluded.avg_view_duration_sec,
+        avg_view_percentage = excluded.avg_view_percentage,
+        subscribers_gained = excluded.subscribers_gained,
+        synced_at = excluded.synced_at
+    `);
+    for (const video of videos) {
+      const id = video.id ?? `vid:${randomUUID().slice(0, 12)}`;
+      stmt.run(
+        id,
+        channelId,
+        video.youtubeVideoId,
+        video.title,
+        video.thumbnailUrl ?? null,
+        video.publishedAt ?? null,
+        Math.max(0, Number(video.durationSec) || 0),
+        video.isShort ? 1 : 0,
+        Math.max(0, Math.trunc(Number(video.views) || 0)),
+        Math.max(0, Math.trunc(Number(video.likes) || 0)),
+        Math.max(0, Math.trunc(Number(video.comments) || 0)),
+        Math.max(0, Math.trunc(Number(video.shares) || 0)),
+        video.avgViewDurationSec !== null && video.avgViewDurationSec !== undefined
+          ? Math.max(0, Number(video.avgViewDurationSec))
+          : null,
+        video.avgViewPercentage !== null && video.avgViewPercentage !== undefined
+          ? Math.max(0, Number(video.avgViewPercentage))
+          : null,
+        Math.max(0, Math.trunc(Number(video.subscribersGained) || 0)),
+        video.syncedAt ?? syncedAtFallback
+      );
+    }
+    return this.listChannelVideos(channelId);
   }
 
   // ---- Channel Playlists ----
@@ -663,6 +973,8 @@ export class V2Store {
   // ---- Media ----
   private mediaFromRow(r: Row): V2Media {
     const thumbPath = r.thumb_path ? String(r.thumb_path) : null;
+    const rawRole = r.role ? String(r.role) : "raw";
+    const role: MediaRole = rawRole === "produced" || rawRole === "short" ? rawRole : "raw";
     return {
       id: String(r.id),
       projectId: String(r.project_id),
@@ -677,6 +989,9 @@ export class V2Store {
       fps: Number(r.fps),
       hasAudio: Boolean(r.has_audio),
       hasThumbnail: Boolean(thumbPath && existsSync(thumbPath)),
+      role,
+      parentMediaId: r.parent_media_id ? String(r.parent_media_id) : null,
+      blueprintId: r.blueprint_id ? String(r.blueprint_id) : null,
       createdAt: String(r.created_at)
     };
   }
@@ -691,31 +1006,88 @@ export class V2Store {
     return r ? this.mediaFromRow(r) : null;
   }
 
-  addMedia(input: Omit<V2Media, "createdAt" | "hasThumbnail"> & { thumbPath?: string | null | undefined }): V2Media {
+  addMedia(input: Omit<V2Media, "createdAt" | "hasThumbnail" | "role" | "parentMediaId" | "blueprintId"> & {
+    thumbPath?: string | null | undefined;
+    role?: MediaRole | undefined;
+    parentMediaId?: string | null | undefined;
+    blueprintId?: string | null | undefined;
+  }): V2Media {
     const createdAt = now();
     const thumbPath = input.thumbPath ?? null;
+    const role: MediaRole = input.role ?? "raw";
+    const parentMediaId = input.parentMediaId ?? null;
+    const blueprintId = input.blueprintId ?? null;
     this.db.prepare(`
-      INSERT INTO v2_media (id, project_id, filename, original_name, file_path, mime_type, bytes, duration_sec, width, height, fps, has_audio, thumb_path, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_media (
+        id, project_id, filename, original_name, file_path, mime_type, bytes, duration_sec,
+        width, height, fps, has_audio, thumb_path, role, parent_media_id, blueprint_id, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.filename, input.originalName, input.filePath, input.mimeType,
-      input.bytes, input.durationSec, input.width, input.height, input.fps, input.hasAudio ? 1 : 0, thumbPath, createdAt
+      input.bytes, input.durationSec, input.width, input.height, input.fps, input.hasAudio ? 1 : 0,
+      thumbPath, role, parentMediaId, blueprintId, createdAt
     );
     this.touchProject(input.projectId);
-    const { thumbPath: _thumbPath, ...publicInput } = input;
+    const { thumbPath: _thumbPath, role: _role, parentMediaId: _parentMediaId, blueprintId: _blueprintId, ...publicInput } = input;
     return {
       ...publicInput,
       hasThumbnail: Boolean(thumbPath && existsSync(thumbPath)),
+      role,
+      parentMediaId,
+      blueprintId,
       createdAt
     };
   }
 
   deleteMedia(projectId: string, mediaId: string): V2Media | null {
+    const result = this.deleteMediaLifecycle(projectId, mediaId);
+    return result ? result.deletedMedia[0] ?? null : null;
+  }
+
+  deleteMediaLifecycle(projectId: string, mediaId: string): { deletedMedia: V2Media[]; deletedMediaIds: string[] } | null {
     const existing = this.getMedia(projectId, mediaId);
     if (!existing) return null;
+
+    if (existing.role === "raw") {
+      // Preserve Produced Videos & their Child Shorts; detach any parent_media_id pointing to this raw media.
+      this.db.prepare("UPDATE v2_media SET parent_media_id = NULL WHERE project_id = ? AND parent_media_id = ?")
+        .run(projectId, mediaId);
+      this.db.prepare("UPDATE v2_segments SET parent_media_id = NULL WHERE project_id = ? AND parent_media_id = ?")
+        .run(projectId, mediaId);
+      this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
+      this.touchProject(projectId);
+      return { deletedMedia: [existing], deletedMediaIds: [existing.id] };
+    }
+
+    if (existing.role === "produced") {
+      // Cascade delete child Shorts + segments referencing either the produced video or any child Short.
+      const childRows = this.db.prepare(
+        "SELECT * FROM v2_media WHERE project_id = ? AND parent_media_id = ?"
+      ).all(projectId, mediaId) as Row[];
+      const children = childRows.map(r => this.mediaFromRow(r));
+      const allDeleted = [existing, ...children];
+      const allIds = allDeleted.map(m => m.id);
+
+      this.db.prepare("DELETE FROM v2_segments WHERE project_id = ? AND parent_media_id = ?").run(projectId, mediaId);
+      for (const id of allIds) {
+        this.db.prepare("DELETE FROM v2_segments WHERE project_id = ? AND (media_id = ? OR parent_media_id = ?)")
+          .run(projectId, id, id);
+      }
+      for (const child of children) {
+        this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, child.id);
+      }
+      this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
+      this.touchProject(projectId);
+      return { deletedMedia: allDeleted, deletedMediaIds: allIds };
+    }
+
+    // role === "short"
+    this.db.prepare("DELETE FROM v2_segments WHERE project_id = ? AND (media_id = ? OR parent_media_id = ?)")
+      .run(projectId, mediaId, mediaId);
     this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
     this.touchProject(projectId);
-    return existing;
+    return { deletedMedia: [existing], deletedMediaIds: [existing.id] };
   }
 
   // ---- Segments ----
@@ -725,6 +1097,7 @@ export class V2Store {
       id: String(r.id),
       projectId: String(r.project_id),
       mediaId: String(r.media_id),
+      parentMediaId: r.parent_media_id ? String(r.parent_media_id) : null,
       label: String(r.label),
       startSec: Number(r.start_sec),
       endSec: Number(r.end_sec),
@@ -738,6 +1111,7 @@ export class V2Store {
   replaceSegments(projectId: string, segments: Array<{
     id?: string | undefined;
     mediaId: string;
+    parentMediaId?: string | null | undefined;
     label: string;
     startSec: number;
     endSec: number;
@@ -748,14 +1122,14 @@ export class V2Store {
   }>): V2Segment[] {
     this.db.prepare("DELETE FROM v2_segments WHERE project_id = ?").run(projectId);
     const insert = this.db.prepare(`
-      INSERT INTO v2_segments (id, project_id, media_id, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!;
       const id = seg.id ?? randomUUID();
       insert.run(
-        id, projectId, seg.mediaId, seg.label, seg.startSec, seg.endSec,
+        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.label, seg.startSec, seg.endSec,
         seg.aspectRatio, seg.hookScore, seg.included ? 1 : 0, i
       );
     }

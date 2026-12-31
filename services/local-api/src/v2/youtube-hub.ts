@@ -4,8 +4,14 @@ import type { CredentialVault } from "../../../../packages/storage/src/vault.js"
 import { getQueueForStore, type SmartJobQueue } from "./queue.js";
 import type { V2Store } from "./store.js";
 import type {
+  ChannelAnalyticsResponse,
+  ChannelAnalyticsSummary,
   ChannelPlaylistPrivacy,
+  ChannelStrategyInsight,
+  ChannelStrategyProfile,
+  Pacing,
   V2ChannelPlaylist,
+  V2ChannelVideo,
   V2Job,
   V2YouTubeChannel,
   V2YouTubeHub,
@@ -57,6 +63,232 @@ function permissionsFromScopes(scopes: string[]): YouTubePermissions {
   };
 }
 
+const KEYWORD_STOPWORDS = new Set([
+  "the", "and", "for", "with", "this", "that", "from", "your", "you", "are", "was", "were",
+  "how", "why", "what", "when", "where", "who", "into", "about", "after", "before", "over",
+  "shorts", "short", "video", "videos", "youtube", "official", "full", "new", "best", "top",
+  "bir", "ve", "ile", "için", "icin", "bu", "şu", "su", "da", "de", "ki", "mi", "mı", "mu",
+  "mü", "en", "çok", "cok", "gibi", "olan", "olarak", "nasıl", "nasil", "nedir", "neden",
+  "daha", "her", "ama", "fakat", "kadar", "son", "ilk", "yeni", "ile", "bölüm", "bolum",
+  "part", "episode", "vs", "hd", "4k"
+]);
+
+export function parseIsoDurationSec(iso: string | null | undefined): number {
+  if (!iso || typeof iso !== "string") return 0;
+  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec(iso.trim());
+  if (!match) return 0;
+  const hours = match[1] ? Number(match[1]) : 0;
+  const mins = match[2] ? Number(match[2]) : 0;
+  const secs = match[3] ? Number(match[3]) : 0;
+  if (![hours, mins, secs].every(Number.isFinite)) return 0;
+  return Math.round(hours * 3600 + mins * 60 + secs);
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function videoPerfScore(video: V2ChannelVideo): number {
+  const retentionMultiplier = video.avgViewPercentage !== null && Number.isFinite(video.avgViewPercentage)
+    ? 0.5 + video.avgViewPercentage / 100
+    : 1;
+  return video.views * retentionMultiplier;
+}
+
+export function buildChannelStrategy(videos: V2ChannelVideo[]): ChannelStrategyProfile {
+  const shorts = videos.filter(v => v.isShort);
+  const longform = videos.filter(v => !v.isShort);
+
+  const shortsAvgViews = shorts.length > 0
+    ? Math.round(shorts.reduce((acc, v) => acc + v.views, 0) / shorts.length)
+    : 0;
+  const longformAvgViews = longform.length > 0
+    ? Math.round(longform.reduce((acc, v) => acc + v.views, 0) / longform.length)
+    : 0;
+
+  const avgRetention = (list: V2ChannelVideo[]): number | null => {
+    const withRet = list.filter(v => v.avgViewPercentage !== null && Number.isFinite(v.avgViewPercentage));
+    if (withRet.length === 0) return null;
+    const sum = withRet.reduce((acc, v) => acc + (v.avgViewPercentage ?? 0), 0);
+    return round1(sum / withRet.length);
+  };
+
+  const shortsAvgRetentionPct = avgRetention(shorts);
+  const longformAvgRetentionPct = avgRetention(longform);
+
+  // Optimal short duration: weighted average of top-half performing Shorts with duration > 0, bounded 18-55s
+  const shortsWithDuration = shorts
+    .filter(v => v.durationSec > 0)
+    .sort((a, b) => videoPerfScore(b) - videoPerfScore(a));
+
+  let optimalShortDurationSec = 28;
+  if (shortsWithDuration.length > 0) {
+    const topHalf = shortsWithDuration.slice(0, Math.max(1, Math.ceil(shortsWithDuration.length / 2)));
+    let weightedSum = 0;
+    let totalWeight = 0;
+    for (const v of topHalf) {
+      const weight = Math.max(1, v.views);
+      weightedSum += v.durationSec * weight;
+      totalWeight += weight;
+    }
+    if (totalWeight > 0) {
+      optimalShortDurationSec = Math.min(55, Math.max(18, Math.round(weightedSum / totalWeight)));
+    }
+  }
+
+  const recommendedPacing: Pacing = optimalShortDurationSec <= 28
+    ? "fast"
+    : optimalShortDurationSec <= 42
+      ? "balanced"
+      : "story";
+
+  // Top keywords from top-performing video titles
+  const keywordScores = new Map<string, number>();
+  const topVideos = [...videos]
+    .sort((a, b) => videoPerfScore(b) - videoPerfScore(a))
+    .slice(0, 20);
+
+  for (const video of topVideos) {
+    const cleaned = video.title
+      .replace(/#shorts/gi, " ")
+      .toLowerCase()
+      .replace(/[^a-z0-9ğüşıöç\s]/gi, " ");
+    const seen = new Set<string>();
+    const weight = Math.log10(Math.max(10, video.views));
+    for (const rawWord of cleaned.split(/\s+/)) {
+      const word = rawWord.trim();
+      if (word.length < 3 || /^\d+$/.test(word) || KEYWORD_STOPWORDS.has(word) || seen.has(word)) {
+        continue;
+      }
+      seen.add(word);
+      keywordScores.set(word, (keywordScores.get(word) ?? 0) + weight);
+    }
+  }
+
+  const topKeywords = [...keywordScores.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([word]) => word);
+
+  // Top 5 normal videos sorted by views/retention as clip candidates for Shorts
+  const topClipCandidates = [...longform]
+    .sort((a, b) => videoPerfScore(b) - videoPerfScore(a))
+    .slice(0, 5);
+
+  // 3-4 concise TR/EN data-backed insights
+  const insights: ChannelStrategyInsight[] = [];
+
+  if (videos.length === 0) {
+    insights.push(
+      {
+        tr: "Henüz senkronize edilmiş video yok. Strateji önerileri için kanalı senkronize edin.",
+        en: "No synced videos yet. Sync the channel to unlock data-backed strategy recommendations."
+      },
+      {
+        tr: "Varsayılan hedef Short süresi 28 sn (hızlı tempo) olarak ayarlandı.",
+        en: "Default target Short duration is set to 28s (fast pacing)."
+      },
+      {
+        tr: "Uzun videolar eklendiğinde en iyi klip adayları burada listelenir.",
+        en: "Once long-form videos are synced, your top Short clip candidates will appear here."
+      }
+    );
+  } else {
+    insights.push({
+      tr: `En iyi Shorts videolarınız ortalama ~${optimalShortDurationSec} sn; önerilen tempo: ${recommendedPacing === "fast" ? "Hızlı" : recommendedPacing === "balanced" ? "Dengeli" : "Hikaye"}.`,
+      en: `Top-performing Shorts average ~${optimalShortDurationSec}s; recommended pacing: ${recommendedPacing}.`
+    });
+
+    if (shorts.length > 0 && longform.length > 0) {
+      if (shortsAvgViews >= longformAvgViews) {
+        insights.push({
+          tr: `Shorts ort. ${shortsAvgViews.toLocaleString("tr-TR")} izlenme ile uzun videolardan (${longformAvgViews.toLocaleString("tr-TR")}) daha yüksek erişim sağlıyor.`,
+          en: `Shorts average ${shortsAvgViews.toLocaleString("en-US")} views, outpacing long-form (${longformAvgViews.toLocaleString("en-US")}).`
+        });
+      } else {
+        insights.push({
+          tr: `Uzun videolar ort. ${longformAvgViews.toLocaleString("tr-TR")} izlenme ile önde; Shorts (${shortsAvgViews.toLocaleString("tr-TR")}) ile keşfi büyütmek için kesit üretin.`,
+          en: `Long-form averages ${longformAvgViews.toLocaleString("en-US")} views; clip highlights into Shorts (${shortsAvgViews.toLocaleString("en-US")}) to boost discovery.`
+        });
+      }
+    } else if (shortsAvgRetentionPct !== null) {
+      insights.push({
+        tr: `Shorts ortalama izleyici tutma oranı %${shortsAvgRetentionPct}. İlk 3 saniyeyi daha sıkı tutmak etkiyi artırır.`,
+        en: `Shorts average ${shortsAvgRetentionPct}% retention. Tightening the first 3 seconds can lift reach further.`
+      });
+    } else if (longformAvgRetentionPct !== null) {
+      insights.push({
+        tr: `Uzun video ortalama izleyici tutma oranı %${longformAvgRetentionPct}.`,
+        en: `Long-form videos average ${longformAvgRetentionPct}% retention.`
+      });
+    }
+
+    if (topKeywords.length > 0) {
+      const sample = topKeywords.slice(0, 3).join(", ");
+      insights.push({
+        tr: `Öne çıkan anahtar kelimeler (${sample}) yeni başlık ve etiket önerilerine otomatik uygulanıyor.`,
+        en: `Top keywords (${sample}) are automatically blended into new title and tag suggestions.`
+      });
+    }
+
+    if (topClipCandidates.length > 0) {
+      insights.push({
+        tr: `Shorts'a dönüştürmek için ${topClipCandidates.length} yüksek performanslı uzun video adayı tespit edildi.`,
+        en: `Identified ${topClipCandidates.length} high-performing long-form videos ideal for clipping into Shorts.`
+      });
+    }
+  }
+
+  return {
+    optimalShortDurationSec,
+    recommendedPacing,
+    topKeywords,
+    shortsAvgViews,
+    longformAvgViews,
+    shortsAvgRetentionPct,
+    longformAvgRetentionPct,
+    insights: insights.slice(0, 4),
+    topClipCandidates
+  };
+}
+
+export function buildChannelAnalyticsResponse(videos: V2ChannelVideo[]): ChannelAnalyticsResponse {
+  const shortsCount = videos.filter(v => v.isShort).length;
+  const longformCount = videos.length - shortsCount;
+  const totalViews = videos.reduce((acc, v) => acc + v.views, 0);
+  const totalEngagements = videos.reduce((acc, v) => acc + v.likes + v.comments + v.shares, 0);
+
+  const withRetention = videos.filter(v => v.avgViewPercentage !== null && Number.isFinite(v.avgViewPercentage));
+  const avgRetentionPct = withRetention.length > 0
+    ? round1(withRetention.reduce((acc, v) => acc + (v.avgViewPercentage ?? 0), 0) / withRetention.length)
+    : null;
+
+  const avgEngagementPct = totalViews > 0
+    ? round1((totalEngagements / totalViews) * 100)
+    : null;
+
+  const lastSyncedAt = videos.reduce<string | null>((latest, v) => {
+    if (!latest || v.syncedAt > latest) return v.syncedAt;
+    return latest;
+  }, null);
+
+  const summary: ChannelAnalyticsSummary = {
+    totalVideos: videos.length,
+    shortsCount,
+    longformCount,
+    totalViews,
+    avgRetentionPct,
+    avgEngagementPct,
+    lastSyncedAt
+  };
+
+  return {
+    summary,
+    videos,
+    strategy: buildChannelStrategy(videos)
+  };
+}
+
 export class YouTubeHubService {
   private readonly pendingSessions = new Map<string, PendingOAuthSession>();
   private clientConfiguredCache: boolean | null = null;
@@ -90,6 +322,29 @@ export class YouTubeHubService {
           message: payload.title,
           resultJson: JSON.stringify(payload)
         });
+      };
+    });
+
+    this.queue.registerRetryFactory("channel_sync", (job) => {
+      if (!job.channelId) return null;
+      const channelId = job.channelId;
+      const language = this.store.getSettings().language;
+      return async (ctx) => {
+        try {
+          const result = await this.performChannelSync(channelId, (progress, stage) => {
+            ctx.update({ progress, stage });
+          });
+          ctx.complete({
+            stage: language === "tr" ? "Kanal senkronize edildi" : "Channel synced",
+            message: `${result.syncedVideos} video`,
+            resultJson: JSON.stringify(result)
+          });
+        } catch (err) {
+          ctx.fail({
+            stage: language === "tr" ? "Senkronizasyon hatası" : "Sync failed",
+            error: err instanceof Error ? err.message : "channel_sync_failed"
+          });
+        }
       };
     });
   }
@@ -443,6 +698,290 @@ export class YouTubeHubService {
       await this.vault.delete(channel.vaultRef).catch(() => undefined);
     }
     return this.store.deleteChannel(channelId);
+  }
+
+  private async resolveValidTokens(
+    channel: V2YouTubeChannel & { vaultRef: string | null }
+  ): Promise<StoredChannelTokens> {
+    if (!channel.vaultRef || !this.vault.status.available) {
+      throw new WorkspaceError(400, "missing_oauth_token");
+    }
+    const raw = await this.vault.get(channel.vaultRef);
+    if (!raw) throw new WorkspaceError(400, "missing_oauth_token");
+    const tokens = JSON.parse(raw) as StoredChannelTokens;
+
+    const expiresMs = Date.parse(tokens.expiresAt);
+    const needsRefresh = !Number.isFinite(expiresMs) || expiresMs <= Date.now() + 60_000;
+    if (!needsRefresh) return tokens;
+
+    if (!tokens.refreshToken) {
+      throw new WorkspaceError(401, "oauth_token_expired");
+    }
+    const client = await this.loadClient();
+    if (!client) {
+      throw new WorkspaceError(401, "oauth_token_expired");
+    }
+
+    const refreshRes = await this.transport("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: client.clientId,
+        ...(client.clientSecret ? { client_secret: client.clientSecret } : {}),
+        refresh_token: tokens.refreshToken,
+        grant_type: "refresh_token"
+      })
+    });
+    if (!refreshRes.ok) {
+      throw new WorkspaceError(401, "oauth_token_refresh_failed");
+    }
+
+    const refreshedData = await refreshRes.json() as {
+      access_token: string;
+      expires_in?: number;
+      scope?: string;
+    };
+    const nextTokens: StoredChannelTokens = {
+      accessToken: refreshedData.access_token,
+      refreshToken: tokens.refreshToken,
+      expiresAt: new Date(Date.now() + (refreshedData.expires_in ?? 3600) * 1000).toISOString(),
+      scopes: refreshedData.scope ? refreshedData.scope.split(/\s+/).filter(Boolean) : tokens.scopes
+    };
+    await this.vault.set(channel.vaultRef, JSON.stringify(nextTokens));
+    return nextTokens;
+  }
+
+  syncChannelAnalytics(channelId: string): V2Job {
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+    const language = this.store.getSettings().language;
+
+    return this.queue.enqueue(
+      {
+        projectId: null,
+        projectTitle: channel.title,
+        channelId: channel.id,
+        kind: "channel_sync",
+        resourceClass: "light",
+        conflictKey: `channel:${channel.id}:sync`,
+        progress: 5,
+        stage: language === "tr" ? "Kanal verileri senkronize ediliyor" : "Syncing channel analytics",
+        message: channel.title,
+        payloadJson: JSON.stringify({ channelId: channel.id })
+      },
+      async (ctx) => {
+        try {
+          const result = await this.performChannelSync(channel.id, (progress, stage) => {
+            ctx.update({ progress, stage });
+          });
+          if (ctx.isCancelled()) return;
+          ctx.complete({
+            stage: language === "tr" ? "Kanal senkronize edildi" : "Channel synced",
+            message: language === "tr"
+              ? `${result.syncedVideos} video güncellendi`
+              : `${result.syncedVideos} videos synced`,
+            resultJson: JSON.stringify(result)
+          });
+        } catch (err) {
+          if (ctx.isCancelled()) return;
+          const code = err instanceof WorkspaceError ? err.code : (err instanceof Error ? err.message : "channel_sync_failed");
+          ctx.fail({
+            stage: language === "tr" ? "Senkronizasyon hatası" : "Sync failed",
+            error: code,
+            message: err instanceof Error ? err.message : code
+          });
+        }
+      }
+    );
+  }
+
+  private async performChannelSync(
+    channelId: string,
+    onProgress?: (progress: number, stage: string) => void
+  ): Promise<{ channelId: string; syncedVideos: number; analyticsMerged: boolean }> {
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+    const language = this.store.getSettings().language;
+
+    const tokens = await this.resolveValidTokens(channel);
+    const authHeader = { Authorization: `Bearer ${tokens.accessToken}` };
+
+    onProgress?.(20, language === "tr" ? "Kanal istatistikleri alınıyor" : "Fetching channel statistics");
+    const chRes = await this.transport(
+      "https://www.googleapis.com/youtube/v3/channels?part=contentDetails,statistics&mine=true",
+      { headers: authHeader }
+    );
+    if (!chRes.ok) {
+      throw new WorkspaceError(502, "youtube_channel_fetch_failed");
+    }
+    const chData = await chRes.json() as {
+      items?: Array<{
+        id?: string;
+        contentDetails?: { relatedPlaylists?: { uploads?: string } };
+        statistics?: { subscriberCount?: string; videoCount?: string };
+      }>;
+    };
+    const chItem = chData.items?.[0];
+    const checkedAt = new Date().toISOString();
+    const permissions = permissionsFromScopes(tokens.scopes);
+
+    this.store.upsertChannel({
+      ...channel,
+      subscriberCount: chItem?.statistics?.subscriberCount !== undefined
+        ? Number(chItem.statistics.subscriberCount)
+        : channel.subscriberCount,
+      videoCount: chItem?.statistics?.videoCount !== undefined
+        ? Number(chItem.statistics.videoCount)
+        : channel.videoCount,
+      permissions,
+      status: permissions.read && permissions.upload ? "connected" : "missing_permissions",
+      lastCheckedAt: checkedAt,
+      tokenExpiresAt: tokens.expiresAt
+    });
+
+    const uploadsPlaylistId = chItem?.contentDetails?.relatedPlaylists?.uploads;
+    if (!uploadsPlaylistId) {
+      return { channelId, syncedVideos: 0, analyticsMerged: false };
+    }
+
+    onProgress?.(45, language === "tr" ? "Son videolar listeleniyor" : "Fetching recent uploads");
+    const plUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&playlistId=${encodeURIComponent(uploadsPlaylistId)}&maxResults=40`;
+    const plRes = await this.transport(plUrl, { headers: authHeader });
+    if (!plRes.ok) {
+      throw new WorkspaceError(502, "youtube_uploads_fetch_failed");
+    }
+    const plData = await plRes.json() as {
+      items?: Array<{ contentDetails?: { videoId?: string } }>;
+    };
+    const videoIds = [...new Set(
+      (plData.items ?? [])
+        .map(item => item.contentDetails?.videoId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    )].slice(0, 40);
+
+    if (videoIds.length === 0) {
+      return { channelId, syncedVideos: 0, analyticsMerged: false };
+    }
+
+    onProgress?.(65, language === "tr" ? "Video detayları alınıyor" : "Fetching video details");
+    const vidsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${encodeURIComponent(videoIds.join(","))}`;
+    const vidsRes = await this.transport(vidsUrl, { headers: authHeader });
+    if (!vidsRes.ok) {
+      throw new WorkspaceError(502, "youtube_videos_fetch_failed");
+    }
+    const vidsData = await vidsRes.json() as {
+      items?: Array<{
+        id?: string;
+        snippet?: {
+          title?: string;
+          description?: string;
+          publishedAt?: string;
+          thumbnails?: {
+            medium?: { url?: string };
+            high?: { url?: string };
+            default?: { url?: string };
+          };
+        };
+        contentDetails?: { duration?: string };
+        statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+      }>;
+    };
+
+    // Attempt YouTube Analytics API v2 — never fail sync if 403/400/unavailable
+    onProgress?.(82, language === "tr" ? "Analytics verileri birleştiriliyor" : "Merging Analytics data");
+    const analyticsByVideo = new Map<string, {
+      views: number;
+      avgViewDurationSec: number | null;
+      avgViewPercentage: number | null;
+      shares: number;
+      subscribersGained: number;
+    }>();
+    let analyticsMerged = false;
+    try {
+      const endDate = new Date().toISOString().slice(0, 10);
+      const startDate = new Date(Date.now() - 90 * 86_400_000).toISOString().slice(0, 10);
+      const analyticsUrl =
+        `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==MINE` +
+        `&startDate=${startDate}&endDate=${endDate}` +
+        `&metrics=views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage,shares,subscribersGained` +
+        `&dimensions=video&maxResults=50&sort=-views`;
+      const analyticsRes = await this.transport(analyticsUrl, { headers: authHeader });
+      if (analyticsRes.ok) {
+        const report = await analyticsRes.json() as {
+          columnHeaders?: Array<{ name?: string }>;
+          rows?: Array<Array<string | number>>;
+        };
+        const headers = (report.columnHeaders ?? []).map(h => h.name ?? "");
+        const idx = (name: string) => headers.indexOf(name);
+        const videoIdx = idx("video");
+        const viewsIdx = idx("views");
+        const avgDurIdx = idx("averageViewDuration");
+        const avgPctIdx = idx("averageViewPercentage");
+        const sharesIdx = idx("shares");
+        const subsIdx = idx("subscribersGained");
+        if (videoIdx >= 0 && Array.isArray(report.rows)) {
+          for (const row of report.rows) {
+            const vidId = String(row[videoIdx] ?? "");
+            if (!vidId) continue;
+            analyticsByVideo.set(vidId, {
+              views: viewsIdx >= 0 ? Number(row[viewsIdx] ?? 0) : 0,
+              avgViewDurationSec: avgDurIdx >= 0 && row[avgDurIdx] !== undefined ? Number(row[avgDurIdx]) : null,
+              avgViewPercentage: avgPctIdx >= 0 && row[avgPctIdx] !== undefined ? Number(row[avgPctIdx]) : null,
+              shares: sharesIdx >= 0 ? Math.trunc(Number(row[sharesIdx] ?? 0)) : 0,
+              subscribersGained: subsIdx >= 0 ? Math.trunc(Number(row[subsIdx] ?? 0)) : 0
+            });
+          }
+          analyticsMerged = analyticsByVideo.size > 0;
+        }
+      }
+    } catch {
+      // Analytics API optional — ignore errors gracefully
+    }
+
+    const syncedAt = new Date().toISOString();
+    const toUpsert = (vidsData.items ?? [])
+      .filter((item): item is NonNullable<typeof item> & { id: string } => typeof item.id === "string" && item.id.length > 0)
+      .map(item => {
+        const title = item.snippet?.title?.trim() || "Untitled";
+        const description = item.snippet?.description ?? "";
+        const durationSec = parseIsoDurationSec(item.contentDetails?.duration);
+        const isShort = (durationSec > 0 && durationSec <= 65) || /#shorts/i.test(`${title} ${description}`);
+        const metric = analyticsByVideo.get(item.id);
+        const apiViews = Number(item.statistics?.viewCount ?? 0);
+        return {
+          youtubeVideoId: item.id,
+          title,
+          thumbnailUrl: item.snippet?.thumbnails?.medium?.url
+            ?? item.snippet?.thumbnails?.high?.url
+            ?? item.snippet?.thumbnails?.default?.url
+            ?? null,
+          publishedAt: item.snippet?.publishedAt ?? null,
+          durationSec,
+          isShort,
+          views: Math.max(apiViews, metric?.views ?? 0),
+          likes: Number(item.statistics?.likeCount ?? 0),
+          comments: Number(item.statistics?.commentCount ?? 0),
+          shares: metric?.shares ?? 0,
+          avgViewDurationSec: metric?.avgViewDurationSec ?? null,
+          avgViewPercentage: metric?.avgViewPercentage ?? null,
+          subscribersGained: metric?.subscribersGained ?? 0,
+          syncedAt
+        };
+      });
+
+    this.store.upsertChannelVideos(channelId, toUpsert);
+    return {
+      channelId,
+      syncedVideos: toUpsert.length,
+      analyticsMerged
+    };
+  }
+
+  getChannelAnalytics(channelId: string): ChannelAnalyticsResponse {
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+    const videos = this.store.listChannelVideos(channelId);
+    return buildChannelAnalyticsResponse(videos);
   }
 
   async listChannelPlaylists(channelId: string): Promise<V2ChannelPlaylist[]> {

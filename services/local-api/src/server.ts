@@ -161,8 +161,35 @@ export async function startApi(options: ApiOptions = {}) {
         response.writeHead(303, { Location: "/oauth/youtube/result" }); response.end(); return;
       }
       if (request.method === "GET" && url.pathname === "/oauth/youtube/result") {
-        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'; base-uri 'none'" });
-        response.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>AtrisShare — YouTube</title><h1>AtrisShare</h1><p>Return to AtrisShare to see the connection result. You may close this tab.</p><p lang="tr">Bağlantı sonucunu görmek için AtrisShare’e dönün. Bu sekmeyi kapatabilirsiniz.</p></html>'); return;
+        response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'" });
+        response.end(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AtrisShare — YouTube</title>
+<style>
+  *,*::before,*::after{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;background:#09090B;background-image:radial-gradient(circle at 50% 0%,rgba(225,29,72,.18),transparent 52%);color:#F4F4F5;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+  .card{width:100%;max-width:440px;padding:36px 32px;border-radius:16px;background:rgba(24,24,29,.92);border:1px solid rgba(255,255,255,.08);box-shadow:0 24px 64px rgba(0,0,0,.65),0 0 0 1px rgba(225,29,72,.12);text-align:center}
+  .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;background:linear-gradient(90deg,rgba(225,29,72,.2),rgba(251,113,133,.12));border:1px solid rgba(244,63,94,.38);color:#FDA4AF;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;margin-bottom:20px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#E11D48;box-shadow:0 0 10px #E11D48}
+  h1{margin:0 0 12px;font-size:26px;font-weight:800;letter-spacing:-.02em;color:#FFFFFF}
+  .accent{display:block;width:56px;height:3px;margin:0 auto 20px;border-radius:99px;background:linear-gradient(90deg,#E11D48,#FB7185)}
+  p{margin:0 0 12px;font-size:14px;line-height:1.6;color:#D4D4D8}
+  p.secondary{margin-top:14px;padding-top:14px;border-top:1px solid rgba(255,255,255,.07);font-size:13px;color:#A1A1AA}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge"><span class="dot"></span>YouTube OAuth</div>
+    <h1>AtrisShare</h1>
+    <span class="accent" aria-hidden="true"></span>
+    <p lang="tr">Bağlantı sonucunu görmek için AtrisShare’e dönün. Bu sekmeyi kapatabilirsiniz.</p>
+    <p class="secondary" lang="en">Return to AtrisShare to see the connection result. You may close this tab.</p>
+  </main>
+</body>
+</html>`); return;
       }
       const isV2MediaStream = request.method === "GET" && /^\/api\/v2\/projects\/[^/]+\/media\/[^/]+\/(stream|thumb)$/.test(url.pathname);
       if ([...url.searchParams.keys()].some(key => /token|secret|authorization/i.test(key) &&

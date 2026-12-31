@@ -17,6 +17,7 @@ import {
   Film,
   History,
   ImagePlus,
+  Layers,
   Link2,
   ListVideo,
   Loader2,
@@ -48,6 +49,7 @@ import {
   getChannelPlaylists,
   getMediaStreamUrl,
   getMediaThumbUrl,
+  listBlueprints,
   uploadCustomThumbnail
 } from "../lib/api.ts";
 import { clamp, formatBytes, formatDuration, formatRelativeDate, formatTimecode } from "../lib/format.ts";
@@ -70,6 +72,7 @@ import type {
   StudioStep,
   TimelineSegment,
   ToastMessage,
+  V2Blueprint,
   YouTubeChannel,
   YouTubePackage
 } from "../lib/types.ts";
@@ -133,7 +136,13 @@ interface StudioViewProps {
   onUploadFiles: (files: File[]) => Promise<void>;
   onPickVideos: () => Promise<void>;
   onDeleteMedia: (mediaId: string) => Promise<void>;
-  onGenerateAi: (payload: { format: ProjectFormat; targetClips: number; pace: PaceMode }) => Promise<void>;
+  onGenerateAi: (payload: {
+    format: ProjectFormat;
+    targetClips: number;
+    pace: PaceMode;
+    blueprintId?: string | null;
+    sourceMediaId?: string | null;
+  }) => Promise<void>;
   onGeneratePackagePart: (payload: { target: PackageAiTarget; brief?: string }) => Promise<void>;
   onRender: (payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }) => Promise<void>;
   onPublish: (payload: { exportIds: string[]; channelId: string; approved: boolean }) => Promise<void>;
@@ -184,6 +193,8 @@ export function StudioView({
   const [aiFormat, setAiFormat] = useState<ProjectFormat>(project.format ?? "shorts");
   const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
   const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
+  const [blueprints, setBlueprints] = useState<V2Blueprint[]>([]);
+  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("");
 
   // Player & Timeline state
   const [selectedMediaId, setSelectedMediaId] = useState<string | null>(project.media[0]?.id ?? null);
@@ -316,6 +327,51 @@ export function StudioView({
       cancelled = true;
     };
   }, [step, activeChannel?.id]);
+
+  const effectiveChannelId = project.channelId ?? activeChannel?.id ?? null;
+  useEffect(() => {
+    if (!effectiveChannelId) {
+      setBlueprints([]);
+      setSelectedBlueprintId("");
+      return;
+    }
+    let cancelled = false;
+    void listBlueprints(effectiveChannelId)
+      .then((list) => {
+        if (!cancelled) setBlueprints(list);
+      })
+      .catch(() => {
+        if (!cancelled) setBlueprints([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveChannelId]);
+
+  const handleRequestDeleteMedia = (media: MediaItem) => {
+    const role = media.role ?? "raw";
+    let confirmMsg = dict.studio.step2.confirmDeleteRaw;
+    if (role === "raw") {
+      const hasProduced = project.media.some((item) => item.role === "produced");
+      if (hasProduced) {
+        confirmMsg = dict.studio.step2.confirmDeleteRawWithProduced;
+      }
+    } else if (role === "produced") {
+      const childCount = project.media.filter(
+        (item) => item.role === "short" && item.parentMediaId === media.id
+      ).length;
+      if (childCount > 0) {
+        confirmMsg = dict.studio.step2.confirmDeleteProducedCascade.replace(
+          "{count}",
+          String(childCount)
+        );
+      }
+    } else if (role === "short") {
+      confirmMsg = dict.studio.step2.confirmDeleteShort;
+    }
+    if (!window.confirm(confirmMsg)) return;
+    void onDeleteMedia(media.id);
+  };
 
   const activeSegment = segmentsDraft.find((s) => s.id === selectedSegmentId) ?? null;
   const activeMedia: MediaItem | null =
@@ -864,15 +920,36 @@ export function StudioView({
                       {project.media.map((m) => {
                         const selected = activeMedia?.id === m.id && !selectedSegmentId;
                         const thumbUrl = m.hasThumbnail ? getMediaThumbUrl(project.id, m.id) : "";
+                        const role = m.role ?? "raw";
+                        const roleBadgeClass =
+                          role === "produced"
+                            ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                            : role === "short"
+                              ? "border-rose-500/35 bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                              : "border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-300";
+                        const roleLabel =
+                          role === "produced"
+                            ? dict.studio.step2.roleProduced
+                            : role === "short"
+                              ? dict.studio.step2.roleShort
+                              : dict.studio.step2.roleRaw;
                         return (
-                          <button
+                          <div
                             key={m.id}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() => {
                               setSelectedMediaId(m.id);
                               setSelectedSegmentId(null);
                             }}
-                            className={`flex text-left transition-all rounded-xl border p-2 ${
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setSelectedMediaId(m.id);
+                                setSelectedSegmentId(null);
+                              }
+                            }}
+                            className={`group flex cursor-pointer text-left transition-all rounded-xl border p-2 ${
                               layoutMode === "gallery" ? "flex-col gap-1.5" : "items-center gap-2.5"
                             } ${
                               selected
@@ -895,17 +972,31 @@ export function StudioView({
                               </span>
                             </div>
                             <div className="min-w-0 flex-1">
-                              <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
-                                {m.originalName || m.filename}
-                              </p>
-                              <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
+                              <div className="flex items-start justify-between gap-1">
+                                <p className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                                  {m.originalName || m.filename}
+                                </p>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRequestDeleteMedia(m);
+                                  }}
+                                  title={dict.studio.step2.deleteMedia}
+                                  aria-label={dict.studio.step2.deleteMedia}
+                                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-0 transition-all hover:bg-red-500/15 hover:text-red-500 group-hover:opacity-100"
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </button>
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--text-muted)]">
                                 <span className="tabular-nums">{formatBytes(m.sizeBytes)}</span>
-                                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0 text-[9.5px] font-semibold text-emerald-600 dark:text-emerald-400">
-                                  {dict.status.approved}
+                                <span className={`rounded-full border px-1.5 py-0 text-[9.5px] font-semibold ${roleBadgeClass}`}>
+                                  {roleLabel}
                                 </span>
                               </div>
                             </div>
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -1510,6 +1601,39 @@ export function StudioView({
                   </select>
                 </div>
 
+                {/* Blueprint Selector */}
+                <div>
+                  <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    <Layers className="h-3 w-3 text-[var(--text-muted)]" />
+                    {dict.studio.step2.blueprintLabel}
+                  </span>
+                  <select
+                    value={selectedBlueprintId}
+                    onChange={(e) => setSelectedBlueprintId(e.target.value)}
+                    className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                  >
+                    <option value="">{dict.studio.step2.blueprintDefault}</option>
+                    {blueprints.map((bp) => (
+                      <option key={bp.id} value={bp.id}>
+                        {bp.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Linked Shorts from Produced Video indicator */}
+                {aiFormat === "shorts" && activeMedia?.role === "produced" && !selectedSegmentId && (
+                  <div className="flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    <Link2 className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">
+                      {dict.studio.step2.sourceProducedHint.replace(
+                        "{name}",
+                        activeMedia.originalName || activeMedia.filename
+                      )}
+                    </span>
+                  </div>
+                )}
+
                 {project.media.length === 0 && (
                   <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
                     {dict.studio.step2.needMediaWarning}
@@ -1519,9 +1643,19 @@ export function StudioView({
                 <button
                   type="button"
                   disabled={busyAction === "ai" || isAiRunning || project.media.length === 0}
-                  onClick={() =>
-                    void onGenerateAi({ format: aiFormat, targetClips: aiTargetClips, pace: aiPace })
-                  }
+                  onClick={() => {
+                    const sourceProducedId =
+                      aiFormat === "shorts" && activeMedia?.role === "produced" && !selectedSegmentId
+                        ? activeMedia.id
+                        : null;
+                    void onGenerateAi({
+                      format: aiFormat,
+                      targetClips: aiTargetClips,
+                      pace: aiPace,
+                      blueprintId: selectedBlueprintId || null,
+                      sourceMediaId: sourceProducedId
+                    });
+                  }}
                   className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
                 >
                   {isAiRunning ? (
