@@ -269,15 +269,45 @@ export function pickVideoFilesBrowser(): Promise<File[]> {
 }
 
 /* ── Settings API ── */
+function normalizeSettings(raw: AppSettings & {
+  mediaTools?: {
+    ffmpeg?: string | boolean | null;
+    ffprobe?: string | boolean | null;
+    whisper?: string | boolean | null;
+    ffmpegAvailable?: boolean;
+    ffprobeAvailable?: boolean;
+    whisperAvailable?: boolean;
+    ffmpegSource?: "managed" | "system" | null;
+    ffprobeSource?: "managed" | "system" | null;
+    whisperSource?: "managed" | "system" | null;
+  };
+}): AppSettings {
+  const mt = raw.mediaTools;
+  if (!mt) return raw as AppSettings;
+  return {
+    ...raw,
+    mediaTools: {
+      ffmpegAvailable: Boolean(mt.ffmpegAvailable ?? mt.ffmpeg),
+      ffprobeAvailable: Boolean(mt.ffprobeAvailable ?? mt.ffprobe),
+      whisperAvailable: Boolean(mt.whisperAvailable ?? mt.whisper),
+      ffmpegSource: mt.ffmpegSource ?? null,
+      ffprobeSource: mt.ffprobeSource ?? null,
+      whisperSource: mt.whisperSource ?? null
+    }
+  };
+}
+
 export async function getSettings(): Promise<AppSettings> {
-  return apiRequest<AppSettings>("/api/v2/settings");
+  const raw = await apiRequest<AppSettings>("/api/v2/settings");
+  return normalizeSettings(raw);
 }
 
 export async function updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-  return apiRequest<AppSettings>("/api/v2/settings", {
+  const raw = await apiRequest<AppSettings>("/api/v2/settings", {
     method: "PATCH",
     body: JSON.stringify(patch)
   });
+  return normalizeSettings(raw);
 }
 
 /* ── Response Normalizers (Backend v2 -> Frontend) ── */

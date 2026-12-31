@@ -1017,44 +1017,55 @@ export class AiEngine {
     await mkdir(whisperDir, { recursive: true, mode: 0o700 });
 
     if (process.platform === "win32" && process.arch === "x64") {
-      // Try downloading whisper-bin-x64.zip from ggml-org/whisper.cpp latest release
+      // Find the newest ggml-org/whisper.cpp release that includes whisper-bin-x64.zip,
+      // falling back to verified pinned v1.9.2 if GitHub API is rate-limited.
+      const FALLBACK_WHISPER_URL = "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.2/whisper-bin-x64.zip";
       const zipPath = join(whisperDir, `whisper-bin-x64-${randomUUID().slice(0, 8)}.zip`);
       try {
-        const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-        const relRes = await fetch("https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest", {
-          signal: reqSignal,
-          headers: { "Accept": "application/vnd.github+json", "User-Agent": "AtrisShare" }
-        });
-        if (relRes.ok) {
-          const relJson = await relRes.json() as { assets?: Array<{ name?: string; browser_download_url?: string }> };
-          const asset = relJson.assets?.find(a =>
-            typeof a.name === "string" &&
-            typeof a.browser_download_url === "string" &&
-            /whisper-bin-x64\.zip$/i.test(a.name)
-          );
-          if (asset?.browser_download_url) {
-            const dlSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
-            const dlRes = await fetch(asset.browser_download_url, { signal: dlSignal });
-            if (dlRes.ok && dlRes.body) {
-              const out = createWriteStream(zipPath, { flags: "wx", mode: 0o600 });
-              const input = Readable.fromWeb(dlRes.body as import("node:stream/web").ReadableStream);
-              await pipeline(input, out, { signal: dlSignal });
-              const expandCode = await this.runCommandAsync(
-                "powershell.exe",
-                [
-                  "-NoProfile",
-                  "-NonInteractive",
-                  "-Command",
-                  `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${whisperDir.replace(/'/g, "''")}' -Force`
-                ],
-                60_000,
-                signal
+        let downloadUrl = FALLBACK_WHISPER_URL;
+        try {
+          const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+          const relRes = await fetch("https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=15", {
+            signal: reqSignal,
+            headers: { "Accept": "application/vnd.github+json", "User-Agent": "AtrisShare" }
+          });
+          if (relRes.ok) {
+            const releases = await relRes.json() as Array<{ assets?: Array<{ name?: string; browser_download_url?: string }> }>;
+            for (const rel of releases) {
+              const hit = rel.assets?.find(a =>
+                typeof a.name === "string" &&
+                typeof a.browser_download_url === "string" &&
+                /whisper-bin-x64\.zip$/i.test(a.name)
               );
-              if (expandCode === 0) {
-                const afterZip = resolveMediaToolBinary("whisper", dataDirectory);
-                if (afterZip.path) return afterZip.path;
+              if (hit?.browser_download_url) {
+                downloadUrl = hit.browser_download_url;
+                break;
               }
             }
+          }
+        } catch {
+          // Use pinned fallback URL
+        }
+        const dlSignal = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
+        const dlRes = await fetch(downloadUrl, { signal: dlSignal });
+        if (dlRes.ok && dlRes.body) {
+          const out = createWriteStream(zipPath, { flags: "wx", mode: 0o600 });
+          const input = Readable.fromWeb(dlRes.body as import("node:stream/web").ReadableStream);
+          await pipeline(input, out, { signal: dlSignal });
+          const expandCode = await this.runCommandAsync(
+            "powershell.exe",
+            [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${whisperDir.replace(/'/g, "''")}' -Force`
+            ],
+            60_000,
+            signal
+          );
+          if (expandCode === 0) {
+            const afterZip = resolveMediaToolBinary("whisper", dataDirectory);
+            if (afterZip.path) return afterZip.path;
           }
         }
       } catch {

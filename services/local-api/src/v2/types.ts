@@ -42,6 +42,9 @@ export interface MediaToolsStatus {
   ffmpeg: string | null;
   ffprobe: string | null;
   whisper: string | null;
+  ffmpegAvailable?: boolean;
+  ffprobeAvailable?: boolean;
+  whisperAvailable?: boolean;
   ffmpegSource: MediaToolSource;
   ffprobeSource: MediaToolSource;
   whisperSource: MediaToolSource;

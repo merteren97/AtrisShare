@@ -27,6 +27,7 @@ interface OAuthSetupModalProps {
 const API_CHIPS = ["YouTube Data API v3", "YouTube Analytics API"] as const;
 const CLOUD_LIBRARY_URL = "https://console.cloud.google.com/apis/library";
 const CLOUD_CREDENTIALS_URL = "https://console.cloud.google.com/apis/credentials";
+const CLOUD_AUDIENCE_URL = "https://console.cloud.google.com/auth/audience";
 
 type WizardStep = 1 | 2 | 3;
 
@@ -266,14 +267,28 @@ export function OAuthSetupModal({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void openExternalUrl(CLOUD_CREDENTIALS_URL)}
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                >
-                  <span>{dict.oauth.openCloudCredentials}</span>
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl(CLOUD_CREDENTIALS_URL)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  >
+                    <span>{dict.oauth.openCloudCredentials}</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openExternalUrl(CLOUD_AUDIENCE_URL)}
+                    className="inline-flex items-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2 text-[12.5px] font-semibold text-amber-600 transition-colors hover:border-amber-500 hover:bg-amber-500/20 dark:text-amber-300"
+                  >
+                    <span>Audience / Test Kullanıcıları</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-relaxed text-amber-700 dark:text-amber-200">
+                  <strong>Önemli:</strong> <code>Use this client for an AI-powered agent</code> kutusunu <strong>işaretlemeyin</strong>. Ayrıca <strong>Error 403</strong> almamak için <strong>Audience → Test users</strong> kısmına YouTube kanalınızın Gmail adresini ekleyin.
+                </div>
 
                 <ol className="space-y-2.5 pt-1 text-[12.5px] text-[var(--text-secondary)]">
                   {[dict.oauth.step2Bullet1, dict.oauth.step2Bullet2, dict.oauth.step2Bullet3].map(

@@ -1,6 +1,6 @@
 {
   "name": "atris-share",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "private": true,
   "description": "Local-first social workspace — desktop and persistent context preview.",
   "license": "GPL-3.0-only",

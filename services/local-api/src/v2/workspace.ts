@@ -175,6 +175,9 @@ export function detectMediaToolsStatus(dataDirectory: string): MediaToolsStatus 
     ffmpeg: ffmpeg.path,
     ffprobe: ffprobe.path,
     whisper: whisper.path,
+    ffmpegAvailable: Boolean(ffmpeg.path),
+    ffprobeAvailable: Boolean(ffprobe.path),
+    whisperAvailable: Boolean(whisper.path),
     ffmpegSource: ffmpeg.source,
     ffprobeSource: ffprobe.source,
     whisperSource: whisper.source
