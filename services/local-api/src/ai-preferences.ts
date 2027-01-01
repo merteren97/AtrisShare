@@ -58,7 +58,20 @@ export class AiPreferences {
       const handle = await open(temporary, "wx", 0o600);
       try { await handle.writeFile(JSON.stringify(parsed)); await handle.sync(); }
       finally { await handle.close(); }
-      await rename(temporary, join(this.directory, `${key}.json`));
+      const target = join(this.directory, `${key}.json`);
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await rename(temporary, target);
+          break;
+        } catch (err) {
+          const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
+          if (attempt < 5 && (code === "EPERM" || code === "EBUSY" || code === "EACCES")) {
+            await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+            continue;
+          }
+          throw err;
+        }
+      }
     } finally { await rm(temporary, { force: true }); }
   }
 }
