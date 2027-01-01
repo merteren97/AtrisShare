@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import {
   AlertTriangle,
   ArrowRight,
@@ -31,8 +31,10 @@ import {
   Search,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
+  Type,
   Upload,
   UploadCloud,
   Volume2,
@@ -217,6 +219,7 @@ export function StudioView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   // Step 3 Package state
+  const [step3Tab, setStep3Tab] = useState<"copy" | "visuals" | "settings">("copy");
   const [pkgDraft, setPkgDraft] = useState<YouTubePackage>(project.youtubePackage);
   const [tagInput, setTagInput] = useState("");
   const [pkgDirty, setPkgDirty] = useState(false);
@@ -384,12 +387,26 @@ export function StudioView({
     void onDeleteMedia(media.id);
   };
 
+  const selectedMedia: MediaItem | null =
+    project.media.find((m) => m.id === selectedMediaId) || project.media[0] || null;
   const activeSegment = segmentsDraft.find((s) => s.id === selectedSegmentId) ?? null;
   const activeMedia: MediaItem | null =
     (activeSegment && project.media.find((m) => m.id === activeSegment.mediaId)) ||
-    project.media.find((m) => m.id === selectedMediaId) ||
-    project.media[0] ||
+    selectedMedia ||
     null;
+
+  const isSelectedMediaProduced = selectedMedia?.role === "produced";
+  const timelineSegments = (() => {
+    if (!selectedMedia) return segmentsDraft;
+    if (selectedMedia.role === "produced" || selectedMedia.role === "short") {
+      return segmentsDraft.filter(
+        (s) => s.mediaId === selectedMedia.id || s.parentMediaId === selectedMedia.id
+      );
+    }
+    return segmentsDraft.filter(
+      (s) => s.mediaId === selectedMedia.id || (!s.parentMediaId && s.aspectRatio === "16:9")
+    );
+  })();
 
   const selectedRole: MediaRole = selectedSegmentId
     ? activeSegment?.aspectRatio === "9:16"
@@ -500,7 +517,7 @@ export function StudioView({
   };
 
   const addSegment = () => {
-    const targetMedia = activeMedia ?? project.media[0];
+    const targetMedia = isSelectedMediaProduced ? selectedMedia : (activeMedia ?? project.media[0]);
     if (!targetMedia) return;
     const end = Math.min(Math.max(targetMedia.durationSec || 15, 5), 15);
     const created: TimelineSegment = {
@@ -1843,7 +1860,7 @@ export function StudioView({
                     {dict.studio.step2.tracksTitle}
                   </span>
                   <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                    {segmentsDraft.length}
+                    {timelineSegments.length}
                   </span>
                 </div>
                 <div className="hidden flex-1 items-center justify-between px-6 font-mono text-[10px] tabular-nums text-[var(--text-muted)] md:flex">
@@ -1872,13 +1889,16 @@ export function StudioView({
                     VIDEO 1
                   </div>
 
-                  {segmentsDraft.length === 0 ? (
-                    <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)]">
-                      {dict.studio.step2.emptySegments}
+                  {timelineSegments.length === 0 ? (
+                    <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] px-4 text-center text-[12px] text-[var(--text-muted)]">
+                      {isSelectedMediaProduced
+                        ? dict.studio.step2.emptyProducedSegments
+                        : dict.studio.step2.emptySegments}
                     </div>
                   ) : (
                     <div className="flex flex-1 items-stretch gap-2 overflow-x-auto pb-0.5">
-                      {segmentsDraft.map((seg, idx) => {
+                      {timelineSegments.map((seg, idx) => {
+                        const fullIdx = segmentsDraft.findIndex((s) => s.id === seg.id);
                         const active = selectedSegmentId === seg.id;
                         const segMedia = project.media.find((m) => m.id === seg.mediaId);
                         const thumbUrl = segMedia?.hasThumbnail
@@ -1960,8 +1980,8 @@ export function StudioView({
                               <div className="flex items-center gap-0.5 rounded bg-black/55 p-0.5 backdrop-blur-sm">
                                 <button
                                   type="button"
-                                  disabled={idx === 0}
-                                  onClick={() => moveSegment(idx, -1)}
+                                  disabled={idx === 0 || fullIdx <= 0}
+                                  onClick={() => moveSegment(fullIdx, -1)}
                                   className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-white/15 disabled:opacity-30"
                                   title={dict.studio.step2.moveLeft}
                                 >
@@ -1969,8 +1989,8 @@ export function StudioView({
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={idx === segmentsDraft.length - 1}
-                                  onClick={() => moveSegment(idx, 1)}
+                                  disabled={idx === timelineSegments.length - 1 || fullIdx < 0 || fullIdx >= segmentsDraft.length - 1}
+                                  onClick={() => moveSegment(fullIdx, 1)}
                                   className="flex h-5 w-5 items-center justify-center rounded text-white/75 hover:bg-white/15 disabled:opacity-30"
                                   title={dict.studio.step2.moveRight}
                                 >
@@ -2042,7 +2062,7 @@ export function StudioView({
           >
             {/* Left Island: AI Metadata + Playlists + Thumbnail Generator */}
             <div className="studio-island flex flex-col overflow-hidden p-5">
-              <div className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+              <div className="mb-3 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
                 <div className="min-w-0">
                   <h2 className="text-[15.5px] font-semibold text-[var(--text-primary)]">
                     {dict.studio.step3.title}
@@ -2079,7 +2099,49 @@ export function StudioView({
                 </div>
               </div>
 
-              <div className="flex flex-1 flex-col gap-4 overflow-y-auto pr-1">
+              {/* Step 3 Sub-Tabs Segmented Bar */}
+              <div className="mb-3.5 shrink-0">
+                <LayoutGroup id="step3-package-tabs">
+                  <div className="inline-flex flex-wrap items-center gap-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                    {(
+                      [
+                        ["copy", dict.studio.step3.tabs.copy, Type],
+                        ["visuals", dict.studio.step3.tabs.visuals, ImagePlus],
+                        ["settings", dict.studio.step3.tabs.settings, SlidersHorizontal]
+                      ] as const
+                    ).map(([id, label, Icon]) => {
+                      const active = step3Tab === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setStep3Tab(id)}
+                          className={`relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-semibold transition-colors active:scale-[0.98] ${
+                            active
+                              ? "text-white"
+                              : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="step3-package-tab-pill"
+                              style={{ borderRadius: 9999 }}
+                              className="btn-crimson absolute inset-0"
+                              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                            />
+                          )}
+                          <Icon className="relative z-10 h-3.5 w-3.5" />
+                          <span className="relative z-10">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </LayoutGroup>
+              </div>
+
+              <div className="flex flex-1 min-h-0 flex-col gap-4 overflow-y-auto pr-1">
+                {step3Tab === "copy" && (
+                <div className="flex flex-col gap-4">
                 {/* Video Title + Inline AI Button + Title Options */}
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2291,7 +2353,11 @@ export function StudioView({
                     className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3.5 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
                   />
                 </div>
+                </div>
+                )}
 
+                {step3Tab === "settings" && (
+                <div className="flex flex-col gap-4">
                 {/* Tags + UTF-8 Byte Counter + Clean Tags Button */}
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2569,7 +2635,11 @@ export function StudioView({
                     />
                   </div>
                 )}
+                </div>
+                )}
 
+                {step3Tab === "visuals" && (
+                <div className="flex flex-col gap-4">
                 {/* YouTube Playlists Checklist */}
                 <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-3.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2850,6 +2920,8 @@ export function StudioView({
                     })}
                   </div>
                 </div>
+                </div>
+                )}
               </div>
             </div>
 

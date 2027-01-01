@@ -4,12 +4,14 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  CheckCircle2,
   Clock,
   Edit3,
   Film,
   FolderOpen,
   Layers,
   Loader2,
+  Paperclip,
   Plus,
   Sparkles,
   Trash2,
@@ -57,6 +59,12 @@ function formatTargetDuration(sec: number, dict: Dictionary): string {
     return `${mins} ${dict.blueprints.durationMin}`;
   }
   return `${Math.round(sec)} ${dict.blueprints.durationSec}`;
+}
+
+function getAssetBasename(assetPath: string): string {
+  const trimmed = assetPath.trim();
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || trimmed;
 }
 
 function makeEmptyBlock(type: BlueprintBlockType, label: string): BlueprintBlock {
@@ -491,21 +499,34 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                 {/* Visual Flow Chips */}
                 {bp.structure.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5">
-                    {bp.structure.map((block, bIdx) => (
-                      <div key={block.id || `${bp.id}-${bIdx}`} className="flex items-center gap-1.5">
-                        <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)]">
-                          <span>{block.label || block.title || dict.blueprints.blockTypes[block.type]}</span>
-                          {block.durationSec ? (
-                            <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
-                              {block.durationSec}s
-                            </span>
-                          ) : null}
-                        </span>
-                        {bIdx < bp.structure.length - 1 && (
-                          <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                        )}
-                      </div>
-                    ))}
+                    {bp.structure.map((block, bIdx) => {
+                      const hasAsset = Boolean(block.assetPath?.trim());
+                      const assetName = hasAsset ? getAssetBasename(block.assetPath!) : "";
+                      return (
+                        <div key={block.id || `${bp.id}-${bIdx}`} className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)]">
+                            <span>{block.label || block.title || dict.blueprints.blockTypes[block.type]}</span>
+                            {block.durationSec ? (
+                              <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
+                                {block.durationSec}s
+                              </span>
+                            ) : null}
+                            {hasAsset && (
+                              <span
+                                title={`${dict.blueprints.assetAttached}: ${block.assetPath}`}
+                                className="inline-flex items-center gap-0.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-600 dark:text-emerald-400"
+                              >
+                                <Paperclip className="h-2.5 w-2.5 shrink-0" />
+                                <span className="max-w-[96px] truncate">{assetName}</span>
+                              </span>
+                            )}
+                          </span>
+                          {bIdx < bp.structure.length - 1 && (
+                            <ArrowRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
 
@@ -758,6 +779,20 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                             </button>
                           </div>
                         </div>
+                        {block.assetPath?.trim() && (
+                          <div className="flex items-center">
+                            <span
+                              title={block.assetPath}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-0.5 text-[10.5px] font-semibold text-emerald-600 dark:text-emerald-400"
+                            >
+                              <CheckCircle2 className="h-3 w-3 shrink-0" />
+                              <span>{dict.blueprints.assetAttached}</span>
+                              <span className="max-w-[260px] truncate font-mono text-[10px] opacity-85">
+                                {getAssetBasename(block.assetPath)}
+                              </span>
+                            </span>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

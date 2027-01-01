@@ -1983,4 +1983,41 @@ describe("AtrisShare v2 backend API", () => {
       assert.ok(finalProj.exports.some(e => e.status === "ready"));
     }
   });
+
+  it("extracts Windows intro mp4 path from goal into generateBlueprint intro block assetPath", async () => {
+    const unitDir = await createTempDir();
+    const store = new V2Store(join(unitDir, "intro-path.sqlite"), join(unitDir, "ws"));
+    const ws = new WorkspaceManager(store, {});
+    const ai = new AiEngine(store, ws, { stageDelayMs: 0 });
+    const hub = new YouTubeHubService(store, createMemoryVault());
+    cleanups.push(async () => {
+      await ai.close();
+      store.close();
+      await rm(unitDir, { recursive: true, force: true });
+    });
+
+    const ch = store.upsertChannel({
+      id: "UC_INTRO_PATH",
+      title: "Intro Path Test",
+      handle: "@intropath",
+      avatarUrl: null,
+      subscriberCount: 100,
+      videoCount: 0,
+      status: "connected",
+      permissions: { read: true, analytics: true, upload: true, thumbnails: true },
+      vaultRef: null,
+      lastCheckedAt: null,
+      tokenExpiresAt: null
+    });
+    const introPath = "E:\\Videolar\\Giris\\channel-intro.mp4";
+    const bp = await ai.generateBlueprint(
+      ch.id,
+      { kind: "video", goal: `10 dk bölüm hazırla, intro olarak ${introPath} kullan` },
+      hub.getChannelAnalytics(ch.id)
+    );
+
+    const introBlock = bp.structure.find(b => b.type === "intro");
+    assert.ok(introBlock, "expected an intro block in blueprint structure");
+    assert.equal(introBlock.assetPath, introPath);
+  });
 });

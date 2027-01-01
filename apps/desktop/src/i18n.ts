@@ -296,6 +296,7 @@ export interface Dictionary {
     };
     durationMin: string;
     durationSec: string;
+    assetAttached: string;
     edit: string;
     delete: string;
     confirmDelete: string;
@@ -408,6 +409,7 @@ export interface Dictionary {
       tracksTitle: string;
       addSegment: string;
       emptySegments: string;
+      emptyProducedSegments: string;
       hookScore: string;
       start: string;
       end: string;
@@ -469,6 +471,11 @@ export interface Dictionary {
     step3: {
       title: string;
       subtitle: string;
+      tabs: {
+        copy: string;
+        visuals: string;
+        settings: string;
+      };
       regenerateAll: string;
       regenerating: string;
       videoTitle: string;
@@ -934,6 +941,7 @@ const tr: Dictionary = {
     },
     durationMin: "dk",
     durationSec: "sn",
+    assetAttached: "Dosya Bağlı",
     edit: "Düzenle",
     delete: "Sil",
     confirmDelete: "Bu Blueprint silinsin mi?",
@@ -1046,6 +1054,7 @@ const tr: Dictionary = {
       tracksTitle: "Timeline & Kesitler",
       addSegment: "Kesit Ekle",
       emptySegments: "Henüz kesit yok. AI Kurgu çalıştırın veya + Kesit Ekle ile başlayın.",
+      emptyProducedSegments: "Bu üretilen video hazır. Sağdan Shorts üretebilir veya + Kesit Ekle ile kırpabilirsiniz.",
       hookScore: "Skor",
       start: "Baş",
       end: "Son",
@@ -1107,6 +1116,11 @@ const tr: Dictionary = {
     step3: {
       title: "YouTube Başlık & Kapak",
       subtitle: "AI destekli başlık seçenekleri, açıklama, oynatma listeleri ve kapak önizlemesi.",
+      tabs: {
+        copy: "Başlık & Açıklama",
+        visuals: "Kapak & Listeler",
+        settings: "Etiket & Ayarlar"
+      },
       regenerateAll: "Tümünü AI ile Yenile",
       regenerating: "AI Üretiyor...",
       videoTitle: "Video Başlığı",
@@ -1572,6 +1586,7 @@ const en: Dictionary = {
     },
     durationMin: "min",
     durationSec: "s",
+    assetAttached: "File Attached",
     edit: "Edit",
     delete: "Delete",
     confirmDelete: "Delete this Blueprint?",
@@ -1684,6 +1699,7 @@ const en: Dictionary = {
       tracksTitle: "Timeline & Cuts",
       addSegment: "Add Cut",
       emptySegments: "No cuts yet. Run AI Edit or click + Add Cut.",
+      emptyProducedSegments: "This produced video is ready. Generate Shorts on the right or click + Add Cut to trim it.",
       hookScore: "Score",
       start: "In",
       end: "Out",
@@ -1745,6 +1761,11 @@ const en: Dictionary = {
     step3: {
       title: "YouTube Title & Cover",
       subtitle: "AI title options, description, playlists, and live card preview.",
+      tabs: {
+        copy: "Title & Copy",
+        visuals: "Cover & Playlists",
+        settings: "Tags & Settings"
+      },
       regenerateAll: "Regenerate All with AI",
       regenerating: "Generating...",
       videoTitle: "Video Title",

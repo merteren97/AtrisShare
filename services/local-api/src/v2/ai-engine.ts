@@ -758,6 +758,68 @@ function cliDisplayLabel(providerId: string): string {
   }
 }
 
+const YOUTUBE_AUDIO_MASTER_CHAIN =
+  "aresample=48000,highpass=f=80,acompressor=threshold=-22dB:ratio=3:attack=5:release=120:makeup=4dB,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84";
+
+function extractMediaPathsFromGoal(goal: string): { intro?: string; outro?: string } {
+  const result: { intro?: string; outro?: string } = {};
+  const pathRe = /(?:"((?:[A-Za-z]:[\\/]|\/)[^"\r\n]+?\.(?:mp4|mov|mkv|webm))")|(?:'((?:[A-Za-z]:[\\/]|\/)[^'\r\n]+?\.(?:mp4|mov|mkv|webm))')|((?:[A-Za-z]:[\\/]|\/)(?:[^\s"'`,;<>|*?]+)\.(?:mp4|mov|mkv|webm))/gi;
+  const introKw = /\b(intro|giriş|giris|acilis|açılış|opening)\b/gi;
+  const outroKw = /\b(outro|kapanış|kapanis|ending|bitiş|bitis)\b/gi;
+
+  const lastKeywordIndex = (text: string, re: RegExp): number => {
+    re.lastIndex = 0;
+    let last = -1;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      last = m.index;
+    }
+    return last;
+  };
+
+  let match: RegExpExecArray | null;
+  while ((match = pathRe.exec(goal)) !== null) {
+    const filePath = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (!filePath) continue;
+    const before = goal.slice(0, match.index);
+    const lastIntro = lastKeywordIndex(before, introKw);
+    const lastOutro = lastKeywordIndex(before, outroKw);
+
+    let target: "intro" | "outro";
+    if (lastOutro > lastIntro) {
+      target = "outro";
+    } else if (lastIntro > lastOutro) {
+      target = "intro";
+    } else if (/outro|kapan[iı][sş]/i.test(filePath)) {
+      target = "outro";
+    } else {
+      target = "intro";
+    }
+
+    if (target === "outro" && !result.outro) {
+      result.outro = filePath;
+    } else if (target === "intro" && !result.intro) {
+      result.intro = filePath;
+    }
+  }
+
+  return result;
+}
+
+function attachExtractedAssetPaths(structure: BlueprintBlock[], goal: string): BlueprintBlock[] {
+  const extracted = extractMediaPathsFromGoal(goal);
+  if (!extracted.intro && !extracted.outro) return structure;
+  return structure.map((blk) => {
+    if (blk.type === "intro" && !blk.assetPath && extracted.intro) {
+      return { ...blk, assetPath: extracted.intro };
+    }
+    if (blk.type === "outro" && !blk.assetPath && extracted.outro) {
+      return { ...blk, assetPath: extracted.outro };
+    }
+    return blk;
+  });
+}
+
 function goalWantsIntro(goal: string): boolean {
   return /\b(intro|giriş|acilis|açılış|selam|welcome|opening)\b/i.test(goal);
 }
@@ -816,13 +878,15 @@ function normalizeBlueprintFromCli(
     const instructions = asNonEmptyString(b.instructions) ?? asNonEmptyString(b.notes) ?? (language === "tr" ? `Hedef doğrultusunda düzenle: ${goal.slice(0, 120)}` : `Edit according to goal: ${goal.slice(0, 120)}`);
     const rawDur = Number(b.durationHintSec ?? b.durationSec ?? 0);
     const durationSec = Number.isFinite(rawDur) && rawDur >= 0 ? Math.min(36000, Math.round(rawDur)) : 15;
+    const assetPathRaw = (type === "intro" || type === "outro") ? asNonEmptyString(b.assetPath) : null;
 
     structure.push({
       id: `blk-${randomUUID().slice(0, 8)}`,
       type,
       label: title.slice(0, 120),
       durationSec,
-      notes: instructions.slice(0, 1000)
+      notes: instructions.slice(0, 1000),
+      ...(assetPathRaw ? { assetPath: assetPathRaw.slice(0, 1000) } : {})
     });
   }
 
@@ -1194,7 +1258,8 @@ export class AiEngine {
 
     const prompt = [
       `Design a custom Blueprint matching ONLY what the user requested. NEVER include Intro or Outro blocks unless the user asked for them! Every block must have a concrete \`title\` and actionable \`instructions\` in the user's language.`,
-      `Return ONLY valid JSON matching \`{ name, targetDurationSec, splitMode, structure: [{ type, title, durationHintSec, instructions }], audioSfxNotes, rulesText }\`.`,
+      `If the user's goal mentions a local video file path for Intro or Outro (e.g. \`E:\\...\\intro.mp4\`), include that exact path in \`assetPath\` on the matching \`intro\`/\`outro\` block.`,
+      `Return ONLY valid JSON matching \`{ name, targetDurationSec, splitMode, structure: [{ type, title, durationHintSec, instructions, assetPath? }], audioSfxNotes, rulesText }\`.`,
       `Valid types: "cold_open", "intro", "chapter", "effects_audio", "outro", "custom".`,
       `Valid splitMode: "single", "chapters", "scenes".`,
       `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
@@ -1219,6 +1284,7 @@ export class AiEngine {
           channelId,
           kind,
           ...normalized,
+          structure: attachExtractedAssetPaths(normalized.structure, goalClean),
           isDefault: false
         });
       }
@@ -1291,7 +1357,7 @@ export class AiEngine {
         kind: "short",
         targetDurationSec,
         splitMode: "single",
-        structure,
+        structure: attachExtractedAssetPaths(structure, goalClean),
         rulesText: rulesParts.join(" "),
         audioSfxNotes: language === "tr"
           ? (strategy.recommendedPacing === "fast"
@@ -1402,7 +1468,7 @@ export class AiEngine {
       kind: "video",
       targetDurationSec,
       splitMode,
-      structure,
+      structure: attachExtractedAssetPaths(structure, goalClean),
       rulesText: rulesParts.join(" "),
       audioSfxNotes: language === "tr"
         ? "Cold open sonunda riser, bölüm geçişlerinde whoosh, konuşma altında -18 dB müzik yatağı."
@@ -2589,14 +2655,14 @@ export class AiEngine {
 
   private buildAudioFilterArgs(audioProfile: AudioProfile, audioStreamCount: number, isSingleSegment: boolean): string[] {
     if (audioStreamCount <= 0) return [];
-    const safeChain = "highpass=f=80,alimiter=limit=0.84";
+    const safeChain = YOUTUBE_AUDIO_MASTER_CHAIN;
     const isObs4Track = audioProfile === "obs_game_discord_mic" || audioProfile === "obs_discord_game_mic";
     if (isSingleSegment && isObs4Track && audioStreamCount >= 4) {
       // Mix stems 1+2+3 cleanly, skipping track 0 (OBS combined mix) to prevent double-mixing
       const [g1, g2, g3] = audioProfile === "obs_game_discord_mic"
         ? [0.85, 1.0, 1.15] // game, discord, mic
         : [1.0, 0.85, 1.15]; // discord, game, mic
-      const filterComplex = `[0:a:1]volume=${g1}[a1];[0:a:2]volume=${g2}[a2];[0:a:3]volume=${g3}[a3];[a1][a2][a3]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,${safeChain},aresample=48000[aout]`;
+      const filterComplex = `[0:a:1]volume=${g1}[a1];[0:a:2]volume=${g2}[a2];[0:a:3]volume=${g3}[a3];[a1][a2][a3]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,${safeChain}[aout]`;
       return ["-filter_complex", filterComplex, "-map", "0:v:0", "-map", "[aout]", "-ar", "48000"];
     }
     return ["-af", safeChain, "-ar", "48000"];
@@ -2701,7 +2767,7 @@ export class AiEngine {
           concatInputs.push(`[v${i}][a${i}]`);
         }
         filterParts.push(`${concatInputs.join("")}concat=n=${resolvedSegments.length}:v=1:a=1[vout][aout]`);
-        filterParts.push(`[aout]highpass=f=80,alimiter=limit=0.84[afinal]`);
+        filterParts.push(`[aout]${YOUTUBE_AUDIO_MASTER_CHAIN}[afinal]`);
         args = [
           "-y",
           ...inputArgs,
