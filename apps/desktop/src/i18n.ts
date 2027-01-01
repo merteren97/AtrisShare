@@ -443,6 +443,39 @@ export interface Dictionary {
       producedShortsCta: string;
       producedShortsEmptyBp: string;
       noFilteredBlueprints: string;
+      assetBadge: string;
+      segmentEditorTitle: string;
+      segmentLabel: string;
+      segmentStart: string;
+      segmentEnd: string;
+      setStartPlayhead: string;
+      setEndPlayhead: string;
+      swapTitle: string;
+      analyzeVideoBtn: string;
+      analyzingVideo: string;
+      analysisReady: string;
+      analysisNoMoments: string;
+      analysisLowMotion: string;
+      momentKinds: {
+        all: string;
+        comedy: string;
+        action: string;
+        reaction: string;
+        story: string;
+      };
+      watchMoment: string;
+      swapMoment: string;
+      swappedToast: string;
+      qcTitle: string;
+      qcLintTitle: string;
+      qcLintPass: string;
+      qcRunBtn: string;
+      qcRunning: string;
+      qcPass: string;
+      qcWarn: string;
+      qcFail: string;
+      qcNoIssues: string;
+      qcNotRun: string;
     };
     revision: {
       cardTitle: string;
@@ -1087,7 +1120,40 @@ const tr: Dictionary = {
       producedShortsTitle: "Bu Videodan Shorts Üret (9:16)",
       producedShortsCta: "AI ile Shorts Üret",
       producedShortsEmptyBp: "Shorts Blueprint seç veya varsayılanla devam et",
-      noFilteredBlueprints: "Bu formatta özel Blueprint yok (varsayılan kullanılır)."
+      noFilteredBlueprints: "Bu formatta özel Blueprint yok (varsayılan kullanılır).",
+      assetBadge: "Intro/Dosya",
+      segmentEditorTitle: "Kesit & Önizleme Düzenleyici",
+      segmentLabel: "Kesit Adı",
+      segmentStart: "Başlangıç",
+      segmentEnd: "Bitiş",
+      setStartPlayhead: "[ Şu An",
+      setEndPlayhead: "Şu An ]",
+      swapTitle: "Gerçek Anlardan Değiştir",
+      analyzeVideoBtn: "Videoyu Analiz Et (Ses + Hareket + Konuşma)",
+      analyzingVideo: "Analiz ediliyor...",
+      analysisReady: "Analiz hazır",
+      analysisNoMoments: "Bu kategoride an bulunamadı.",
+      analysisLowMotion: "Durağan",
+      momentKinds: {
+        all: "Tümü",
+        comedy: "Komik",
+        action: "Aksiyon",
+        reaction: "Reaksiyon",
+        story: "Hikâye"
+      },
+      watchMoment: "İzle",
+      swapMoment: "Değiştir",
+      swappedToast: "Kesit seçilen gerçek an ile değiştirildi.",
+      qcTitle: "Kalite Kontrol (AI'sız QC)",
+      qcLintTitle: "Kurgu Kontrolü (Lint)",
+      qcLintPass: "Kurgu temiz",
+      qcRunBtn: "AI'sız Kalite Kontrolü Çalıştır",
+      qcRunning: "Kontrol ediliyor...",
+      qcPass: "Geçti",
+      qcWarn: "Uyarı",
+      qcFail: "Sorun",
+      qcNoIssues: "Teknik sorun tespit edilmedi.",
+      qcNotRun: "Henüz medya kalite kontrolü çalıştırılmadı."
     },
     revision: {
       cardTitle: "Videoyu Düzenle · Yeni Versiyon",
@@ -1732,7 +1798,40 @@ const en: Dictionary = {
       producedShortsTitle: "Create Shorts from This Video (9:16)",
       producedShortsCta: "Create Shorts with AI",
       producedShortsEmptyBp: "Pick a Shorts Blueprint or continue with default",
-      noFilteredBlueprints: "No custom Blueprint for this format (using default)."
+      noFilteredBlueprints: "No custom Blueprint for this format (using default).",
+      assetBadge: "Asset",
+      segmentEditorTitle: "Segment & Preview Editor",
+      segmentLabel: "Segment Name",
+      segmentStart: "Start",
+      segmentEnd: "End",
+      setStartPlayhead: "[ Now",
+      setEndPlayhead: "Now ]",
+      swapTitle: "Swap from Real Moments",
+      analyzeVideoBtn: "Analyze Video (Audio + Motion + Speech)",
+      analyzingVideo: "Analyzing...",
+      analysisReady: "Analysis ready",
+      analysisNoMoments: "No moments found in this category.",
+      analysisLowMotion: "Static",
+      momentKinds: {
+        all: "All",
+        comedy: "Comedy",
+        action: "Action",
+        reaction: "Reaction",
+        story: "Story"
+      },
+      watchMoment: "Watch",
+      swapMoment: "Swap",
+      swappedToast: "Segment replaced with selected moment.",
+      qcTitle: "Quality Control (Non-AI QC)",
+      qcLintTitle: "Timeline Lint",
+      qcLintPass: "Timeline clean",
+      qcRunBtn: "Run Non-AI Quality Check",
+      qcRunning: "Checking...",
+      qcPass: "Pass",
+      qcWarn: "Warn",
+      qcFail: "Fail",
+      qcNoIssues: "No technical issues detected.",
+      qcNotRun: "Media quality check has not been run yet."
     },
     revision: {
       cardTitle: "Edit Video · New Version",

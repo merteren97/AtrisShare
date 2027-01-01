@@ -6,6 +6,7 @@ import { getQueueForStore } from "./queue.js";
 import type { V2Store } from "./store.js";
 import {
   aiGenerateSchema,
+  analyzeMediaRequestSchema,
   createBlueprintSchema,
   createLocalChannelSchema,
   createPlaylistSchema,
@@ -16,6 +17,7 @@ import {
   installToolSchema,
   packageGenerateRequestSchema,
   publishRequestSchema,
+  qcMediaRequestSchema,
   renderRequestSchema,
   thumbnailCaptureSchema,
   thumbnailUploadSchema,
@@ -25,7 +27,7 @@ import {
   updateSettingsSchema,
   youtubeClientPayloadSchema
 } from "./types.js";
-import { streamMediaRange, type WorkspaceManager } from "./workspace.js";
+import { mimeTypeForPath, resolveSegmentSourcePath, streamMediaRange, type WorkspaceManager } from "./workspace.js";
 import type { YouTubeHubService } from "./youtube-hub.js";
 
 export interface V2RouteContext {
@@ -333,6 +335,99 @@ export async function handleV2Route(
     });
     createReadStream(thumbPath).pipe(res);
     return true;
+  }
+
+  // ---- Segment stream & thumbnail ----
+  const segmentStreamMatch = /^\/api\/v2\/projects\/([^/]+)\/segments\/([^/]+)\/stream$/.exec(path);
+  if (segmentStreamMatch && method === "GET") {
+    const projectId = decodeURIComponent(segmentStreamMatch[1]!);
+    const segmentId = decodeURIComponent(segmentStreamMatch[2]!);
+    const project = ctx.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    const segment = project.segments.find(s => s.id === segmentId);
+    if (!segment) throw new WorkspaceError(404, "segment_not_found");
+    const sourcePath = resolveSegmentSourcePath(project, segment);
+    if (!sourcePath) throw new WorkspaceError(404, "media_not_found");
+    const mimeType = segment.assetPath && existsSync(segment.assetPath)
+      ? mimeTypeForPath(sourcePath)
+      : (project.media.find(m => m.id === segment.mediaId)?.mimeType ?? mimeTypeForPath(sourcePath));
+    streamMediaRange(req, res, sourcePath, mimeType);
+    return true;
+  }
+
+  const segmentThumbMatch = /^\/api\/v2\/projects\/([^/]+)\/segments\/([^/]+)\/thumb$/.exec(path);
+  if (segmentThumbMatch && method === "GET") {
+    const projectId = decodeURIComponent(segmentThumbMatch[1]!);
+    const segmentId = decodeURIComponent(segmentThumbMatch[2]!);
+    const project = ctx.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    const segment = project.segments.find(s => s.id === segmentId);
+    if (!segment) throw new WorkspaceError(404, "segment_not_found");
+    const sourcePath = resolveSegmentSourcePath(project, segment);
+    if (!sourcePath) throw new WorkspaceError(404, "media_not_found");
+    const isExternalAsset = Boolean(segment.assetPath && existsSync(segment.assetPath));
+    const seekSec = isExternalAsset ? 0.5 : Math.max(0, segment.startSec + 0.5);
+    const extracted = await ctx.workspace.extractSegmentThumbnail(projectId, segmentId, sourcePath, seekSec);
+    const fallbackThumb = ctx.workspace.getThumbPath(projectId, segment.mediaId);
+    const servePath = extracted && existsSync(extracted)
+      ? extracted
+      : (!isExternalAsset && existsSync(fallbackThumb) ? fallbackThumb : null);
+    if (!servePath) throw new WorkspaceError(404, "thumbnail_not_found");
+    const info = statSync(servePath);
+    res.writeHead(200, {
+      "Content-Type": "image/jpeg",
+      "Content-Length": info.size,
+      "Cache-Control": "private, max-age=300"
+    });
+    createReadStream(servePath).pipe(res);
+    return true;
+  }
+
+  // ---- Media Analysis & QC ----
+  const mediaAnalysisMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/analysis$/.exec(path);
+  if (mediaAnalysisMatch && method === "GET") {
+    const projectId = decodeURIComponent(mediaAnalysisMatch[1]!);
+    const mediaId = decodeURIComponent(mediaAnalysisMatch[2]!);
+    const analysis = await ctx.aiEngine.getMediaAnalysis(projectId, mediaId);
+    ctx.sendJson(200, { analysis });
+    return true;
+  }
+
+  const mediaAnalyzeMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/analyze$/.exec(path);
+  if (mediaAnalyzeMatch && method === "POST") {
+    const projectId = decodeURIComponent(mediaAnalyzeMatch[1]!);
+    const mediaId = decodeURIComponent(mediaAnalyzeMatch[2]!);
+    const rawBody = await ctx.readJson().catch(() => ({}));
+    const input = analyzeMediaRequestSchema.parse(rawBody ?? {});
+    const job = ctx.aiEngine.startMediaAnalysis(projectId, mediaId, { force: input.force });
+    ctx.sendJson(202, { job });
+    return true;
+  }
+
+  const qcLintMatch = /^\/api\/v2\/projects\/([^/]+)\/qc\/lint$/.exec(path);
+  if (qcLintMatch && method === "GET") {
+    const projectId = decodeURIComponent(qcLintMatch[1]!);
+    const result = ctx.aiEngine.lintProjectTimeline(projectId);
+    ctx.sendJson(200, result);
+    return true;
+  }
+
+  const mediaQcMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/qc$/.exec(path);
+  if (mediaQcMatch) {
+    const projectId = decodeURIComponent(mediaQcMatch[1]!);
+    const mediaId = decodeURIComponent(mediaQcMatch[2]!);
+    if (method === "GET") {
+      const report = await ctx.aiEngine.getCachedMediaQc(projectId, mediaId);
+      ctx.sendJson(200, { report });
+      return true;
+    }
+    if (method === "POST") {
+      const rawBody = await ctx.readJson().catch(() => ({}));
+      const input = qcMediaRequestSchema.parse(rawBody ?? {});
+      const report = await ctx.aiEngine.runMediaQc(projectId, mediaId, Boolean(input.force));
+      ctx.sendJson(200, report);
+      return true;
+    }
   }
 
   const deleteMediaMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)$/.exec(path);

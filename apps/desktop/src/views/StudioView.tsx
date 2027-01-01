@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type DragEvent } from "react";
+﻿import { useEffect, useRef, useState, type DragEvent } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   Camera,
@@ -29,6 +30,7 @@ import {
   Repeat,
   Save,
   Search,
+  ShieldCheck,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -46,12 +48,19 @@ import {
 } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
 import {
+  analyzeMedia,
   captureVideoThumbnail,
   createChannelPlaylist,
   getChannelPlaylists,
+  getMediaAnalysis,
+  getMediaQc,
   getMediaStreamUrl,
   getMediaThumbUrl,
+  getSegmentStreamUrl,
+  getSegmentThumbUrl,
+  getTimelineLint,
   listBlueprints,
+  runMediaQc,
   uploadCustomThumbnail
 } from "../lib/api.ts";
 import { clamp, formatBytes, formatDuration, formatRelativeDate, formatTimecode } from "../lib/format.ts";
@@ -61,18 +70,22 @@ import type {
   ChannelPlaylist,
   JobItem,
   Language,
+  MediaAnalysisResult,
   MediaItem,
   MediaRole,
+  MomentKind,
   PaceMode,
   PackageAiTarget,
   PrivacyStatus,
   ProjectDetail,
   ProjectFormat,
   ProjectSummary,
+  QualityReport,
   RevisionPreset,
   RevisionTargetType,
   StudioLayoutMode,
   StudioStep,
+  TimelineLintResult,
   TimelineSegment,
   ToastMessage,
   V2Blueprint,
@@ -217,6 +230,23 @@ export function StudioView({
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const pendingPlayRef = useRef<boolean>(false);
+  const prevStreamUrlRef = useRef<string>("");
+  const prevReviseRunningRef = useRef<boolean>(false);
+  const prevAnalyzeRunningRef = useRef<boolean>(false);
+
+  // Media Analysis & Moment Swapper state
+  const [analysisByMedia, setAnalysisByMedia] = useState<Record<string, MediaAnalysisResult | null>>({});
+  const [analyzeBusyMediaId, setAnalyzeBusyMediaId] = useState<string | null>(null);
+  const [momentFilter, setMomentFilter] = useState<MomentKind | "all">("all");
+  const [thumbFallbackIds, setThumbFallbackIds] = useState<Record<string, boolean>>({});
+
+  // Non-AI QC state
+  const [qcOpen, setQcOpen] = useState(false);
+  const [timelineLint, setTimelineLint] = useState<TimelineLintResult | null>(null);
+  const [qcByMedia, setQcByMedia] = useState<Record<string, QualityReport | null>>({});
+  const [qcBusyMediaId, setQcBusyMediaId] = useState<string | null>(null);
 
   // Step 3 Package state
   const [step3Tab, setStep3Tab] = useState<"copy" | "visuals" | "settings">("copy");
@@ -428,7 +458,180 @@ export function StudioView({
     }
   }, [aiFormat, filteredRawBlueprints, selectedBlueprintId]);
 
-  const streamUrl = activeMedia ? getMediaStreamUrl(project.id, activeMedia.id) : "";
+  const streamUrl = activeSegment?.assetPath
+    ? getSegmentStreamUrl(project.id, activeSegment.id)
+    : activeMedia
+      ? getMediaStreamUrl(project.id, activeMedia.id)
+      : "";
+
+  const activeAnalysis: MediaAnalysisResult | null = activeMedia
+    ? (analysisByMedia[activeMedia.id] ?? null)
+    : null;
+  const activeQcReport: QualityReport | null = activeMedia
+    ? (qcByMedia[activeMedia.id] ?? null)
+    : null;
+  const isAnalyzeJobRunning = jobs.some(
+    (j) =>
+      (j.type === "analyze_media" || j.type === "media_analyze" || j.type === "analyze") &&
+      (j.status === "queued" || j.status === "running")
+  );
+  const isAnalyzingActive =
+    isAnalyzeJobRunning || (activeMedia !== null && analyzeBusyMediaId === activeMedia.id);
+
+  // Track streamUrl changes so pendingSeekRef applies reliably on metadata load
+  useEffect(() => {
+    prevStreamUrlRef.current = streamUrl;
+  }, [streamUrl]);
+
+  // Fetch cached analysis & QC report when active media or project updates in Step 2
+  useEffect(() => {
+    if (step !== 2 || !activeMedia) return;
+    const mediaId = activeMedia.id;
+    let cancelled = false;
+    void getMediaAnalysis(project.id, mediaId)
+      .then((res) => {
+        if (!cancelled) {
+          setAnalysisByMedia((prev) => ({ ...prev, [mediaId]: res.analysis ?? null }));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAnalysisByMedia((prev) => (mediaId in prev ? prev : { ...prev, [mediaId]: null }));
+        }
+      });
+    void getMediaQc(project.id, mediaId)
+      .then((res) => {
+        if (!cancelled) {
+          setQcByMedia((prev) => ({ ...prev, [mediaId]: res.report ?? null }));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setQcByMedia((prev) => (mediaId in prev ? prev : { ...prev, [mediaId]: null }));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [step, project.id, activeMedia?.id, project.updatedAt]);
+
+  // Poll analysis until ready whenever user manually triggers analysis
+  useEffect(() => {
+    if (!analyzeBusyMediaId) return;
+    const mediaId = analyzeBusyMediaId;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void getMediaAnalysis(project.id, mediaId)
+        .then((res) => {
+          if (cancelled) return;
+          if (res.analysis) {
+            setAnalysisByMedia((prev) => ({ ...prev, [mediaId]: res.analysis }));
+            setAnalyzeBusyMediaId((cur) => (cur === mediaId ? null : cur));
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [analyzeBusyMediaId, project.id]);
+
+  // Refresh analysis when background analyze job completes
+  useEffect(() => {
+    const wasRunning = prevAnalyzeRunningRef.current;
+    prevAnalyzeRunningRef.current = isAnalyzeJobRunning;
+    if (wasRunning && !isAnalyzeJobRunning && activeMedia) {
+      const mediaId = activeMedia.id;
+      void getMediaAnalysis(project.id, mediaId)
+        .then((res) => {
+          setAnalysisByMedia((prev) => ({ ...prev, [mediaId]: res.analysis ?? null }));
+          setAnalyzeBusyMediaId((cur) => (cur === mediaId ? null : cur));
+        })
+        .catch(() => {
+          setAnalyzeBusyMediaId((cur) => (cur === mediaId ? null : cur));
+        });
+    }
+  }, [isAnalyzeJobRunning, project.id, activeMedia?.id]);
+
+  // Fetch deterministic timeline lint on Step 2 load and after project/segment saves
+  useEffect(() => {
+    if (step !== 2) return;
+    let cancelled = false;
+    void getTimelineLint(project.id)
+      .then((res) => {
+        if (!cancelled) setTimelineLint(res);
+      })
+      .catch(() => {
+        if (!cancelled) setTimelineLint(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [step, project.id, project.updatedAt]);
+
+  const handleRunAnalyze = async (mediaId: string, force = false) => {
+    setAnalyzeBusyMediaId(mediaId);
+    try {
+      await analyzeMedia(project.id, mediaId, force);
+    } catch (err) {
+      setAnalyzeBusyMediaId((cur) => (cur === mediaId ? null : cur));
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleRunMediaQc = async (mediaId: string, force = false) => {
+    setQcBusyMediaId(mediaId);
+    try {
+      const report = await runMediaQc(project.id, mediaId, force);
+      setQcByMedia((prev) => ({ ...prev, [mediaId]: report }));
+      setQcOpen(true);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setQcBusyMediaId((cur) => (cur === mediaId ? null : cur));
+    }
+  };
+
+  const handleSelectSegment = (seg: TimelineSegment, autoPlay = false) => {
+    const nextUrl = seg.assetPath
+      ? getSegmentStreamUrl(project.id, seg.id)
+      : getMediaStreamUrl(project.id, seg.mediaId);
+    const targetTime = seg.assetPath ? 0 : seg.startSec;
+    setSelectedSegmentId(seg.id);
+    setSelectedMediaId(seg.mediaId);
+    setFrameRatio(seg.aspectRatio === "9:16" ? "9:16" : "16:9");
+    if (nextUrl && nextUrl !== prevStreamUrlRef.current) {
+      pendingSeekRef.current = targetTime;
+      pendingPlayRef.current = autoPlay;
+    } else {
+      handleSeek(targetTime);
+      if (autoPlay && videoRef.current) {
+        void videoRef.current.play().catch(() => {});
+      }
+    }
+  };
+
+  const handleSeekAndPlay = (targetSec: number) => {
+    const el = videoRef.current;
+    if (!el || activeSegment?.assetPath) {
+      pendingSeekRef.current = targetSec;
+      pendingPlayRef.current = true;
+      return;
+    }
+    const clamped = clamp(targetSec, 0, duration || targetSec);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+    void el.play().catch(() => {});
+  };
+
+  const handleJumpToTime = (targetSec: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    const clamped = clamp(targetSec, 0, duration || targetSec);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+  };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -483,9 +686,7 @@ export function StudioView({
     const nextIdx = clamp((idx < 0 ? 0 : idx) + delta, 0, segmentsDraft.length - 1);
     const seg = segmentsDraft[nextIdx];
     if (seg) {
-      setSelectedSegmentId(seg.id);
-      setSelectedMediaId(seg.mediaId);
-      handleSeek(seg.startSec);
+      handleSelectSegment(seg);
     }
   };
 
@@ -721,6 +922,15 @@ export function StudioView({
   const isReviseRunning = jobs.some(
     (j) => j.type === "revise" && (j.status === "queued" || j.status === "running")
   );
+
+  // Auto-seek player to active segment's updated startSec after revision finishes
+  useEffect(() => {
+    const wasRunning = prevReviseRunningRef.current;
+    prevReviseRunningRef.current = isReviseRunning;
+    if (wasRunning && !isReviseRunning && activeSegment && !activeSegment.assetPath) {
+      handleSeek(activeSegment.startSec);
+    }
+  }, [isReviseRunning, activeSegment?.id, activeSegment?.startSec]);
   const filteredPlaylists = playlists.filter((pl) =>
     pl.title.toLowerCase().includes(playlistSearch.trim().toLowerCase())
   );
@@ -1142,12 +1352,7 @@ export function StudioView({
                         <button
                           key={seg.id}
                           type="button"
-                          onClick={() => {
-                            setSelectedSegmentId(seg.id);
-                            setSelectedMediaId(seg.mediaId);
-                            setFrameRatio(seg.aspectRatio === "9:16" ? "9:16" : "16:9");
-                            handleSeek(seg.startSec);
-                          }}
+                          onClick={() => handleSelectSegment(seg)}
                           className={`flex items-center gap-2.5 rounded-xl border p-2 text-left transition-all ${
                             selected
                               ? "border-[var(--accent)] bg-[var(--accent-soft)] shadow-[0_0_16px_-6px_rgba(244,63,94,0.55)]"
@@ -1270,7 +1475,20 @@ export function StudioView({
                       ref={videoRef}
                       key={streamUrl}
                       src={streamUrl}
-                      onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
+                      onLoadedMetadata={(e) => {
+                        const dur = e.currentTarget.duration || 0;
+                        setDuration(dur);
+                        if (pendingSeekRef.current !== null) {
+                          const target = clamp(pendingSeekRef.current, 0, dur || pendingSeekRef.current);
+                          e.currentTarget.currentTime = target;
+                          setCurrentTime(target);
+                          pendingSeekRef.current = null;
+                        }
+                        if (pendingPlayRef.current) {
+                          pendingPlayRef.current = false;
+                          void e.currentTarget.play().catch(() => {});
+                        }
+                      }}
                       onTimeUpdate={handleTimeUpdate}
                       onPlay={() => setIsPlaying(true)}
                       onPause={() => setIsPlaying(false)}
@@ -1477,6 +1695,35 @@ export function StudioView({
                     </p>
                   )}
 
+                  {/* Analysis status / trigger row before AI Kurgu */}
+                  {activeMedia && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 px-3 py-2">
+                      <div className="flex min-w-0 items-center gap-1.5 text-[11px]">
+                        <Activity className={`h-3.5 w-3.5 shrink-0 ${activeAnalysis ? "text-emerald-500" : "text-[var(--text-muted)]"}`} />
+                        <span className="truncate font-medium text-[var(--text-secondary)]">
+                          {activeAnalysis
+                            ? `${dict.studio.step2.analysisReady} (${activeAnalysis.moments.length})`
+                            : isAnalyzingActive
+                              ? dict.studio.step2.analyzingVideo
+                              : "Audio + Motion + Speech"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isAnalyzingActive}
+                        onClick={() => void handleRunAnalyze(activeMedia.id, Boolean(activeAnalysis))}
+                        className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                      >
+                        {isAnalyzingActive ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3 w-3" />
+                        )}
+                        {activeAnalysis ? "Yenile" : "Analiz"}
+                      </button>
+                    </div>
+                  )}
+
                   {/* Dominant Crimson CTA + 1-line hint */}
                   <div className="space-y-1.5">
                     <button
@@ -1618,6 +1865,255 @@ export function StudioView({
                       ? dict.studio.step2.generating
                       : dict.studio.step2.producedShortsCta}
                   </button>
+                </div>
+              )}
+
+              {/* ── SELECTED SEGMENT EDITOR & REAL MOMENTS SWAPPER ── */}
+              {activeSegment && (
+                <div className="studio-island shrink-0 space-y-3 p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </div>
+                      <h3 className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                        {dict.studio.step2.segmentEditorTitle}
+                      </h3>
+                    </div>
+                    {activeSegment.assetPath && (
+                      <span className="shrink-0 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                        {dict.studio.step2.assetBadge}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Editable Segment Name */}
+                  <div>
+                    <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                      {dict.studio.step2.segmentLabel}
+                    </label>
+                    <input
+                      type="text"
+                      value={activeSegment.label}
+                      onChange={(e) => updateSegment(activeSegment.id, { label: e.target.value })}
+                      className="mt-1 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1.5 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Start & End Controls with Playhead Capture */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-2">
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="text-[var(--text-muted)]">{dict.studio.step2.segmentStart}</span>
+                        <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                          {formatTimecode(activeSegment.startSec)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        {([-5, -1, 1, 5] as const).map((delta) => (
+                          <button
+                            key={delta}
+                            type="button"
+                            onClick={() => {
+                              const next = clamp(activeSegment.startSec + delta, 0, Math.max(0, activeSegment.endSec - 0.5));
+                              updateSegment(activeSegment.id, { startSec: Number(next.toFixed(1)) });
+                            }}
+                            className="flex-1 rounded bg-[var(--bg-surface)] py-0.5 font-mono text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                          >
+                            {delta > 0 ? `+${delta}` : delta}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = clamp(currentTime, 0, Math.max(0, activeSegment.endSec - 0.5));
+                          updateSegment(activeSegment.id, { startSec: Number(next.toFixed(1)) });
+                        }}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 font-mono text-[10px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        {dict.studio.step2.setStartPlayhead}
+                      </button>
+                    </div>
+
+                    <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-2">
+                      <div className="flex items-center justify-between text-[10.5px]">
+                        <span className="text-[var(--text-muted)]">{dict.studio.step2.segmentEnd}</span>
+                        <span className="font-mono font-semibold tabular-nums text-[var(--text-primary)]">
+                          {formatTimecode(activeSegment.endSec)}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-0.5">
+                        {([-5, -1, 1, 5] as const).map((delta) => (
+                          <button
+                            key={delta}
+                            type="button"
+                            onClick={() => {
+                              const next = Math.max(activeSegment.startSec + 0.5, activeSegment.endSec + delta);
+                              updateSegment(activeSegment.id, { endSec: Number(next.toFixed(1)) });
+                            }}
+                            className="flex-1 rounded bg-[var(--bg-surface)] py-0.5 font-mono text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                          >
+                            {delta > 0 ? `+${delta}` : delta}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = Math.max(activeSegment.startSec + 0.5, currentTime);
+                          updateSegment(activeSegment.id, { endSec: Number(next.toFixed(1)) });
+                        }}
+                        className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 font-mono text-[10px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                      >
+                        {dict.studio.step2.setEndPlayhead}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* External Asset Indicator OR Real Moments Swapper */}
+                  {activeSegment.assetPath ? (
+                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-600 dark:text-emerald-400">
+                      <span className="font-semibold">{dict.studio.step2.assetBadge}:</span>{" "}
+                      <span className="break-all font-mono text-[10px] opacity-90">
+                        {activeSegment.assetPath.split(/[\\/]/).pop() || activeSegment.assetPath}
+                      </span>
+                    </div>
+                  ) : (
+                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                        <Activity className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        {dict.studio.step2.swapTitle}
+                      </span>
+                      {activeAnalysis && (
+                        <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                          {activeAnalysis.moments.length}
+                        </span>
+                      )}
+                    </div>
+
+                    {!activeAnalysis ? (
+                      <button
+                        type="button"
+                        disabled={!activeMedia || isAnalyzingActive}
+                        onClick={() => activeMedia && void handleRunAnalyze(activeMedia.id)}
+                        className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2 text-[11.5px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                      >
+                        {isAnalyzingActive ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {isAnalyzingActive
+                          ? dict.studio.step2.analyzingVideo
+                          : dict.studio.step2.analyzeVideoBtn}
+                      </button>
+                    ) : (
+                      <>
+                        {/* Category filter chips */}
+                        <div className="flex flex-wrap gap-1">
+                          {(["all", "comedy", "action", "reaction", "story"] as const).map((k) => {
+                            const selected = momentFilter === k;
+                            return (
+                              <button
+                                key={k}
+                                type="button"
+                                onClick={() => setMomentFilter(k)}
+                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                                  selected
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                {dict.studio.step2.momentKinds[k]}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {(() => {
+                          const filteredMoments = activeAnalysis.moments
+                            .filter((m) => momentFilter === "all" || m.kind === momentFilter)
+                            .slice(0, 12);
+                          if (filteredMoments.length === 0) {
+                            return (
+                              <p className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2.5 py-2 text-center text-[11px] text-[var(--text-muted)]">
+                                {dict.studio.step2.analysisNoMoments}
+                              </p>
+                            );
+                          }
+                          return (
+                            <div className="max-h-[210px] space-y-1.5 overflow-y-auto pr-0.5">
+                              {filteredMoments.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2 space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      <span className="shrink-0 font-mono text-[10px] font-semibold tabular-nums text-[var(--text-primary)]">
+                                        {formatTimecode(m.startSec)}
+                                      </span>
+                                      <span className="shrink-0 rounded-full bg-[var(--accent-soft)] px-1.5 py-0 text-[9.5px] font-semibold text-[var(--accent)]">
+                                        {dict.studio.step2.momentKinds[m.kind]}
+                                      </span>
+                                      {m.lowMotion && (
+                                        <span className="shrink-0 rounded bg-slate-500/15 px-1 py-0 text-[9px] text-[var(--text-muted)]">
+                                          {dict.studio.step2.analysisLowMotion}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="shrink-0 font-mono text-[10px] font-bold tabular-nums text-emerald-500">
+                                      {m.score}
+                                    </span>
+                                  </div>
+                                  {m.transcript && (
+                                    <p className="line-clamp-2 text-[10.5px] leading-snug text-[var(--text-secondary)]">
+                                      “{m.transcript}”
+                                    </p>
+                                  )}
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSeekAndPlay(m.startSec)}
+                                      className="flex flex-1 items-center justify-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 text-[10.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                    >
+                                      <Play className="h-2.5 w-2.5" />
+                                      {dict.studio.step2.watchMoment}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const nextStart = Number(m.startSec.toFixed(1));
+                                        const nextEnd = Number(m.endSec.toFixed(1));
+                                        const nextScore = Math.round(m.score);
+                                        const nextSegments = segmentsDraft.map((seg) =>
+                                          seg.id === activeSegment.id
+                                            ? { ...seg, startSec: nextStart, endSec: nextEnd, hookScore: nextScore }
+                                            : seg
+                                        );
+                                        setSegmentsDraft(nextSegments);
+                                        setSegmentsDirty(false);
+                                        void onUpdateProject({ segments: nextSegments });
+                                        handleSeekAndPlay(nextStart);
+                                        onNotify("success", dict.studio.step2.swappedToast);
+                                      }}
+                                      className="flex flex-1 items-center justify-center gap-1 rounded-lg bg-[var(--accent)] py-1 text-[10.5px] font-semibold text-white hover:opacity-90"
+                                    >
+                                      <RefreshCw className="h-2.5 w-2.5" />
+                                      {dict.studio.step2.swapMoment}
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
+                      </>
+                    )}
+                  </div>
+                  )}
                 </div>
               )}
 
@@ -1845,6 +2341,187 @@ export function StudioView({
                   </AnimatePresence>
                 </div>
               )}
+            {/* ── COLLAPSIBLE NON-AI QUALITY CONTROL (QC) ISLAND ── */}
+              <div className="studio-island shrink-0 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setQcOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-elevated)]/40"
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    </div>
+                    <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {dict.studio.step2.qcTitle}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {(() => {
+                      const status = activeQcReport?.status ?? timelineLint?.status ?? null;
+                      if (!status) return null;
+                      const badgeCls =
+                        status === "fail"
+                          ? "bg-red-500/15 text-red-500"
+                          : status === "warn"
+                            ? "bg-amber-500/15 text-amber-500"
+                            : "bg-emerald-500/15 text-emerald-500";
+                      const badgeTxt =
+                        status === "fail"
+                          ? dict.studio.step2.qcFail
+                          : status === "warn"
+                            ? dict.studio.step2.qcWarn
+                            : dict.studio.step2.qcPass;
+                      return (
+                        <span className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${badgeCls}`}>
+                          {badgeTxt}
+                        </span>
+                      );
+                    })()}
+                    <ChevronDown
+                      className={`h-3.5 w-3.5 text-[var(--text-muted)] transition-transform duration-150 ${
+                        qcOpen ? "rotate-180" : ""
+                      }`}
+                    />
+                  </div>
+                </button>
+
+                <AnimatePresence initial={false}>
+                  {qcOpen && (
+                    <motion.div
+                      initial={{ opacity: 0, height: 0 }}
+                      animate={{ opacity: 1, height: "auto" }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.16 }}
+                      className="overflow-hidden border-t border-[var(--border-subtle)]"
+                    >
+                      <div className="space-y-2.5 p-3.5">
+                        {/* Instant Timeline Lint Summary */}
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between text-[11px] font-semibold text-[var(--text-secondary)]">
+                            <span>{dict.studio.step2.qcLintTitle}</span>
+                            <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                              {timelineLint?.issues.length ?? 0}
+                            </span>
+                          </div>
+                          {!timelineLint || timelineLint.issues.length === 0 ? (
+                            <p className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                              {dict.studio.step2.qcLintPass}
+                            </p>
+                          ) : (
+                            <div className="space-y-1">
+                              {timelineLint.issues.map((issue) => (
+                                <button
+                                  key={issue.id}
+                                  type="button"
+                                  onClick={() => handleJumpToTime(issue.atSec)}
+                                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-left text-[10.5px] transition-colors hover:border-[var(--accent)]"
+                                >
+                                  <span className="truncate text-[var(--text-primary)]">
+                                    {language === "tr" ? issue.labelTr : issue.labelEn}
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                                    {formatTimecode(issue.atSec)}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* 1-Click Run Media QC Button */}
+                        <button
+                          type="button"
+                          disabled={!activeMedia || qcBusyMediaId === activeMedia.id}
+                          onClick={() => activeMedia && void handleRunMediaQc(activeMedia.id, true)}
+                          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                        >
+                          {qcBusyMediaId === activeMedia?.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <ShieldCheck className="h-3.5 w-3.5" />
+                          )}
+                          {qcBusyMediaId === activeMedia?.id
+                            ? dict.studio.step2.qcRunning
+                            : dict.studio.step2.qcRunBtn}
+                        </button>
+
+                        {/* Media QC Report */}
+                        {!activeQcReport ? (
+                          <p className="text-center text-[10.5px] text-[var(--text-muted)]">
+                            {dict.studio.step2.qcNotRun}
+                          </p>
+                        ) : (
+                          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                            <div className="flex flex-wrap gap-1 font-mono text-[10px] tabular-nums">
+                              {activeQcReport.width > 0 && activeQcReport.height > 0 && (
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                                  {activeQcReport.width}×{activeQcReport.height}
+                                </span>
+                              )}
+                              {activeQcReport.fps !== null && (
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                                  {activeQcReport.fps} fps
+                                </span>
+                              )}
+                              {activeQcReport.sampleRate !== null && (
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                                  {Math.round(activeQcReport.sampleRate / 1000)} kHz
+                                </span>
+                              )}
+                              {activeQcReport.lufs !== null && (
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                                  {activeQcReport.lufs.toFixed(1)} LUFS
+                                </span>
+                              )}
+                              {activeQcReport.peakDbfs !== null && (
+                                <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                                  {activeQcReport.peakDbfs.toFixed(1)} dBFS
+                                </span>
+                              )}
+                            </div>
+
+                            {activeQcReport.issues.length === 0 ? (
+                              <p className="rounded-lg border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[11px] text-emerald-600 dark:text-emerald-400">
+                                {dict.studio.step2.qcNoIssues}
+                              </p>
+                            ) : (
+                              <div className="max-h-[140px] space-y-1 overflow-y-auto pr-0.5">
+                                {activeQcReport.issues.map((issue) => (
+                                  <button
+                                    key={issue.id}
+                                    type="button"
+                                    onClick={() => handleJumpToTime(issue.atSec)}
+                                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-left text-[10.5px] transition-colors hover:border-[var(--accent)]"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                          issue.severity === "error"
+                                            ? "bg-red-500"
+                                            : issue.severity === "warn"
+                                              ? "bg-amber-500"
+                                              : "bg-sky-500"
+                                        }`}
+                                      />
+                                      <span className="truncate text-[var(--text-primary)]">
+                                        {language === "tr" ? issue.labelTr : issue.labelEn}
+                                      </span>
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                                      {formatTimecode(issue.atSec)}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
             </aside>
 
             {/* BOTTOM FLOATING TIMELINE ISLAND (VIDEO 1 Filmstrip + AUDIO 1 Waveform + Crimson Playhead) */}
@@ -1901,30 +2578,19 @@ export function StudioView({
                         const fullIdx = segmentsDraft.findIndex((s) => s.id === seg.id);
                         const active = selectedSegmentId === seg.id;
                         const segMedia = project.media.find((m) => m.id === seg.mediaId);
-                        const thumbUrl = segMedia?.hasThumbnail
-                          ? getMediaThumbUrl(project.id, segMedia.id)
-                          : "";
+                        const segThumbUrl = !thumbFallbackIds[seg.id]
+                          ? getSegmentThumbUrl(project.id, seg.id, seg.assetPath ? "asset" : Math.round(seg.startSec * 10))
+                          : segMedia?.hasThumbnail
+                            ? getMediaThumbUrl(project.id, segMedia.id)
+                            : "";
                         const isHighHook = seg.hookScore >= 90;
+                        const segDurationSec = Math.max(0, Math.round(seg.endSec - seg.startSec));
 
                         return (
                           <div
                             key={seg.id}
-                            onClick={() => {
-                              setSelectedSegmentId(seg.id);
-                              setSelectedMediaId(seg.mediaId);
-                              setFrameRatio(seg.aspectRatio === "9:16" ? "9:16" : "16:9");
-                              handleSeek(seg.startSec);
-                            }}
-                            style={
-                              thumbUrl
-                                ? {
-                                    backgroundImage: `linear-gradient(to bottom, rgba(10,11,16,0.55), rgba(10,11,16,0.82)), url(${thumbUrl})`,
-                                    backgroundSize: "auto 100%",
-                                    backgroundRepeat: "repeat-x"
-                                  }
-                                : undefined
-                            }
-                            className={`poster-fallback relative flex w-[224px] shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-lg border p-2 transition-all ${
+                            onClick={() => handleSelectSegment(seg)}
+                            className={`poster-fallback relative flex w-[236px] shrink-0 cursor-pointer flex-col justify-between overflow-hidden rounded-lg border p-2 transition-all ${
                               active
                                 ? "border-[var(--accent)] shadow-[0_0_0_1px_var(--accent),0_0_18px_-6px_rgba(244,63,94,0.65)]"
                                 : seg.included
@@ -1932,10 +2598,32 @@ export function StudioView({
                                   : "border-white/10 opacity-45"
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="truncate text-[11px] font-semibold text-white drop-shadow">
-                                {seg.label}
-                              </span>
+                            {segThumbUrl && (
+                              <img
+                                src={segThumbUrl}
+                                alt=""
+                                loading="lazy"
+                                onError={() =>
+                                  setThumbFallbackIds((prev) =>
+                                    prev[seg.id] ? prev : { ...prev, [seg.id]: true }
+                                  )
+                                }
+                                className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-55"
+                              />
+                            )}
+                            <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/55 via-black/35 to-black/80" />
+
+                            <div className="relative z-10 flex items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 items-center gap-1">
+                                <span className="truncate text-[11px] font-semibold text-white drop-shadow">
+                                  {seg.label}
+                                </span>
+                                {seg.assetPath && (
+                                  <span className="shrink-0 rounded bg-emerald-500/85 px-1 py-0 text-[8.5px] font-bold text-black">
+                                    {dict.studio.step2.assetBadge}
+                                  </span>
+                                )}
+                              </div>
                               <span
                                 className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[9.5px] font-bold tabular-nums shadow ${
                                   isHighHook
@@ -1948,33 +2636,16 @@ export function StudioView({
                             </div>
 
                             <div
-                              className="flex items-center justify-between gap-1"
+                              className="relative z-10 flex items-center justify-between gap-1"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <div className="flex items-center gap-1 font-mono text-[10px] tabular-nums">
-                                <input
-                                  type="number"
-                                  step={0.5}
-                                  min={0}
-                                  value={seg.startSec}
-                                  onChange={(e) =>
-                                    updateSegment(seg.id, { startSec: Math.max(0, Number(e.target.value)) })
-                                  }
-                                  className="w-12 rounded border border-white/15 bg-black/65 px-1 py-0.5 text-[10px] text-white backdrop-blur-sm"
-                                  title={dict.studio.step2.start}
-                                />
-                                <span className="text-white/50">–</span>
-                                <input
-                                  type="number"
-                                  step={0.5}
-                                  min={0.5}
-                                  value={seg.endSec}
-                                  onChange={(e) =>
-                                    updateSegment(seg.id, { endSec: Math.max(seg.startSec + 0.5, Number(e.target.value)) })
-                                  }
-                                  className="w-12 rounded border border-white/15 bg-black/65 px-1 py-0.5 text-[10px] text-white backdrop-blur-sm"
-                                  title={dict.studio.step2.end}
-                                />
+                              <div className="flex items-center gap-1.5 font-mono text-[10px] tabular-nums text-white/95">
+                                <span className="rounded bg-black/55 px-1.5 py-0.5 backdrop-blur-sm">
+                                  {formatTimecode(seg.startSec)} – {formatTimecode(seg.endSec)}
+                                </span>
+                                <span className="rounded bg-white/15 px-1 py-0.5 text-[9px] text-white/85">
+                                  {segDurationSec}s
+                                </span>
                               </div>
 
                               <div className="flex items-center gap-0.5 rounded bg-black/55 p-0.5 backdrop-blur-sm">
@@ -2027,7 +2698,9 @@ export function StudioView({
                     AUDIO 1
                   </div>
                   <div
-                    className="timeline-wave relative flex-1 cursor-pointer overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85"
+                    className={`${
+                      activeAnalysis?.waveform?.length && !activeSegment?.assetPath ? "" : "timeline-wave"
+                    } relative flex-1 cursor-pointer overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85`}
                     onClick={(e) => {
                       if (duration <= 0) return;
                       const rect = e.currentTarget.getBoundingClientRect();
@@ -2035,6 +2708,25 @@ export function StudioView({
                       handleSeek(pct * duration);
                     }}
                   >
+                    {activeAnalysis?.waveform?.length && !activeSegment?.assetPath && (
+                      <div className="pointer-events-none flex h-full w-full items-center gap-[1px] px-1">
+                        {activeAnalysis.waveform.map((val, i) => {
+                          const h = Math.max(8, Math.min(100, val));
+                          const isPeak = val >= 75;
+                          return (
+                            <span
+                              key={i}
+                              className={`flex-1 rounded-[1px] ${
+                                isPeak
+                                  ? "bg-[var(--accent)]"
+                                  : "bg-[var(--text-muted)]/45"
+                              }`}
+                              style={{ height: `${h}%` }}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
                     <div
                       className="pointer-events-none absolute bottom-0 top-0 w-[2px] bg-[var(--accent)] shadow-[0_0_10px_2px_rgba(244,63,94,0.65)]"
                       style={{ left: `${playheadPct}%` }}

@@ -16,6 +16,7 @@ import type {
   ExportItem,
   ImportMode,
   JobItem,
+  MediaAnalysisResult,
   MediaItem,
   MediaRole,
   PaceMode,
@@ -24,6 +25,7 @@ import type {
   ProjectDetail,
   ProjectFormat,
   ProjectSummary,
+  QualityReport,
   QueueLimits,
   QueueReason,
   QueueState,
@@ -31,6 +33,7 @@ import type {
   RevisionPreset,
   RevisionTargetType,
   ThumbnailOption,
+  TimelineLintResult,
   TimelineSegment,
   UpdateProgressPayload,
   V2Blueprint,
@@ -121,6 +124,19 @@ export function getMediaThumbUrl(projectId: string, mediaId: string): string {
   if (!runtimeConfig) return "";
   const encodedToken = encodeURIComponent(runtimeConfig.token);
   return `${runtimeConfig.origin}/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/thumb?token=${encodedToken}`;
+}
+
+export function getSegmentStreamUrl(projectId: string, segmentId: string): string {
+  if (!runtimeConfig) return "";
+  const encodedToken = encodeURIComponent(runtimeConfig.token);
+  return `${runtimeConfig.origin}/api/v2/projects/${encodeURIComponent(projectId)}/segments/${encodeURIComponent(segmentId)}/stream?token=${encodedToken}`;
+}
+
+export function getSegmentThumbUrl(projectId: string, segmentId: string, cacheKey?: string | number): string {
+  if (!runtimeConfig) return "";
+  const encodedToken = encodeURIComponent(runtimeConfig.token);
+  const suffix = cacheKey !== undefined ? `&v=${encodeURIComponent(String(cacheKey))}` : "";
+  return `${runtimeConfig.origin}/api/v2/projects/${encodeURIComponent(projectId)}/segments/${encodeURIComponent(segmentId)}/thumb?token=${encodedToken}${suffix}`;
 }
 
 /* ── Window & Native Dialog Bridges ── */
@@ -338,11 +354,12 @@ function normalizeMedia(
 }
 
 function normalizeSegment(
-  raw: TimelineSegment & { parent_media_id?: string | null }
+  raw: TimelineSegment & { parent_media_id?: string | null; asset_path?: string | null }
 ): TimelineSegment {
   return {
     ...raw,
-    parentMediaId: raw.parentMediaId ?? raw.parent_media_id ?? null
+    parentMediaId: raw.parentMediaId ?? raw.parent_media_id ?? null,
+    assetPath: raw.assetPath ?? raw.asset_path ?? null
   };
 }
 
@@ -683,7 +700,9 @@ export async function updateProject(
       aspectRatio: s.aspectRatio,
       hookScore: s.hookScore,
       included: s.included,
-      orderIndex: s.orderIndex
+      orderIndex: s.orderIndex,
+      ...(s.parentMediaId !== undefined ? { parentMediaId: s.parentMediaId } : {}),
+      ...(s.assetPath !== undefined ? { assetPath: s.assetPath } : {})
     }));
   }
   const res = await apiRequest<ProjectDetail>(`/api/v2/projects/${encodeURIComponent(projectId)}`, {
@@ -872,11 +891,20 @@ export async function createRevision(
     timestampSec?: number | null;
   }
 ): Promise<{ job: JobItem }> {
+  const payload: Record<string, unknown> = {
+    targetType: body.targetType,
+    targetId: body.targetId
+  };
+  if (body.instruction !== undefined) payload.instruction = body.instruction;
+  if (body.preset) payload.preset = body.preset;
+  if (body.timestampSec !== undefined && body.timestampSec !== null) {
+    payload.timestampSec = body.timestampSec;
+  }
   const res = await apiRequest<RawJob | { job: RawJob }>(
     `/api/v2/projects/${encodeURIComponent(projectId)}/revisions`,
     {
       method: "POST",
-      body: JSON.stringify(body)
+      body: JSON.stringify(payload)
     }
   );
   const job = "job" in res ? res.job : res;
@@ -1178,6 +1206,60 @@ export async function generateBlueprintWithAi(
   );
   const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
   return normalizeBlueprint(item);
+}
+
+export async function getMediaAnalysis(
+  projectId: string,
+  mediaId: string
+): Promise<{ analysis: MediaAnalysisResult | null }> {
+  return apiRequest<{ analysis: MediaAnalysisResult | null }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/analysis`
+  );
+}
+
+export async function analyzeMedia(
+  projectId: string,
+  mediaId: string,
+  force?: boolean
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/analyze`,
+    {
+      method: "POST",
+      body: JSON.stringify(force ? { force: true } : {})
+    }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
+}
+
+export async function getTimelineLint(projectId: string): Promise<TimelineLintResult> {
+  return apiRequest<TimelineLintResult>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/qc/lint`
+  );
+}
+
+export async function getMediaQc(
+  projectId: string,
+  mediaId: string
+): Promise<{ report: QualityReport | null }> {
+  return apiRequest<{ report: QualityReport | null }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/qc`
+  );
+}
+
+export async function runMediaQc(
+  projectId: string,
+  mediaId: string,
+  force?: boolean
+): Promise<QualityReport> {
+  return apiRequest<QualityReport>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/media/${encodeURIComponent(mediaId)}/qc`,
+    {
+      method: "POST",
+      body: JSON.stringify(force ? { force: true } : {})
+    }
+  );
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

@@ -441,7 +441,7 @@ export interface V2Export {
   createdAt: string;
 }
 
-export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "channel_sync" | "probe" | "revise" | "package_ai" | "tool_install";
+export type JobKind = "ai_generate" | "render" | "publish" | "channel_check" | "channel_sync" | "probe" | "revise" | "package_ai" | "tool_install" | "analyze" | "qc";
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 export type ResourceClass = "heavy" | "light";
 export type QueueReason = "project_conflict" | "resource_limit" | null;
@@ -505,6 +505,7 @@ export interface V2Revision {
   targetId: string;
   versionNumber: number;
   label: string;
+  segmentLabel?: string | null;
   instruction: string;
   preset: RevisionPreset | null;
   timestampSec: number | null;
@@ -520,8 +521,16 @@ export const createRevisionSchema = z.object({
   targetType: revisionTargetTypeSchema,
   targetId: z.string().trim().min(1).max(120),
   instruction: z.string().trim().max(1000).optional(),
-  preset: revisionPresetSchema.optional(),
+  preset: revisionPresetSchema.nullable().optional(),
   timestampSec: z.number().finite().min(0).nullable().optional()
+}).strict();
+
+export const analyzeMediaRequestSchema = z.object({
+  force: z.boolean().optional()
+}).strict();
+
+export const qcMediaRequestSchema = z.object({
+  force: z.boolean().optional()
 }).strict();
 
 export interface V2ProjectDetail {

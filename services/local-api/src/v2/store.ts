@@ -265,6 +265,7 @@ export class V2Store {
         target_id TEXT NOT NULL,
         version_number INTEGER NOT NULL,
         label TEXT NOT NULL,
+        segment_label TEXT,
         instruction TEXT NOT NULL,
         preset TEXT,
         timestamp_sec REAL,
@@ -338,6 +339,7 @@ export class V2Store {
     this.ensureColumn("v2_media", "blueprint_id", "TEXT");
     this.ensureColumn("v2_segments", "parent_media_id", "TEXT");
     this.ensureColumn("v2_segments", "asset_path", "TEXT");
+    this.ensureColumn("v2_revisions", "segment_label", "TEXT");
 
     const jobCols = this.tableColumns("v2_jobs");
     const projectIdCol = jobCols.find(c => c.name === "project_id");
@@ -1097,7 +1099,11 @@ export class V2Store {
   // ---- Segments ----
   listSegments(projectId: string): V2Segment[] {
     const rows = this.db.prepare("SELECT * FROM v2_segments WHERE project_id = ? ORDER BY order_index ASC, start_sec ASC").all(projectId) as Row[];
-    return rows.map(r => ({
+    return rows.map(r => this.segmentFromRow(r));
+  }
+
+  private segmentFromRow(r: Row): V2Segment {
+    return {
       id: String(r.id),
       projectId: String(r.project_id),
       mediaId: String(r.media_id),
@@ -1110,7 +1116,34 @@ export class V2Store {
       hookScore: Number(r.hook_score),
       included: Boolean(r.included),
       orderIndex: Number(r.order_index)
-    }));
+    };
+  }
+
+  getSegment(projectId: string, segmentId: string): V2Segment | null {
+    const r = this.db.prepare("SELECT * FROM v2_segments WHERE project_id = ? AND id = ?").get(projectId, segmentId) as Row | undefined;
+    return r ? this.segmentFromRow(r) : null;
+  }
+
+  updateSegment(
+    projectId: string,
+    segmentId: string,
+    patch: Partial<Pick<V2Segment, "label" | "startSec" | "endSec" | "aspectRatio" | "hookScore" | "included">>
+  ): V2Segment | null {
+    const existing = this.getSegment(projectId, segmentId);
+    if (!existing) return null;
+    const label = patch.label !== undefined ? patch.label : existing.label;
+    const startSec = patch.startSec !== undefined ? patch.startSec : existing.startSec;
+    const endSec = patch.endSec !== undefined ? patch.endSec : existing.endSec;
+    const aspectRatio = patch.aspectRatio !== undefined ? patch.aspectRatio : existing.aspectRatio;
+    const hookScore = patch.hookScore !== undefined ? patch.hookScore : existing.hookScore;
+    const included = patch.included !== undefined ? patch.included : existing.included;
+    this.db.prepare(`
+      UPDATE v2_segments
+      SET label = ?, start_sec = ?, end_sec = ?, aspect_ratio = ?, hook_score = ?, included = ?
+      WHERE project_id = ? AND id = ?
+    `).run(label, startSec, endSec, aspectRatio, hookScore, included ? 1 : 0, projectId, segmentId);
+    this.touchProject(projectId);
+    return this.getSegment(projectId, segmentId);
   }
 
   replaceSegments(projectId: string, segments: Array<{
@@ -1152,6 +1185,7 @@ export class V2Store {
       targetId: String(r.target_id),
       versionNumber: Number(r.version_number),
       label: String(r.label),
+      segmentLabel: r.segment_label ? String(r.segment_label) : null,
       instruction: String(r.instruction),
       preset: r.preset ? (String(r.preset) as RevisionPreset) : null,
       timestampSec: r.timestamp_sec !== null ? Number(r.timestamp_sec) : null,
@@ -1190,19 +1224,23 @@ export class V2Store {
   }
 
   private syncSegmentFromRevision(projectId: string, rev: V2Revision): void {
-    if (rev.targetType !== "short") return;
+    const seg = this.getSegment(projectId, rev.targetId);
+    if (!seg) return;
+    const nextLabel = rev.segmentLabel && rev.segmentLabel.trim().length > 0
+      ? rev.segmentLabel.trim()
+      : seg.label;
     if (rev.startSec !== null && rev.endSec !== null && rev.endSec > rev.startSec) {
       this.db.prepare(`
         UPDATE v2_segments
-        SET start_sec = ?, end_sec = ?, aspect_ratio = ?, hook_score = ?
+        SET label = ?, start_sec = ?, end_sec = ?, aspect_ratio = ?, hook_score = ?
         WHERE project_id = ? AND id = ?
-      `).run(rev.startSec, rev.endSec, rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
+      `).run(nextLabel, rev.startSec, rev.endSec, rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
     } else {
       this.db.prepare(`
         UPDATE v2_segments
-        SET aspect_ratio = ?, hook_score = ?
+        SET label = ?, aspect_ratio = ?, hook_score = ?
         WHERE project_id = ? AND id = ?
-      `).run(rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
+      `).run(nextLabel, rev.aspectRatio, rev.hookScore, projectId, rev.targetId);
     }
   }
 
@@ -1214,18 +1252,19 @@ export class V2Store {
         WHERE project_id = ? AND target_type = ? AND target_id = ?
       `).run(input.projectId, input.targetType, input.targetId);
     }
+    const segmentLabel = input.segmentLabel ?? null;
     this.db.prepare(`
       INSERT INTO v2_revisions (
-        id, project_id, target_type, target_id, version_number, label, instruction, preset,
+        id, project_id, target_type, target_id, version_number, label, segment_label, instruction, preset,
         timestamp_sec, start_sec, end_sec, aspect_ratio, hook_score, is_active, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.targetType, input.targetId, input.versionNumber,
-      input.label, input.instruction, input.preset, input.timestampSec,
+      input.label, segmentLabel, input.instruction, input.preset, input.timestampSec,
       input.startSec, input.endSec, input.aspectRatio, Math.round(input.hookScore),
       input.isActive ? 1 : 0, createdAt
     );
-    const created: V2Revision = { ...input, hookScore: Math.round(input.hookScore), createdAt };
+    const created: V2Revision = { ...input, segmentLabel, hookScore: Math.round(input.hookScore), createdAt };
     if (created.isActive) {
       this.syncSegmentFromRevision(created.projectId, created);
     }
@@ -1363,7 +1402,7 @@ export class V2Store {
     const id = randomUUID();
     const ts = now();
     const resourceClass: ResourceClass = input.resourceClass
-      ?? (input.kind === "ai_generate" || input.kind === "render" || input.kind === "revise" ? "heavy" : "light");
+      ?? (input.kind === "ai_generate" || input.kind === "render" || input.kind === "revise" || input.kind === "analyze" ? "heavy" : "light");
     this.db.prepare(`
       INSERT INTO v2_jobs (
         id, project_id, project_title, channel_id, kind, resource_class, conflict_key, queue_reason,

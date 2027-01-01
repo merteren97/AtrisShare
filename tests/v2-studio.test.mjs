@@ -15,6 +15,7 @@ import { extractJsonObject } from "../dist/services/local-api/src/v2/ai-cli.js";
 import { resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
 
 process.env.ATRIS_V2_DISABLE_CLI = "1";
+process.env.ATRIS_V2_DISABLE_WHISPER = "1";
 
 function createMemoryVault() {
   const map = new Map();
@@ -2019,5 +2020,297 @@ describe("AtrisShare v2 backend API", () => {
     const introBlock = bp.structure.find(b => b.type === "intro");
     assert.ok(introBlock, "expected an intro block in blueprint structure");
     assert.equal(introBlock.assetPath, introPath);
+  });
+
+  it("allows POST /revisions with preset: null on 16:9 video segment, updates segment, and restores v1 on activate", async () => {
+    const { dir, origin, token } = await boot();
+
+    const createRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Revize 16:9",
+      format: "long"
+    });
+    assert.equal(createRes.status, 201);
+    const project = await createRes.json();
+
+    const srcFile = join(dir, "long-source.mp4");
+    await writeFile(srcFile, Buffer.alloc(2048, 1));
+    const importRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [srcFile],
+      mode: "copy"
+    });
+    assert.equal(importRes.status, 201);
+    const media = (await importRes.json()).media[0];
+
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [
+        {
+          id: "seg-long-1",
+          mediaId: media.id,
+          label: "Bölüm 1",
+          startSec: 10,
+          endSec: 40,
+          aspectRatio: "16:9",
+          hookScore: 80,
+          included: true,
+          orderIndex: 0
+        }
+      ]
+    });
+    assert.equal(patchRes.status, 200);
+
+    // Send preset: null explicitly (must NOT fail with invalid_input!)
+    const revRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/revisions`, {
+      targetType: "video",
+      targetId: "seg-long-1",
+      instruction: "Daha hızlı ve kısa kes",
+      preset: null,
+      timestampSec: 12
+    });
+    assert.equal(revRes.status, 202);
+    const { job } = await revRes.json();
+
+    let doneJob = null;
+    for (let i = 0; i < 80; i++) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === job.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneJob = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(doneJob?.status, "completed", `revision job failed: ${doneJob?.error ?? "timeout"}`);
+
+    const afterRev = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    const segAfter = afterRev.segments.find(s => s.id === "seg-long-1");
+    assert.ok(segAfter);
+    // "daha hızlı/kısa" trims endSec from 40 downward
+    assert.ok(segAfter.endSec < 40, `expected endSec < 40 after trim revision, got ${segAfter.endSec}`);
+
+    const v1 = afterRev.revisions.find(r => r.targetId === "seg-long-1" && r.versionNumber === 1);
+    assert.ok(v1, "expected v1 baseline revision");
+    const activateRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/revisions/${v1.id}/activate`);
+    assert.equal(activateRes.status, 200);
+    const restored = await activateRes.json();
+    const segRestored = restored.segments.find(s => s.id === "seg-long-1");
+    assert.equal(segRestored.startSec, 10);
+    assert.equal(segRestored.endSec, 40);
+  });
+
+  it("streams external segment assetPath via GET /segments/:segId/stream", async () => {
+    const { dir, origin, token } = await boot();
+
+    const createRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Asset Stream Test",
+      format: "long"
+    });
+    const project = await createRes.json();
+
+    const mainFile = join(dir, "main.mp4");
+    const introAsset = join(dir, "external-intro.mp4");
+    const introBytes = Buffer.from("EXTERNAL_INTRO_ASSET_STREAM_PAYLOAD_987654321");
+    await writeFile(mainFile, Buffer.from("MAIN_MEDIA_BYTES"));
+    await writeFile(introAsset, introBytes);
+
+    const media = (await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [mainFile],
+      mode: "copy"
+    })).json()).media[0];
+
+    await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [
+        {
+          id: "seg-ext-intro",
+          mediaId: media.id,
+          assetPath: introAsset,
+          label: "Intro",
+          startSec: 0,
+          endSec: 5,
+          aspectRatio: "16:9",
+          hookScore: 88,
+          included: true,
+          orderIndex: 0
+        }
+      ]
+    });
+
+    const streamRes = await fetch(
+      `${origin}/api/v2/projects/${project.id}/segments/seg-ext-intro/stream`,
+      { headers: { Authorization: `Bearer ${token}`, Range: "bytes=0-14" } }
+    );
+    assert.equal(streamRes.status, 206);
+    const chunk = Buffer.from(await streamRes.arrayBuffer());
+    assert.deepEqual(chunk, introBytes.subarray(0, 15));
+  });
+
+  it("supports /qc/lint, /media/:mediaId/qc, and /media/:mediaId/analysis routes", async () => {
+    const { dir, origin, token } = await boot();
+
+    const createRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "QC & Analysis Wiring",
+      format: "long"
+    });
+    const project = await createRes.json();
+
+    const srcFile = join(dir, "qc-sample.mp4");
+    const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0;
+    if (hasFfmpeg) {
+      const gen = spawnSync("ffmpeg", [
+        "-y", "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=2:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-ar", "48000", srcFile
+      ], { windowsHide: true });
+      assert.equal(gen.status, 0);
+    } else {
+      await writeFile(srcFile, Buffer.from("DUMMY_MEDIA_DATA_FOR_WIRING"));
+    }
+
+    const media = (await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [srcFile],
+      mode: "copy"
+    })).json()).media[0];
+
+    await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [
+        {
+          id: "seg-qc-1",
+          mediaId: media.id,
+          label: "Intro",
+          startSec: 0,
+          endSec: 1.5,
+          aspectRatio: "16:9",
+          hookScore: 85,
+          included: true,
+          orderIndex: 0
+        }
+      ]
+    });
+
+    // 1. Timeline lint
+    const lintRes = await request(origin, token, "GET", `/api/v2/projects/${project.id}/qc/lint`);
+    assert.equal(lintRes.status, 200);
+    const lint = await lintRes.json();
+    assert.ok(["pass", "warn", "fail"].includes(lint.status));
+    assert.ok(Array.isArray(lint.issues));
+
+    // 2. Analysis GET (initially null)
+    const getAnalysisBefore = await request(origin, token, "GET", `/api/v2/projects/${project.id}/media/${media.id}/analysis`);
+    assert.equal(getAnalysisBefore.status, 200);
+    assert.equal((await getAnalysisBefore.json()).analysis, null);
+
+    // 3. Analysis POST + wait when ffmpeg is available
+    if (hasFfmpeg) {
+      const analyzeRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/${media.id}/analyze`, { force: true });
+      assert.equal(analyzeRes.status, 202);
+      const { job } = await analyzeRes.json();
+      assert.equal(job.kind, "analyze");
+
+      let doneAnalyze = null;
+      for (let i = 0; i < 120; i++) {
+        const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`)).json();
+        const found = jobs.find(j => j.id === job.id);
+        if (found && (found.status === "completed" || found.status === "failed")) {
+          doneAnalyze = found;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      assert.equal(doneAnalyze?.status, "completed", `analyze failed: ${doneAnalyze?.error ?? "timeout"}`);
+
+      const getAnalysisAfter = await request(origin, token, "GET", `/api/v2/projects/${project.id}/media/${media.id}/analysis`);
+      assert.equal(getAnalysisAfter.status, 200);
+      const analysisData = await getAnalysisAfter.json();
+      assert.ok(analysisData.analysis);
+      assert.equal(analysisData.analysis.schemaVersion, 1);
+
+      // 4. QC POST + GET cached
+      const qcRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/${media.id}/qc`, { force: true });
+      assert.equal(qcRes.status, 200);
+      const report = await qcRes.json();
+      assert.ok(["pass", "warn", "fail"].includes(report.status));
+      assert.equal(report.mediaId, media.id);
+
+      const qcGetRes = await request(origin, token, "GET", `/api/v2/projects/${project.id}/media/${media.id}/qc`);
+      assert.equal(qcGetRes.status, 200);
+      const cached = (await qcGetRes.json()).report;
+      assert.ok(cached);
+      assert.equal(cached.mediaId, media.id);
+    }
+  });
+
+  it("preserves Blueprint block order (cold_open BEFORE intro with assetPath)", async () => {
+    const { dir, origin, token } = await boot();
+
+    const chRes = await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Blueprint Order Channel",
+      handle: "@bporder"
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const introFile = join(dir, "channel-intro.mp4");
+    const mainFile = join(dir, "main-recording.mp4");
+    await writeFile(introFile, Buffer.from("INTRO_BYTES_ORDER_TEST"));
+    await writeFile(mainFile, Buffer.from("MAIN_BYTES_ORDER_TEST"));
+
+    const bpRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${channel.id}/blueprints`, {
+      name: "Cold Open Then Intro",
+      kind: "video",
+      targetDurationSec: 60,
+      splitMode: "chapters",
+      structure: [
+        { id: "b1", type: "cold_open", label: "Ön İzleme Komik An", durationSec: 12, notes: "En komik kesit" },
+        { id: "b2", type: "intro", label: "Kanal İntrosu", durationSec: 6, notes: "İntro video", assetPath: introFile },
+        { id: "b3", type: "chapter", label: "Bölüm 1", durationSec: 42, notes: "Ana bölüm" }
+      ],
+      rulesText: "Önce cold_open sonra intro.",
+      audioSfxNotes: "",
+      isDefault: true
+    });
+    assert.equal(bpRes.status, 201);
+    const bp = await bpRes.json();
+
+    const projRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Order Test Project",
+      format: "long",
+      channelId: channel.id
+    });
+    const proj = await projRes.json();
+
+    await request(origin, token, "POST", `/api/v2/projects/${proj.id}/media/import-paths`, {
+      paths: [mainFile],
+      mode: "copy"
+    });
+
+    const aiRes = await request(origin, token, "POST", `/api/v2/projects/${proj.id}/ai/generate`, {
+      format: "long",
+      targetClips: 3,
+      pacing: "balanced",
+      blueprintId: bp.id,
+      autoRender: false
+    });
+    assert.equal(aiRes.status, 202);
+    const aiJob = await aiRes.json();
+
+    let doneAi = null;
+    for (let i = 0; i < 80; i++) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === aiJob.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneAi = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 50));
+    }
+    assert.equal(doneAi?.status, "completed", `ai_generate failed: ${doneAi?.error ?? "timeout"}`);
+
+    const finalProj = await (await request(origin, token, "GET", `/api/v2/projects/${proj.id}`)).json();
+    assert.equal(finalProj.segments.length, 3);
+    assert.equal(finalProj.segments[0].label, "Ön İzleme Komik An");
+    assert.equal(finalProj.segments[0].assetPath, null);
+    assert.equal(finalProj.segments[1].label, "Kanal İntrosu");
+    assert.equal(finalProj.segments[1].assetPath, introFile);
+    assert.equal(finalProj.segments[2].label, "Bölüm 1");
   });
 });

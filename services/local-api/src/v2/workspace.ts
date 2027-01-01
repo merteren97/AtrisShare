@@ -8,7 +8,7 @@ import { basename, delimiter, extname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { V2Store } from "./store.js";
-import type { ImportMode, MediaToolSource, MediaToolsStatus, ThumbnailOption, V2Media, V2ProjectDetail } from "./types.js";
+import type { ImportMode, MediaToolSource, MediaToolsStatus, ThumbnailOption, V2Media, V2ProjectDetail, V2Segment } from "./types.js";
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_CUSTOM_THUMB_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -221,6 +221,10 @@ export class WorkspaceManager {
     return this.ffprobePath || "ffprobe";
   }
 
+  getWhisperBin(): string | null {
+    return resolveMediaToolBinary("whisper", this.store.getDataDirectory()).path;
+  }
+
   getProjectDirs(projectId: string): ProjectDirs {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(projectId)) {
       throw new WorkspaceError(400, "invalid_project_id");
@@ -240,6 +244,16 @@ export class WorkspaceManager {
       throw new WorkspaceError(400, "invalid_media_id");
     }
     return join(this.getProjectDirs(projectId).thumbs, `${mediaId}.jpg`);
+  }
+
+  getSegmentThumbPath(projectId: string, segmentId: string, seekSec?: number): string {
+    if (!/^[A-Za-z0-9_-]{1,100}$/.test(segmentId)) {
+      throw new WorkspaceError(400, "invalid_segment_id");
+    }
+    const suffix = seekSec !== undefined && Number.isFinite(seekSec)
+      ? `-${Math.round(Math.max(0, seekSec) * 10)}`
+      : "";
+    return join(this.getProjectDirs(projectId).thumbs, `seg-${segmentId}${suffix}.jpg`);
   }
 
   private runFfmpegThumbnail(inputPath: string, outputPath: string, seekSec: number): Promise<boolean> {
@@ -290,6 +304,30 @@ export class WorkspaceManager {
 
     const okAtStart = await this.runFfmpegThumbnail(sourceFilePath, thumbPath, 0);
     if (okAtStart) return thumbPath;
+
+    await this.removeMediaFile(thumbPath);
+    return null;
+  }
+
+  async extractSegmentThumbnail(
+    projectId: string,
+    segmentId: string,
+    sourceFilePath: string,
+    seekSec: number
+  ): Promise<string | null> {
+    const dirs = this.getProjectDirs(projectId);
+    await mkdir(dirs.thumbs, { recursive: true });
+    const safeSeek = Math.max(0, Number.isFinite(seekSec) ? seekSec : 0);
+    const thumbPath = this.getSegmentThumbPath(projectId, segmentId, safeSeek);
+    if (existsSync(thumbPath) && statSync(thumbPath).size > 0) return thumbPath;
+
+    const okAtSeek = await this.runFfmpegThumbnail(sourceFilePath, thumbPath, safeSeek);
+    if (okAtSeek) return thumbPath;
+
+    if (safeSeek > 0) {
+      const okAtStart = await this.runFfmpegThumbnail(sourceFilePath, thumbPath, 0);
+      if (okAtStart) return thumbPath;
+    }
 
     await this.removeMediaFile(thumbPath);
     return null;
@@ -690,4 +728,19 @@ export function streamMediaRange(req: IncomingMessage, res: ServerResponse, file
     "Cache-Control": "no-store"
   });
   createReadStream(filePath, { start, end }).pipe(res);
+}
+
+export function resolveSegmentSourcePath(
+  project: Pick<V2ProjectDetail, "media">,
+  segment: Pick<V2Segment, "mediaId" | "assetPath">
+): string | null {
+  const rawAsset = typeof segment.assetPath === "string" ? segment.assetPath.trim() : "";
+  if (rawAsset && existsSync(rawAsset)) {
+    return rawAsset;
+  }
+  const media = project.media.find(m => m.id === segment.mediaId);
+  if (media && existsSync(media.filePath)) {
+    return media.filePath;
+  }
+  return null;
 }

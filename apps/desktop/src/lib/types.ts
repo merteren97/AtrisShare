@@ -178,6 +178,74 @@ export interface TimelineSegment {
   included: boolean;
   orderIndex: number;
   parentMediaId?: string | null;
+  assetPath?: string | null;
+}
+
+export type MomentKind = "comedy" | "action" | "reaction" | "story";
+
+export interface MediaMomentCandidate {
+  id: string;
+  startSec: number;
+  endSec: number;
+  peakSec: number;
+  kind: MomentKind;
+  score: number;
+  scores: { comedy: number; action: number; reaction: number; story: number };
+  lowMotion: boolean;
+  transcript: string;
+  reasons: string[];
+}
+
+export interface MediaAnalysisStats {
+  durationSec: number;
+  tracksAnalyzed: number[];
+  motionScanned: boolean;
+  whisperUsed: boolean;
+  whisperModelPath: string | null;
+  lowMotionFilteredCount: number;
+  candidateCount: number;
+}
+
+export interface MediaAnalysisResult {
+  schemaVersion: 1;
+  mediaId: string;
+  fileSize: number;
+  mtimeMs: number;
+  audioProfile: string;
+  language: "tr" | "en";
+  waveform: number[];
+  moments: MediaMomentCandidate[];
+  stats: MediaAnalysisStats;
+  analyzedAt: string;
+}
+
+export interface QualityIssue {
+  id: string;
+  severity: "error" | "warn" | "info";
+  code: string;
+  labelTr: string;
+  labelEn: string;
+  atSec: number;
+}
+
+export interface TimelineLintResult {
+  status: "pass" | "warn" | "fail";
+  issues: QualityIssue[];
+  checkedAt: string;
+}
+
+export interface QualityReport {
+  status: "pass" | "warn" | "fail";
+  mediaId: string | null;
+  width: number;
+  height: number;
+  fps: number | null;
+  durationSec: number;
+  sampleRate: number | null;
+  lufs: number | null;
+  peakDbfs: number | null;
+  issues: QualityIssue[];
+  checkedAt: string;
 }
 
 export interface ThumbnailOption {
