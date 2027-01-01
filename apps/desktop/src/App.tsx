@@ -91,6 +91,7 @@ import type {
   TimelineSegment,
   ToastMessage,
   UpdateStatus,
+  WhisperModelId,
   YouTubeHubState,
   YouTubePackage
 } from "./lib/types.ts";
@@ -536,9 +537,9 @@ export function App() {
   }, [toolInstallActive, bootState, dict.settings.toolInstallDone, notify]);
 
   const handleInstallTool = useCallback(
-    async (tool: "ffmpeg" | "whisper" | "all") => {
+    async (tool: "ffmpeg" | "whisper" | "all", whisperModel?: WhisperModelId) => {
       try {
-        await installMediaTool(tool);
+        await installMediaTool(tool, whisperModel);
         await refreshQueue();
         notify("info", dict.settings.toolInstallQueued);
       } catch (err) {
@@ -1680,7 +1681,7 @@ export function App() {
           onChangeWorkspace={() => void handleChangeWorkspace()}
           onUpdateSettings={(patch) => void handleUpdateSettings(patch)}
           onOpenOAuthModal={() => setOauthModalOpen(true)}
-          onInstallTool={(tool) => void handleInstallTool(tool)}
+          onInstallTool={(tool, whisperModel) => void handleInstallTool(tool, whisperModel)}
           onCheckUpdates={() => void handleCheckUpdates(false)}
           onInstallUpdate={() => void handleInstallUpdate()}
           onPreviewUpdatePopover={() => {

@@ -6,7 +6,11 @@ import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
   analyzeMedia,
+  cleanWhisperTranscript,
+  computeBaseScore,
+  listInstalledWhisperModels,
   loadCachedAnalysis,
+  pickPrimaryKind,
   resolveWhisperModelPath
 } from "../dist/services/local-api/src/v2/media-analyzer.js";
 import {
@@ -318,6 +322,47 @@ describe("v2 media-analyzer", () => {
     await fh.close();
 
     assert.equal(resolveWhisperModelPath(dataDir), validModel);
+    assert.deepEqual(listInstalledWhisperModels(dataDir), ["small"]);
+
+    const baseModel = join(modelsDir, "ggml-base.bin");
+    const fhBase = await open(baseModel, "w");
+    await fhBase.truncate(11 * 1024 * 1024);
+    await fhBase.close();
+
+    assert.equal(resolveWhisperModelPath(dataDir, "base"), baseModel);
+    assert.equal(resolveWhisperModelPath(dataDir, "small"), validModel);
+    assert.equal(resolveWhisperModelPath(dataDir, "large-v3-turbo-q5_0"), validModel);
+    assert.deepEqual(listInstalledWhisperModels(dataDir), ["small", "base"]);
+  });
+
+  it("cleanWhisperTranscript detects laughter before stripping parens, pickPrimaryKind breaks ties, and computeBaseScore applies lowMotion penalty", () => {
+    const laughed = cleanWhisperTranscript("(Gülüşmeler)\nNe yaptın oğlum ya!");
+    assert.equal(laughed.hasLaughter, true);
+    assert.equal(laughed.text, "Ne yaptın oğlum ya!");
+
+    const laughOnly = cleanWhisperTranscript("[laughter]");
+    assert.equal(laughOnly.hasLaughter, true);
+    assert.equal(laughOnly.text, "");
+
+    const plain = cleanWhisperTranscript("Merhaba arkadaşlar başlıyoruz");
+    assert.equal(plain.hasLaughter, false);
+    assert.equal(plain.text, "Merhaba arkadaşlar başlıyoruz");
+
+    // Tie-break: comedy > action > story > reaction
+    assert.equal(pickPrimaryKind({ comedy: 80, action: 80, story: 80, reaction: 80 }), "comedy");
+    assert.equal(pickPrimaryKind({ comedy: 60, action: 80, story: 80, reaction: 80 }), "action");
+    assert.equal(pickPrimaryKind({ comedy: 60, action: 60, story: 80, reaction: 80 }), "story");
+
+    // lowMotion penalty: -26 normally, -8 for strong comedy with laughter/funny reason
+    const active = computeBaseScore({ comedy: 50, action: 80, reaction: 60, story: 40 }, false, []);
+    const lowNonComedy = computeBaseScore({ comedy: 50, action: 80, reaction: 60, story: 40 }, true, ["low_motion"]);
+    assert.equal(lowNonComedy.penalized, true);
+    assert.equal(active.score - lowNonComedy.score, 26);
+
+    const comedyActive = computeBaseScore({ comedy: 88, action: 30, reaction: 50, story: 40 }, false, ["whisper_laughter"]);
+    const comedyLow = computeBaseScore({ comedy: 88, action: 30, reaction: 50, story: 40 }, true, ["low_motion", "whisper_laughter"]);
+    assert.equal(comedyLow.penalized, true);
+    assert.equal(comedyActive.score - comedyLow.score, 8);
   });
 
   it("analyzeMedia + inspectRenderedMedia work on real synthetic FFmpeg video and hit cache", async (t) => {
@@ -377,7 +422,7 @@ describe("v2 media-analyzer", () => {
       dataDirectory: dataDir
     });
 
-    assert.equal(first.schemaVersion, 1);
+    assert.equal(first.schemaVersion, 2);
     assert.equal(first.mediaId, "synth-1");
     assert.equal(first.stats.motionScanned, true);
     assert.deepEqual(first.stats.tracksAnalyzed, [0]);

@@ -64,6 +64,11 @@ import {
   uploadCustomThumbnail
 } from "../lib/api.ts";
 import { clamp, formatBytes, formatDuration, formatRelativeDate, formatTimecode } from "../lib/format.ts";
+import {
+  composeThumbnailWithText,
+  type ThumbnailOverlayPosition,
+  type ThumbnailOverlayStyle
+} from "../lib/thumbnailCanvas.ts";
 import type {
   AppSettings,
   AspectRatio,
@@ -255,6 +260,14 @@ export function StudioView({
   const [pkgDirty, setPkgDirty] = useState(false);
   const [thumbBusy, setThumbBusy] = useState<"upload" | "capture" | null>(null);
   const customThumbInputRef = useRef<HTMLInputElement | null>(null);
+  const [composerHeadline, setComposerHeadline] = useState("");
+  const [composerBadge, setComposerBadge] = useState("");
+  const [composerPosition, setComposerPosition] = useState<ThumbnailOverlayPosition>("bottom");
+  const [composerStyle, setComposerStyle] = useState<ThumbnailOverlayStyle>("crimson");
+  const [composerBusy, setComposerBusy] = useState(false);
+  const [composerHintActive, setComposerHintActive] = useState(false);
+  const composerBaseImageRef = useRef<string | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
   const [playlists, setPlaylists] = useState<ChannelPlaylist[]>([]);
   const [playlistsLoading, setPlaylistsLoading] = useState(false);
   const [playlistSearch, setPlaylistSearch] = useState("");
@@ -276,6 +289,10 @@ export function StudioView({
     const initialMedia = project.media[0] ?? null;
     const initialRole: MediaRole = initialMedia?.role ?? (project.format === "shorts" ? "short" : "raw");
     setFrameRatio(initialRole === "short" ? "9:16" : "16:9");
+    composerBaseImageRef.current = null;
+    setComposerHintActive(false);
+    setComposerHeadline("");
+    setComposerBadge("");
   }, [project.id]);
 
   useEffect(() => {
@@ -814,6 +831,8 @@ export function StudioView({
         dataUrl,
         label: file.name.replace(/\.[^.]+$/, "").slice(0, 40)
       });
+      composerBaseImageRef.current = res.project.youtubePackage.thumbnailDataUrl;
+      setComposerHintActive(false);
       onProjectUpdated(res.project);
       setPkgDraft((prev) => ({
         ...prev,
@@ -840,6 +859,8 @@ export function StudioView({
         mediaId: activeMedia.id,
         timestampSec: Number(Math.max(0, ts).toFixed(2))
       });
+      composerBaseImageRef.current = res.project.youtubePackage.thumbnailDataUrl;
+      setComposerHintActive(true);
       onProjectUpdated(res.project);
       setPkgDraft((prev) => ({
         ...prev,
@@ -847,10 +868,77 @@ export function StudioView({
         thumbnailOptions: res.project.youtubePackage.thumbnailOptions
       }));
       onNotify("success", dict.studio.step3.frameCaptured);
+      window.setTimeout(() => {
+        composerInputRef.current?.focus();
+        composerInputRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 120);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
       setThumbBusy(null);
+    }
+  };
+
+  const handleSuggestComposerHeadline = () => {
+    const raw = (pkgDraft.title || project.title || "").trim();
+    if (!raw) return;
+    const cleaned = raw
+      .replace(/[#|–—:()[\]{}"'“”’]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const stopWords = new Set([
+      "ile", "ve", "bir", "bu", "şu", "o", "için", "da", "de", "mi", "mu", "mı", "mü",
+      "bölüm", "episode", "shorts", "the", "a", "an", "of", "in", "on", "to", "with", "and"
+    ]);
+    const words = cleaned.split(" ").filter(Boolean);
+    const meaningful = words.filter((w) => !stopWords.has(w.toLocaleLowerCase("tr-TR")));
+    const picked = (meaningful.length >= 2 ? meaningful : words).slice(0, 4).join(" ");
+    const hook = picked.toLocaleUpperCase("tr-TR");
+    setComposerHeadline(hook.endsWith("!") || hook.endsWith("?") ? hook : `${hook}!`);
+  };
+
+  const handleApplyTextOverlay = async () => {
+    const baseSrc = composerBaseImageRef.current || pkgDraft.thumbnailDataUrl;
+    if (!baseSrc) {
+      onNotify("error", dict.studio.step3.composerNoBase);
+      return;
+    }
+    const headline = composerHeadline.trim();
+    if (!headline) {
+      onNotify("error", dict.studio.step3.composerEmptyHeadline);
+      composerInputRef.current?.focus();
+      return;
+    }
+    // Lock the base source on first compose so subsequent style tweaks stay clean
+    if (!composerBaseImageRef.current) {
+      composerBaseImageRef.current = baseSrc;
+    }
+    setComposerBusy(true);
+    try {
+      const composedDataUrl = await composeThumbnailWithText({
+        sourceDataUrl: composerBaseImageRef.current,
+        headline,
+        ...(composerBadge.trim() ? { badgeText: composerBadge.trim() } : {}),
+        aspectRatio: pkgDraft.isShorts ? "9:16" : "16:9",
+        style: composerStyle,
+        position: composerPosition
+      });
+      const res = await uploadCustomThumbnail(project.id, {
+        dataUrl: composedDataUrl,
+        label: headline.slice(0, 32)
+      });
+      onProjectUpdated(res.project);
+      setPkgDraft((prev) => ({
+        ...prev,
+        thumbnailDataUrl: res.project.youtubePackage.thumbnailDataUrl,
+        thumbnailOptions: res.project.youtubePackage.thumbnailOptions
+      }));
+      setComposerHintActive(false);
+      onNotify("success", dict.studio.step3.composerApplied);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setComposerBusy(false);
     }
   };
 
@@ -1719,7 +1807,7 @@ export function StudioView({
                         ) : (
                           <RefreshCw className="h-3 w-3" />
                         )}
-                        {activeAnalysis ? "Yenile" : "Analiz"}
+                        {activeAnalysis ? dict.studio.step2.reanalyzeBtn : "Analiz"}
                       </button>
                     </div>
                   )}
@@ -1987,9 +2075,25 @@ export function StudioView({
                         {dict.studio.step2.swapTitle}
                       </span>
                       {activeAnalysis && (
-                        <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                          {activeAnalysis.moments.length}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                            {activeAnalysis.moments.length}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={!activeMedia || isAnalyzingActive}
+                            onClick={() => activeMedia && void handleRunAnalyze(activeMedia.id, true)}
+                            title={dict.studio.step2.reanalyzeBtn}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                          >
+                            {isAnalyzingActive ? (
+                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-2.5 w-2.5" />
+                            )}
+                            <span>{dict.studio.step2.reanalyzeBtn}</span>
+                          </button>
+                        </div>
                       )}
                     </div>
 
@@ -2031,6 +2135,35 @@ export function StudioView({
                             );
                           })}
                         </div>
+
+                        {/* Subtle stats row: Whisper model basename + per-category counts */}
+                        {(() => {
+                          const counts = { comedy: 0, action: 0, reaction: 0, story: 0 };
+                          for (const item of activeAnalysis.moments) {
+                            if (item.kind in counts) counts[item.kind] += 1;
+                          }
+                          const modelPath = activeAnalysis.stats.whisperUsed
+                            ? activeAnalysis.stats.whisperModelPath
+                            : null;
+                          const modelBase = modelPath
+                            ? modelPath.split(/[\\/]/).pop()?.replace(/\.bin$/i, "") ?? null
+                            : null;
+                          return (
+                            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 rounded-lg bg-[var(--bg-elevated)]/40 px-2 py-1 text-[9.5px] tabular-nums text-[var(--text-muted)]">
+                              <span className="truncate">
+                                {dict.studio.step2.momentKinds.comedy}: {counts.comedy} ·{" "}
+                                {dict.studio.step2.momentKinds.action}: {counts.action} ·{" "}
+                                {dict.studio.step2.momentKinds.reaction}: {counts.reaction} ·{" "}
+                                {dict.studio.step2.momentKinds.story}: {counts.story}
+                              </span>
+                              {modelBase && (
+                                <span className="shrink-0 font-mono text-[9px] text-[var(--text-secondary)]">
+                                  {dict.studio.step2.analysisModelLabel}: {modelBase}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {(() => {
                           const filteredMoments = activeAnalysis.moments
@@ -3548,6 +3681,8 @@ export function StudioView({
                           type="button"
                           onClick={() => {
                             if (thumbUrl) {
+                              composerBaseImageRef.current = thumbUrl;
+                              setComposerHintActive(false);
                               setPkgDraft((p) => ({ ...p, thumbnailDataUrl: thumbUrl }));
                               setPkgDirty(true);
                             }
@@ -3580,11 +3715,17 @@ export function StudioView({
                     {/* AI generated thumbnail options */}
                     {(pkgDraft.thumbnailOptions ?? []).map((opt) => {
                       const isActive = pkgDraft.thumbnailDataUrl === opt.dataUrl;
+                      const isAiCover = opt.style === "ai-generated";
+                      const isFrameOpt = opt.style === "frame";
                       return (
                         <button
                           key={opt.id}
                           type="button"
                           onClick={() => {
+                            if (opt.style !== "custom") {
+                              composerBaseImageRef.current = opt.dataUrl;
+                            }
+                            setComposerHintActive(false);
                             setPkgDraft((p) => ({ ...p, thumbnailDataUrl: opt.dataUrl }));
                             setPkgDirty(true);
                           }}
@@ -3599,8 +3740,23 @@ export function StudioView({
                             alt={opt.label}
                             className={`h-full w-full ${pkgDraft.isShorts ? "object-contain" : "object-cover"}`}
                           />
+                          {isAiCover && (
+                            <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+                              <Sparkles className="h-2.5 w-2.5" />
+                              {dict.studio.step3.aiCoverBadge}
+                            </span>
+                          )}
+                          {isFrameOpt && (
+                            <span className="absolute left-1.5 top-1.5 inline-flex items-center gap-1 rounded-full border border-white/15 bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-white backdrop-blur-sm">
+                              {dict.studio.step3.videoFrameBadge}
+                            </span>
+                          )}
                           <span className="absolute bottom-1 left-1 max-w-[85%] truncate rounded bg-black/75 px-1.5 py-0.5 text-[9.5px] font-semibold text-white backdrop-blur-sm">
-                            {opt.style || opt.label}
+                            {isAiCover
+                              ? opt.label || dict.studio.step3.aiCoverBadge
+                              : isFrameOpt
+                                ? opt.label || dict.studio.step3.videoFrameBadge
+                                : opt.label || opt.style}
                           </span>
                           {isActive && (
                             <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--accent)] text-white shadow">
@@ -3611,6 +3767,145 @@ export function StudioView({
                       );
                     })}
                   </div>
+
+                  {/* Frame Text Overlay Designer (High-DPI Canvas Composer) */}
+                  {pkgDraft.thumbnailDataUrl && (
+                    <div
+                      className={`mt-3 space-y-3 rounded-2xl border p-3.5 transition-all ${
+                        composerHintActive
+                          ? "border-[var(--accent)] bg-[var(--accent-soft)]/35 ring-1 ring-[var(--accent)]/35"
+                          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                          <Type className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          {dict.studio.step3.composerTitle}
+                        </span>
+                        <span className="text-[10.5px] text-[var(--text-muted)]">
+                          {dict.studio.step3.composerHint}
+                        </span>
+                      </div>
+
+                      <div className="grid gap-2.5 sm:grid-cols-[1fr_180px]">
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {dict.studio.step3.composerHeadlineLabel}
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              ref={composerInputRef}
+                              type="text"
+                              value={composerHeadline}
+                              onChange={(e) => setComposerHeadline(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleApplyTextOverlay();
+                                }
+                              }}
+                              placeholder={dict.studio.step3.composerHeadlinePlaceholder}
+                              className="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleSuggestComposerHeadline}
+                              title={dict.studio.step3.composerSuggest}
+                              aria-label={dict.studio.step3.composerSuggest}
+                              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label className="block text-[11px] font-medium text-[var(--text-secondary)]">
+                            {dict.studio.step3.composerBadgeLabel}
+                          </label>
+                          <input
+                            type="text"
+                            value={composerBadge}
+                            onChange={(e) => setComposerBadge(e.target.value)}
+                            placeholder={dict.studio.step3.composerBadgePlaceholder}
+                            className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                              {dict.studio.step3.composerPositionLabel}:
+                            </span>
+                            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                              {(["bottom", "center", "top"] as ThumbnailOverlayPosition[]).map(
+                                (pos) => (
+                                  <button
+                                    key={pos}
+                                    type="button"
+                                    onClick={() => setComposerPosition(pos)}
+                                    className={`rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors ${
+                                      composerPosition === pos
+                                        ? "bg-[var(--accent)] text-white"
+                                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                    }`}
+                                  >
+                                    {dict.studio.step3.composerPositions[pos]}
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-medium text-[var(--text-secondary)]">
+                              {dict.studio.step3.composerStyleLabel}:
+                            </span>
+                            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5">
+                              {(["crimson", "gold", "clean"] as ThumbnailOverlayStyle[]).map(
+                                (st) => (
+                                  <button
+                                    key={st}
+                                    type="button"
+                                    onClick={() => setComposerStyle(st)}
+                                    className={`rounded-md px-2 py-1 text-[10.5px] font-semibold transition-colors ${
+                                      composerStyle === st
+                                        ? st === "gold"
+                                          ? "bg-amber-400 text-zinc-950"
+                                          : st === "clean"
+                                            ? "bg-zinc-900 text-white dark:bg-white dark:text-zinc-950"
+                                            : "bg-[var(--accent)] text-white"
+                                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                    }`}
+                                  >
+                                    {dict.studio.step3.composerStyles[st]}
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={composerBusy || !composerHeadline.trim()}
+                          onClick={() => void handleApplyTextOverlay()}
+                          className="btn-crimson inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-[11.5px] font-semibold text-white disabled:cursor-not-allowed disabled:opacity-55"
+                        >
+                          {composerBusy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          {composerBusy
+                            ? dict.studio.step3.composerApplying
+                            : dict.studio.step3.composerApply}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 </div>
                 )}
@@ -3630,7 +3925,7 @@ export function StudioView({
                 </div>
                 <div
                   className={`stage-cinema mx-auto flex items-center justify-center overflow-hidden rounded-xl border border-white/10 shadow-xl ${
-                    pkgDraft.isShorts ? "aspect-[9/16] max-h-[260px]" : "aspect-video w-full max-h-[220px]"
+                    pkgDraft.isShorts ? "aspect-[9/16] max-h-[280px]" : "aspect-video w-full"
                   }`}
                 >
                   {pkgDraft.thumbnailDataUrl ? (

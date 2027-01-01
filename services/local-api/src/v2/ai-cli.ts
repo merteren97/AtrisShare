@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 
 export type CliProviderId = "agy" | "codex" | "opencode";
 
@@ -345,6 +347,228 @@ export async function invokeAiCli(options: InvokeAiCliOptions): Promise<InvokeAi
       child.stdin?.end();
     } catch {
       // process may close early; close handler will resolve
+    }
+  });
+}
+
+export interface InvokeAiCliImageOptions {
+  provider: string;
+  model?: string | null | undefined;
+  prompt: string;
+  outputPath: string;
+  referenceImagePath?: string | null | undefined;
+  cwd: string;
+  timeoutMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export type InvokeAiCliImageResult =
+  | { ok: true; filePath: string; provider: CliProviderId }
+  | { ok: false; reason: string };
+
+const MIN_IMAGE_BYTES = 1024;
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+const IMAGE_PATH_EXT_RE = /((?:[A-Za-z]:[\\/]|\/)[^\r\n"'`<>|*?\t]+?\.(?:png|jpe?g|webp))/gi;
+
+function isValidGeneratedImage(filePath: string): boolean {
+  try {
+    if (!existsSync(filePath)) return false;
+    const st = statSync(filePath);
+    return st.isFile() && st.size > MIN_IMAGE_BYTES && st.size <= MAX_IMAGE_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+export async function invokeAiCliImage(options: InvokeAiCliImageOptions): Promise<InvokeAiCliImageResult> {
+  if (options.provider === "local" || process.env.ATRIS_V2_DISABLE_CLI === "1") {
+    return { ok: false, reason: "local_mode" };
+  }
+  if (options.signal?.aborted) {
+    return { ok: false, reason: "aborted" };
+  }
+
+  const detected = await detectLocalAiClis();
+  const provider = resolveEffectiveCliProvider(options.provider, detected);
+  if (provider !== "agy") {
+    return { ok: false, reason: "image_gen_unsupported" };
+  }
+
+  const model = sanitizeModelSlug(options.model);
+  const outDir = dirname(options.outputPath);
+  const args = [
+    "--input-format", "stream-json",
+    "--output-format", "stream-json",
+    "--mode", "auto",
+    "--disable-slash-commands",
+    "--print-timeout", "3m",
+    ...(outDir ? ["--add-dir", outDir] : []),
+    ...(model ? ["--model", model] : [])
+  ];
+  const { command, commandArgs } = buildSpawnCommand("agy", args);
+  const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0
+    ? options.timeoutMs
+    : 180_000;
+
+  const refInstruction = options.referenceImagePath && existsSync(options.referenceImagePath)
+    ? `Reference gameplay frame (use as visual inspiration/base): ${options.referenceImagePath}`
+    : "";
+
+  const fullPrompt = [
+    "Invoke your image-generator subagent to generate a bold, clickable YouTube thumbnail image.",
+    options.prompt,
+    refInstruction,
+    `Save or copy the generated image file (PNG or JPG) to this exact path: ${options.outputPath}`,
+    `Reply ONLY with JSON: { "path": "<absolute path to generated image>" }`
+  ].filter(Boolean).join("\n\n");
+
+  const stdinPayload = `${JSON.stringify({ event: "user", message: { content: fullPrompt } })}\n`;
+
+  return new Promise<InvokeAiCliImageResult>((resolve) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, commandArgs, {
+        cwd: options.cwd || process.cwd(),
+        shell: false,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+    } catch (err) {
+      resolve({ ok: false, reason: err instanceof Error ? err.message : "spawn_failed" });
+      return;
+    }
+
+    let settled = false;
+    let totalBytes = 0;
+    let lineBuffer = "";
+    let parsedText: string | null = null;
+
+    const finish = (result: InvokeAiCliImageResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(result);
+    };
+
+    const killChild = () => {
+      try { child.kill(); } catch { /* ignore */ }
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish({ ok: false, reason: "aborted" });
+    };
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish({ ok: false, reason: "timeout" });
+    }, timeoutMs);
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const processNdjsonLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith("{")) return;
+      let item: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+        item = parsed as Record<string, unknown>;
+      } catch {
+        return;
+      }
+
+      if (item.event === "result") {
+        const resultObj = item.result && typeof item.result === "object"
+          ? (item.result as Record<string, unknown>)
+          : null;
+        if (item.status === "SUCCESS" || resultObj?.status === "SUCCESS") {
+          const response = typeof resultObj?.response === "string"
+            ? resultObj.response
+            : (typeof item.response === "string" ? item.response : null);
+          if (response && response.trim().length > 0) {
+            parsedText = response.trim();
+          }
+        }
+      }
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled || totalBytes >= MAX_OUTPUT_BYTES) return;
+      const remaining = MAX_OUTPUT_BYTES - totalBytes;
+      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+      totalBytes += slice.length;
+      lineBuffer += slice.toString("utf8");
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        processNdjsonLine(line);
+      }
+    });
+
+    child.on("error", (err) => {
+      finish({ ok: false, reason: err instanceof Error ? err.message : "process_error" });
+    });
+
+    child.on("close", () => {
+      if (settled) return;
+      if (lineBuffer.trim().length > 0) {
+        processNdjsonLine(lineBuffer);
+      }
+
+      if (isValidGeneratedImage(options.outputPath)) {
+        finish({ ok: true, filePath: options.outputPath, provider: "agy" });
+        return;
+      }
+
+      if (parsedText) {
+        const normalizeCandidatePath = (raw: string): string => {
+          let cleaned = raw.trim();
+          if (/^file:\/\/\//i.test(cleaned)) {
+            cleaned = cleaned.replace(/^file:\/\/\//i, "");
+            if (!/^[A-Za-z]:/.test(cleaned) && !cleaned.startsWith("/")) {
+              cleaned = `/${cleaned}`;
+            }
+          }
+          try {
+            cleaned = decodeURIComponent(cleaned);
+          } catch {
+            // keep as-is
+          }
+          return cleaned;
+        };
+        const json = extractJsonObject(parsedText);
+        if (json && typeof json === "object" && !Array.isArray(json)) {
+          const p = (json as Record<string, unknown>).path;
+          if (typeof p === "string") {
+            const candidate = normalizeCandidatePath(p);
+            if (isValidGeneratedImage(candidate)) {
+              finish({ ok: true, filePath: candidate, provider: "agy" });
+              return;
+            }
+          }
+        }
+        IMAGE_PATH_EXT_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = IMAGE_PATH_EXT_RE.exec(parsedText)) !== null) {
+          const candidate = normalizeCandidatePath(match[1] ?? "");
+          if (candidate && isValidGeneratedImage(candidate)) {
+            finish({ ok: true, filePath: candidate, provider: "agy" });
+            return;
+          }
+        }
+      }
+
+      finish({ ok: false, reason: "image_not_generated" });
+    });
+
+    try {
+      child.stdin?.on("error", () => { /* ignore EPIPE */ });
+      child.stdin?.write(stdinPayload, "utf8");
+      child.stdin?.end();
+    } catch {
+      // close handler will resolve
     }
   });
 }

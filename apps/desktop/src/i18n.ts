@@ -453,9 +453,11 @@ export interface Dictionary {
       swapTitle: string;
       analyzeVideoBtn: string;
       analyzingVideo: string;
+      reanalyzeBtn: string;
       analysisReady: string;
       analysisNoMoments: string;
       analysisLowMotion: string;
+      analysisModelLabel: string;
       momentKinds: {
         all: string;
         comedy: string;
@@ -573,6 +575,32 @@ export interface Dictionary {
       frameCaptured: string;
       thumbnailTooLarge: string;
       frameLabel: string;
+      aiCoverBadge: string;
+      videoFrameBadge: string;
+      composerTitle: string;
+      composerHeadlineLabel: string;
+      composerHeadlinePlaceholder: string;
+      composerSuggest: string;
+      composerBadgeLabel: string;
+      composerBadgePlaceholder: string;
+      composerPositionLabel: string;
+      composerPositions: {
+        bottom: string;
+        center: string;
+        top: string;
+      };
+      composerStyleLabel: string;
+      composerStyles: {
+        crimson: string;
+        gold: string;
+        clean: string;
+      };
+      composerApply: string;
+      composerApplying: string;
+      composerApplied: string;
+      composerHint: string;
+      composerEmptyHeadline: string;
+      composerNoBase: string;
       previewTitle: string;
       previewChannelFallback: string;
       previewJustNow: string;
@@ -635,6 +663,14 @@ export interface Dictionary {
     installingTool: string;
     toolInstallQueued: string;
     toolInstallDone: string;
+    whisperModelLabel: string;
+    whisperModelInstalled: string;
+    whisperModelDownload: string;
+    whisperModels: {
+      "large-v3-turbo-q5_0": { name: string; hint: string };
+      small: { name: string; hint: string };
+      base: { name: string; hint: string };
+    };
     advancedSection: string;
     advancedHint: string;
     aiProviderLabel: string;
@@ -1131,9 +1167,11 @@ const tr: Dictionary = {
       swapTitle: "Gerçek Anlardan Değiştir",
       analyzeVideoBtn: "Videoyu Analiz Et (Ses + Hareket + Konuşma)",
       analyzingVideo: "Analiz ediliyor...",
+      reanalyzeBtn: "Analizi Yenile",
       analysisReady: "Analiz hazır",
       analysisNoMoments: "Bu kategoride an bulunamadı.",
       analysisLowMotion: "Durağan",
+      analysisModelLabel: "Model",
       momentKinds: {
         all: "Tümü",
         comedy: "Komik",
@@ -1251,6 +1289,32 @@ const tr: Dictionary = {
       frameCaptured: "Oynatıcı karesi kapak olarak eklendi.",
       thumbnailTooLarge: "Görsel boyutu 4 MB sınırını aşıyor.",
       frameLabel: "Video Karesi",
+      aiCoverBadge: "AI Kapak",
+      videoFrameBadge: "Video Karesi",
+      composerTitle: "Kare Üstüne Kapak Başlığı Tasarla",
+      composerHeadlineLabel: "Kapak Yazısı",
+      composerHeadlinePlaceholder: "Örn: MUTFAK ALEV ALDI!",
+      composerSuggest: "Başlıktan Öner",
+      composerBadgeLabel: "Üst Rozet (Opsiyonel)",
+      composerBadgePlaceholder: "Örn: YENİ BÖLÜM",
+      composerPositionLabel: "Konum",
+      composerPositions: {
+        bottom: "Alt",
+        center: "Orta",
+        top: "Üst"
+      },
+      composerStyleLabel: "Stil",
+      composerStyles: {
+        crimson: "Crimson",
+        gold: "Altın",
+        clean: "Temiz"
+      },
+      composerApply: "Başlığı Kareye Uygula",
+      composerApplying: "Uygulanıyor...",
+      composerApplied: "Kapak başlığı kareye uygulandı!",
+      composerHint: "Stil değiştirdiğinizde yazı her zaman orijinal temiz kareye uygulanır.",
+      composerEmptyHeadline: "Önce bir kapak yazısı girin.",
+      composerNoBase: "Önce bir kare veya kapak seçin.",
       previewTitle: "Canlı YouTube Önizleme",
       previewChannelFallback: "YouTube Kanalınız",
       previewJustNow: "Az önce",
@@ -1313,6 +1377,14 @@ const tr: Dictionary = {
     installingTool: "Kuruluyor...",
     toolInstallQueued: "Araç kurulumu kuyruğa alındı.",
     toolInstallDone: "Medya araçları güncellendi.",
+    whisperModelLabel: "Whisper Konuşma Modeli",
+    whisperModelInstalled: "Kurulu",
+    whisperModelDownload: "Modeli İndir",
+    whisperModels: {
+      "large-v3-turbo-q5_0": { name: "Large v3 Turbo", hint: "Önerilen · En İyi Türkçe · ~574 MB" },
+      small: { name: "Small", hint: "Dengeli · ~488 MB" },
+      base: { name: "Base", hint: "Hızlı · ~148 MB" }
+    },
     advancedSection: "Gelişmiş AI Sağlayıcı",
     advancedHint: "Varsayılan: Otomatik (CLI / Yerel Motor)",
     aiProviderLabel: "Tercih Edilen Sağlayıcı",
@@ -1809,9 +1881,11 @@ const en: Dictionary = {
       swapTitle: "Swap from Real Moments",
       analyzeVideoBtn: "Analyze Video (Audio + Motion + Speech)",
       analyzingVideo: "Analyzing...",
+      reanalyzeBtn: "Re-analyze",
       analysisReady: "Analysis ready",
       analysisNoMoments: "No moments found in this category.",
       analysisLowMotion: "Static",
+      analysisModelLabel: "Model",
       momentKinds: {
         all: "All",
         comedy: "Comedy",
@@ -1929,6 +2003,32 @@ const en: Dictionary = {
       frameCaptured: "Player frame added as thumbnail.",
       thumbnailTooLarge: "Image exceeds the 4 MB size limit.",
       frameLabel: "Video Frame",
+      aiCoverBadge: "AI Cover",
+      videoFrameBadge: "Video Frame",
+      composerTitle: "Overlay Title on Frame",
+      composerHeadlineLabel: "Cover Headline",
+      composerHeadlinePlaceholder: "e.g. KITCHEN ON FIRE!",
+      composerSuggest: "Suggest from Title",
+      composerBadgeLabel: "Top Badge (Optional)",
+      composerBadgePlaceholder: "e.g. NEW EPISODE",
+      composerPositionLabel: "Position",
+      composerPositions: {
+        bottom: "Bottom",
+        center: "Center",
+        top: "Top"
+      },
+      composerStyleLabel: "Style",
+      composerStyles: {
+        crimson: "Crimson",
+        gold: "Gold",
+        clean: "Clean"
+      },
+      composerApply: "Apply Title to Frame",
+      composerApplying: "Applying...",
+      composerApplied: "Cover title applied to frame!",
+      composerHint: "Re-styling always composes cleanly onto the original frame.",
+      composerEmptyHeadline: "Enter a cover headline first.",
+      composerNoBase: "Select a frame or thumbnail first.",
       previewTitle: "Live YouTube Preview",
       previewChannelFallback: "Your YouTube Channel",
       previewJustNow: "Just now",
@@ -1991,6 +2091,14 @@ const en: Dictionary = {
     installingTool: "Installing...",
     toolInstallQueued: "Tool installation queued.",
     toolInstallDone: "Media tools updated.",
+    whisperModelLabel: "Whisper Speech Model",
+    whisperModelInstalled: "Installed",
+    whisperModelDownload: "Download Model",
+    whisperModels: {
+      "large-v3-turbo-q5_0": { name: "Large v3 Turbo", hint: "Recommended · Best Turkish · ~574 MB" },
+      small: { name: "Small", hint: "Balanced · ~488 MB" },
+      base: { name: "Base", hint: "Fast · ~148 MB" }
+    },
     advancedSection: "Advanced AI Provider",
     advancedHint: "Default: Auto (CLI / Local Engine)",
     aiProviderLabel: "Preferred Provider",

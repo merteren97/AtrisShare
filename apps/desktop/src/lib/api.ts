@@ -38,6 +38,7 @@ import type {
   UpdateProgressPayload,
   V2Blueprint,
   V2Revision,
+  WhisperModelId,
   YouTubeHubState,
   YouTubePackage
 } from "./types.ts";
@@ -304,6 +305,9 @@ function normalizeSettings(raw: AppSettings & {
     ffmpegSource?: "managed" | "system" | null;
     ffprobeSource?: "managed" | "system" | null;
     whisperSource?: "managed" | "system" | null;
+    whisperModel?: WhisperModelId | null;
+    whisperModelInstalled?: boolean;
+    installedWhisperModels?: WhisperModelId[];
   };
 }): AppSettings {
   const mt = raw.mediaTools;
@@ -316,7 +320,12 @@ function normalizeSettings(raw: AppSettings & {
       whisperAvailable: Boolean(mt.whisperAvailable ?? mt.whisper),
       ffmpegSource: mt.ffmpegSource ?? null,
       ffprobeSource: mt.ffprobeSource ?? null,
-      whisperSource: mt.whisperSource ?? null
+      whisperSource: mt.whisperSource ?? null,
+      whisperModel: mt.whisperModel ?? null,
+      whisperModelInstalled: Boolean(mt.whisperModelInstalled),
+      installedWhisperModels: Array.isArray(mt.installedWhisperModels)
+        ? mt.installedWhisperModels
+        : []
     }
   };
 }
@@ -871,11 +880,13 @@ export async function getAiProviders(options?: {
 }
 
 export async function installMediaTool(
-  tool: "ffmpeg" | "whisper" | "all"
+  tool: "ffmpeg" | "whisper" | "all",
+  whisperModel?: WhisperModelId
 ): Promise<{ job: JobItem }> {
+  const body = whisperModel ? { tool, whisperModel } : { tool };
   const res = await apiRequest<RawJob | { job: RawJob }>("/api/v2/tools/install", {
     method: "POST",
-    body: JSON.stringify({ tool })
+    body: JSON.stringify(body)
   });
   const job = "job" in res ? res.job : res;
   return { job: normalizeJob(job) };

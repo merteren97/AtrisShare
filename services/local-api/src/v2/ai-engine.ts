@@ -12,6 +12,7 @@ import {
   detectLocalAiClis,
   extractJsonObject,
   invokeAiCli,
+  invokeAiCliImage,
   resolveEffectiveCliProvider
 } from "./ai-cli.js";
 import {
@@ -55,6 +56,7 @@ import type {
   V2Job,
   V2Media,
   V2Segment,
+  WhisperModelId,
   YouTubePackage
 } from "./types.js";
 import { resolveMediaToolBinary, type WorkspaceManager } from "./workspace.js";
@@ -771,8 +773,31 @@ function cliDisplayLabel(providerId: string): string {
   }
 }
 
-const YOUTUBE_AUDIO_MASTER_CHAIN =
-  "aresample=48000,highpass=f=80,acompressor=threshold=-22dB:ratio=3:attack=5:release=120:makeup=4dB,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.84";
+const YOUTUBE_VOICE_CLEANUP =
+  "highpass=f=85,lowpass=f=14000,afftdn=nr=14:nf=-40:tn=1,agate=threshold=0.004:ratio=2.5:attack=8:release=180:knee=4";
+const YOUTUBE_SINGLE_AUDIO_CHAIN =
+  "aresample=48000,highpass=f=85,lowpass=f=14500,afftdn=nr=14:nf=-40:tn=1,agate=threshold=0.004:ratio=2.5:attack=8:release=180:knee=4,acompressor=threshold=-24dB:ratio=2.3:attack=8:release=150:makeup=4dB,loudnorm=I=-15:TP=-1.5:LRA=13:dual_mono=true,alimiter=limit=0.84:level=disabled:attack=3:release=40";
+const YOUTUBE_ASSET_AUDIO_CHAIN =
+  "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=11:dual_mono=true,alimiter=limit=0.84:level=disabled:attack=3:release=40";
+const YOUTUBE_SAFETY_LIMITER = "alimiter=limit=0.84:level=disabled:attack=3:release=40";
+
+function buildObs4TrackMixFilter(
+  inputIndex: number,
+  audioProfile: AudioProfile,
+  outLabel: string
+): string {
+  const gameIdx = audioProfile === "obs_discord_game_mic" ? 2 : 1;
+  const discordIdx = audioProfile === "obs_discord_game_mic" ? 1 : 2;
+  const gLbl = `g${inputIndex}`;
+  const dLbl = `d${inputIndex}`;
+  const mLbl = `m${inputIndex}`;
+  return [
+    `[${inputIndex}:a:${gameIdx}]highpass=f=45,volume=1.3[${gLbl}]`,
+    `[${inputIndex}:a:${discordIdx}]${YOUTUBE_VOICE_CLEANUP},acompressor=threshold=-26dB:ratio=2.3:attack=8:release=150:makeup=5dB,volume=1.1[${dLbl}]`,
+    `[${inputIndex}:a:3]${YOUTUBE_VOICE_CLEANUP},acompressor=threshold=-24dB:ratio=2.3:attack=8:release=150:makeup=5dB,volume=1.2[${mLbl}]`,
+    `[${gLbl}][${dLbl}][${mLbl}]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=13:dual_mono=true,${YOUTUBE_SAFETY_LIMITER}[${outLabel}]`
+  ].join(";");
+}
 
 function extractMediaPathsFromGoal(goal: string): { intro?: string; outro?: string } {
   const result: { intro?: string; outro?: string } = {};
@@ -985,6 +1010,36 @@ function rankMomentsForIntent(
   });
 }
 
+function selectBalancedMomentsForPrompt(
+  moments: MediaMomentCandidate[],
+  durationSec: number,
+  maxCount = 80,
+  note?: string
+): MediaMomentCandidate[] {
+  if (moments.length === 0) return [];
+  const ranked = rankMomentsForIntent(moments, note);
+  if (ranked.length <= maxCount || durationSec <= 0) {
+    return ranked.slice(0, maxCount);
+  }
+  const acts = 8;
+  const perActTarget = Math.max(1, Math.floor(maxCount / acts));
+  const selected = new Map<string, MediaMomentCandidate>();
+
+  for (let a = 0; a < acts; a += 1) {
+    const lo = (durationSec * a) / acts;
+    const hi = (durationSec * (a + 1)) / acts;
+    const inAct = ranked.filter((m) => m.peakSec >= lo && m.peakSec < hi && !selected.has(m.id));
+    for (const m of inAct.slice(0, perActTarget)) {
+      selected.set(m.id, m);
+    }
+  }
+  for (const m of ranked) {
+    if (selected.size >= maxCount) break;
+    if (!selected.has(m.id)) selected.set(m.id, m);
+  }
+  return Array.from(selected.values()).sort((a, b) => a.startSec - b.startSec);
+}
+
 function formatMomentPromptLines(moments: MediaMomentCandidate[], limit: number): string {
   return moments.slice(0, limit).map(m => {
     const quotePart = m.transcript ? ` quote="${m.transcript.replace(/"/g, "'").slice(0, 140)}"` : "";
@@ -1045,7 +1100,8 @@ function buildSegmentsFromMedia(
   const rankedMoments = rankMomentsForIntent(allMoments, note);
   const usedRanges: Array<{ startSec: number; endSec: number }> = [];
 
-  const pickUnusedMoment = (preferComedyOrReaction: boolean, maxLen: number, mediaDur: number): MediaMomentCandidate | null => {
+  const pickUnusedMoment = (preferComedyOrReaction: boolean, maxLen: number, mediaDur: number, requireActiveMotion = false): MediaMomentCandidate | null => {
+    const hasActiveMotion = rankedMoments.some(c => !c.lowMotion && c.startSec < mediaDur - 1);
     const pool = preferComedyOrReaction
       ? rankedMoments.slice().sort((a, b) => {
           if (a.lowMotion !== b.lowMotion) return a.lowMotion ? 1 : -1;
@@ -1061,6 +1117,7 @@ function buildSegmentsFromMedia(
       : rankedMoments;
     for (const cand of pool) {
       if (cand.startSec >= mediaDur - 1) continue;
+      if (requireActiveMotion && hasActiveMotion && cand.lowMotion) continue;
       if (usedRanges.some(r => rangesOverlap(r.startSec, r.endSec, cand.startSec, cand.endSec, 2))) continue;
       const clampedEnd = Math.min(mediaDur, Math.max(cand.startSec + 1, Math.min(cand.endSec, cand.startSec + maxLen)));
       usedRanges.push({ startSec: cand.startSec, endSec: clampedEnd });
@@ -1086,14 +1143,17 @@ function buildSegmentsFromMedia(
     for (const block of blueprint.structure) {
       if (block.type === "cold_open" && !resolveValidBlockAssetPath(block)) {
         const len = Math.max(4, block.durationSec * scale);
-        coldOpenMoments.push(allMoments.length > 0 ? pickUnusedMoment(true, len, totalMediaDur) : null);
+        coldOpenMoments.push(allMoments.length > 0 ? pickUnusedMoment(true, len, totalMediaDur, true) : null);
       }
     }
     const chapterMoments: MediaMomentCandidate[] = [];
     if (allMoments.length > 0 && chapterBlockCount > 0) {
-      for (const cand of rankedMoments) {
+      const balanced = totalMediaDur >= 2400
+        ? selectBalancedMomentsForPrompt(allMoments.filter(m => !m.lowMotion), totalMediaDur, Math.max(chapterBlockCount * 2, 16), note)
+        : rankedMoments.filter(m => !m.lowMotion);
+      const chapterPool = balanced.length > 0 ? balanced : rankedMoments;
+      for (const cand of chapterPool) {
         if (chapterMoments.length >= chapterBlockCount) break;
-        if (cand.lowMotion) continue;
         if (usedRanges.some(r => rangesOverlap(r.startSec, r.endSec, cand.startSec, cand.endSec, 4))) continue;
         chapterMoments.push(cand);
         usedRanges.push({ startSec: cand.startSec, endSec: cand.endSec });
@@ -1376,9 +1436,10 @@ export class AiEngine {
       if (!job.payloadJson) return null;
       const payload = JSON.parse(job.payloadJson) as {
         tool: InstallToolTarget;
+        whisperModel?: WhisperModelId | undefined;
         language: Language;
       };
-      return (ctx) => this.runToolInstallJob(ctx, payload.tool, payload.language);
+      return (ctx) => this.runToolInstallJob(ctx, payload.tool, payload.language, payload.whisperModel);
     });
     this.queue.registerRetryFactory("analyze", (job) => {
       if (!job.projectId || !job.payloadJson) return null;
@@ -1449,6 +1510,7 @@ export class AiEngine {
         },
         audioProfile: settings.audioProfile,
         language,
+        whisperModel: settings.whisperModel,
         ffmpegBin: this.workspace.getFfmpegBin(),
         ffprobeBin: this.workspace.getFfprobeBin(),
         whisperBin: this.workspace.getWhisperBin(),
@@ -1494,7 +1556,8 @@ export class AiEngine {
       this.workspace.getProjectDirs(projectId).root,
       { id: media.id, filePath: media.filePath },
       settings.audioProfile,
-      settings.language
+      settings.language,
+      settings.whisperModel
     );
   }
 
@@ -1810,7 +1873,11 @@ export class AiEngine {
     });
   }
 
-  startToolInstall(tool: InstallToolTarget): V2Job {
+  startToolInstall(tool: InstallToolTarget, whisperModel?: WhisperModelId): V2Job {
+    if (whisperModel) {
+      this.store.updateSettings({ whisperModel });
+    }
+    const effectiveModel: WhisperModelId = whisperModel ?? this.store.getSettings().whisperModel;
     const language = this.store.getSettings().language;
     const label = tool === "all"
       ? (language === "tr" ? "Medya araçları kuruluyor" : "Installing media tools")
@@ -1827,9 +1894,9 @@ export class AiEngine {
         progress: 5,
         stage: label,
         message: tool,
-        payloadJson: JSON.stringify({ tool, language })
+        payloadJson: JSON.stringify({ tool, whisperModel: effectiveModel, language })
       },
-      (ctx) => this.runToolInstallJob(ctx, tool, language)
+      (ctx) => this.runToolInstallJob(ctx, tool, language, effectiveModel)
     );
   }
 
@@ -1870,10 +1937,14 @@ export class AiEngine {
     });
   }
 
-  private async installWhisperBinary(dataDirectory: string, signal: AbortSignal): Promise<string | null> {
+  private async installWhisperBinary(
+    dataDirectory: string,
+    signal: AbortSignal,
+    preferredModel: WhisperModelId = "large-v3-turbo-q5_0"
+  ): Promise<string | null> {
     const existing = resolveMediaToolBinary("whisper", dataDirectory);
     if (existing.path) {
-      await ensureWhisperModel(dataDirectory, signal).catch(() => null);
+      await ensureWhisperModel(dataDirectory, preferredModel, signal).catch(() => null);
       return existing.path;
     }
 
@@ -1931,7 +2002,7 @@ export class AiEngine {
             const afterZip = resolveMediaToolBinary("whisper", dataDirectory);
             if (afterZip.path) {
               if (!signal.aborted) {
-                await ensureWhisperModel(dataDirectory, signal).catch(() => null);
+                await ensureWhisperModel(dataDirectory, preferredModel, signal).catch(() => null);
               }
               return afterZip.path;
             }
@@ -1955,7 +2026,7 @@ export class AiEngine {
           const afterWinget = resolveMediaToolBinary("whisper", dataDirectory);
           if (afterWinget.path) {
             if (!signal.aborted) {
-              await ensureWhisperModel(dataDirectory, signal).catch(() => null);
+              await ensureWhisperModel(dataDirectory, preferredModel, signal).catch(() => null);
             }
             return afterWinget.path;
           }
@@ -1965,7 +2036,7 @@ export class AiEngine {
 
     const finalWhisper = resolveMediaToolBinary("whisper", dataDirectory).path;
     if (finalWhisper && !signal.aborted) {
-      await ensureWhisperModel(dataDirectory, signal).catch(() => null);
+      await ensureWhisperModel(dataDirectory, preferredModel, signal).catch(() => null);
     }
     return finalWhisper;
   }
@@ -1973,9 +2044,11 @@ export class AiEngine {
   private async runToolInstallJob(
     ctx: JobExecutionContext,
     tool: InstallToolTarget,
-    language: Language
+    language: Language,
+    whisperModel?: WhisperModelId
   ): Promise<void> {
     const dataDirectory = this.workspace.getDataDirectory();
+    const effectiveModel: WhisperModelId = whisperModel ?? this.store.getSettings().whisperModel;
     const errors: string[] = [];
 
     try {
@@ -2011,12 +2084,12 @@ export class AiEngine {
             progress: 65,
             stage: language === "tr" ? "Whisper kuruluyor" : "Installing Whisper"
           });
-          const installed = await this.installWhisperBinary(dataDirectory, ctx.signal);
+          const installed = await this.installWhisperBinary(dataDirectory, ctx.signal, effectiveModel);
           if (!installed) {
             errors.push("whisper_install_unavailable");
           }
         } else {
-          await ensureWhisperModel(dataDirectory, ctx.signal).catch(() => null);
+          await ensureWhisperModel(dataDirectory, effectiveModel, ctx.signal).catch(() => null);
         }
       }
 
@@ -2195,6 +2268,7 @@ export class AiEngine {
               },
               audioProfile: settings.audioProfile,
               language,
+              whisperModel: settings.whisperModel,
               ffmpegBin: this.workspace.getFfmpegBin(),
               ffprobeBin: this.workspace.getFfprobeBin(),
               whisperBin: this.workspace.getWhisperBin(),
@@ -2245,18 +2319,21 @@ export class AiEngine {
           ? `Channel Strategy: optimalShortDurationSec=${strategy.optimalShortDurationSec}, recommendedPacing=${strategy.recommendedPacing}, topKeywords=[${strategy.topKeywords.slice(0, 8).join(", ")}]`
           : "Channel Strategy: none yet.";
         const momentsList = mediaAnalysis && mediaAnalysis.moments.length > 0
-          ? rankMomentsForIntent(mediaAnalysis.moments, note)
+          ? selectBalancedMomentsForPrompt(mediaAnalysis.moments, primaryMedia?.durationSec ?? 0, 80, note)
           : [];
         const highlightsText = momentsList.length > 0
           ? [
-              `Real detected moment candidates (top ${Math.min(60, momentsList.length)}):`,
-              formatMomentPromptLines(momentsList, 60),
+              `Real detected moment candidates (balanced across timeline, ${Math.min(80, momentsList.length)} shown):`,
+              formatMomentPromptLines(momentsList, 80),
               `GROUNDING RULES:`,
               `- Pick timestamps ONLY from the real detected moment candidates above (or tightly nearby within real bounds).`,
               `- NEVER invent fake titles for static/lowMotion prep screens.`,
               `- For cold_open / preview slots, prefer highest comedy/reaction/action moments with lowMotion=false.`,
               `- Honor the exact Blueprint block order (e.g. cold_open blocks FIRST, then intro, then chapters, then outro).`
             ].join("\n")
+          : "";
+        const longRecordingRule = primaryMedia && primaryMedia.durationSec >= 2400 && effectiveFormat !== "shorts"
+          ? `LONG RECORDING HIGHLIGHT RULE: This recording is long. Do NOT output 3-4 giant 6-minute unedited blocks! Assemble 12-24 tight, high-energy highlight scenes (30s-110s each) spanning ALL 8 acts chronologically from start to finish, skipping boring prep/static/lowMotion stretches. Pick cold_open previews ONLY from top comedy/action moments with lowMotion=false.`
           : "";
         const prevRangesText = previousRanges.length > 0
           ? `Previously selected ranges (prefer fresh moments if user asks for different scenes): ${previousRanges.join(", ")}`
@@ -2267,6 +2344,7 @@ export class AiEngine {
           `{ "segments": [{ "mediaId": string, "label": string, "startSec": number, "endSec": number, "hookScore": number }], "youtubePackage": { "title": string, "titleOptions": string[4], "description": string, "tags": string[], "pinnedComment": string, "thumbnailBrief": string } }`,
           `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
           `Project: "${project.title}", format="${effectiveFormat}", aspectRatio="${aspectRatio}", targetClips=${targetClips}, pacing="${pacing}".`,
+          longRecordingRule,
           note ? `User Note: "${note}"` : "",
           prevRangesText,
           `Media:\n${mediaLines}`,
@@ -2292,7 +2370,7 @@ export class AiEngine {
             if (Array.isArray(obj.segments) && obj.segments.length > 0) {
               const built: GeneratedSegment[] = [];
               for (const rawSeg of obj.segments) {
-                if (built.length >= 24) break;
+                if (built.length >= 48) break;
                 if (!rawSeg || typeof rawSeg !== "object" || Array.isArray(rawSeg)) continue;
                 const s = rawSeg as Record<string, unknown>;
                 const requestedId = asNonEmptyString(s.mediaId);
@@ -2674,7 +2752,8 @@ export class AiEngine {
             this.workspace.getProjectDirs(projectId).root,
             { id: segMedia.id, filePath: segMedia.filePath },
             settings.audioProfile,
-            language
+            language,
+            settings.whisperModel
           );
           if (!analysis) {
             try {
@@ -2690,6 +2769,7 @@ export class AiEngine {
                   },
                   audioProfile: settings.audioProfile,
                   language,
+                  whisperModel: settings.whisperModel,
                   ffmpegBin: this.workspace.getFfmpegBin(),
                   ffprobeBin: this.workspace.getFfprobeBin(),
                   whisperBin: this.workspace.getWhisperBin(),
@@ -3007,7 +3087,165 @@ export class AiEngine {
       if (target === "thumbnails" || target === "all") {
         const thumbTitle = nextPkg.title || project.title;
         const effectiveBrief = nextPkg.thumbnailBrief || brief;
-        const thumbnailOptions = generateThumbnailOptions(thumbTitle, project.aspectRatio, language, effectiveBrief);
+        const dirs = await this.workspace.ensureProjectDirs(projectId);
+        const isShorts = project.aspectRatio === "9:16";
+        const scaleFilter = isShorts ? "scale=720:-2" : "scale=1280:-2";
+
+        // Step A: Extract up to 2 real high-scoring non-lowMotion gameplay frames
+        const extractedFrames: Array<{ filePath: string; dataUrl: string; label: string }> = [];
+        const candidateMedia = project.media.find(m => m.role === "raw" && existsSync(m.filePath))
+          ?? project.media.find(m => existsSync(m.filePath));
+        if (candidateMedia) {
+          const cachedAnalysis = await loadCachedAnalysis(
+            dirs.root,
+            { id: candidateMedia.id, filePath: candidateMedia.filePath },
+            settings.audioProfile,
+            language,
+            settings.whisperModel
+          );
+          const dur = Math.max(1, candidateMedia.durationSec || 10);
+          const timestamps: number[] = [];
+          if (cachedAnalysis && cachedAnalysis.moments.length > 0) {
+            const active = cachedAnalysis.moments.filter(m => !m.lowMotion);
+            const pool = active.length > 0 ? active : cachedAnalysis.moments;
+            for (const m of pool) {
+              if (timestamps.length >= 2) break;
+              const ts = Math.max(0, Math.min(dur - 0.5, m.peakSec));
+              if (!timestamps.some(existing => Math.abs(existing - ts) < 8)) {
+                timestamps.push(ts);
+              }
+            }
+          }
+          if (timestamps.length === 0) {
+            timestamps.push(Math.max(0, Math.min(dur - 0.1, dur * 0.25)));
+            if (dur >= 4) {
+              timestamps.push(Math.max(0, Math.min(dur - 0.1, dur * 0.6)));
+            }
+          }
+
+          for (let i = 0; i < timestamps.length; i += 1) {
+            const ts = timestamps[i]!;
+            const outFrame = join(dirs.thumbs, `peak-${randomUUID().slice(0, 8)}.jpg`);
+            const code = await this.runCommandAsync(
+              this.workspace.getFfmpegBin(),
+              [
+                "-y",
+                "-ss", ts.toFixed(2),
+                "-i", candidateMedia.filePath,
+                "-vframes", "1",
+                "-vf", scaleFilter,
+                "-q:v", "3",
+                outFrame
+              ],
+              15_000,
+              ctx.signal
+            );
+            if (code === 0 && existsSync(outFrame)) {
+              try {
+                const buf = await readFile(outFrame);
+                if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+                  extractedFrames.push({
+                    filePath: outFrame,
+                    dataUrl: `data:image/jpeg;base64,${buf.toString("base64")}`,
+                    label: language === "tr" ? `Zirve Karesi ${i + 1}` : `Peak Frame ${i + 1}`
+                  });
+                }
+              } catch {
+                // ignore unreadable frame
+              }
+            }
+          }
+        }
+
+        // Step B: Primary — Real AI CLI Image Generation (AGY image-generator)
+        const generatedOptions: ThumbnailOption[] = [];
+        if (provider !== "local" && process.env.ATRIS_V2_DISABLE_CLI !== "1" && !this.closed && !ctx.isCancelled()) {
+          ctx.update({
+            progress: 70,
+            stage: language === "tr" ? "AI kapak görseli üretiliyor" : "Generating AI thumbnail image"
+          });
+          const aiOutPath = join(dirs.thumbs, `ai-thumb-${randomUUID().slice(0, 8)}.png`);
+          const imgPrompt = [
+            `Aspect ratio: ${project.aspectRatio}.`,
+            `Video title: "${thumbTitle}".`,
+            effectiveBrief ? `Creative brief: "${effectiveBrief}".` : "",
+            `Make it bold, high-contrast, expressive, clickable YouTube thumbnail style with readable text or punchy visual focus.`
+          ].filter(Boolean).join(" ");
+          const imgRes = await invokeAiCliImage({
+            provider,
+            model,
+            prompt: imgPrompt,
+            outputPath: aiOutPath,
+            referenceImagePath: extractedFrames[0]?.filePath ?? null,
+            cwd: settings.workspaceRoot,
+            timeoutMs: 180_000,
+            signal: ctx.signal
+          });
+          if (imgRes.ok) {
+            let finalPath = imgRes.filePath;
+            let mime = finalPath.toLowerCase().endsWith(".png")
+              ? "image/png"
+              : finalPath.toLowerCase().endsWith(".webp")
+                ? "image/webp"
+                : "image/jpeg";
+            try {
+              const st = await stat(finalPath);
+              if (st.size > 3.5 * 1024 * 1024) {
+                const compressedPath = join(dirs.thumbs, `ai-thumb-opt-${randomUUID().slice(0, 8)}.jpg`);
+                const reEncFilter = isShorts ? "scale=720:1280:force_original_aspect_ratio=decrease" : "scale=1280:720:force_original_aspect_ratio=decrease";
+                const cCode = await this.runCommandAsync(
+                  this.workspace.getFfmpegBin(),
+                  ["-y", "-i", finalPath, "-vf", reEncFilter, "-q:v", "3", compressedPath],
+                  20_000,
+                  ctx.signal
+                );
+                if (cCode === 0 && existsSync(compressedPath)) {
+                  finalPath = compressedPath;
+                  mime = "image/jpeg";
+                }
+              }
+              const imgBuf = await readFile(finalPath);
+              if (imgBuf.length > 0 && imgBuf.length <= 4 * 1024 * 1024) {
+                generatedOptions.push({
+                  id: `thumb-${randomUUID().slice(0, 8)}`,
+                  label: language === "tr" ? "AI Kapak" : "AI Thumbnail",
+                  style: "ai-generated",
+                  dataUrl: `data:${mime};base64,${imgBuf.toString("base64")}`
+                });
+              }
+            } catch {
+              // fallback to frames below
+            }
+          }
+        }
+
+        // Step C: Secondary — Real Gameplay Frames
+        for (const frame of extractedFrames) {
+          generatedOptions.push({
+            id: `thumb-${randomUUID().slice(0, 8)}`,
+            label: frame.label,
+            style: "frame",
+            dataUrl: frame.dataUrl
+          });
+        }
+
+        // Preserve existing custom / frame / ai-generated thumbnails (deduped, max 12)
+        const preservedExisting = current.thumbnailOptions.filter(
+          t => t.style === "custom" || t.style === "frame" || t.style === "ai-generated"
+        );
+        const seenDataUrls = new Set<string>();
+        const mergedOptions: ThumbnailOption[] = [];
+        for (const opt of [...generatedOptions, ...preservedExisting]) {
+          if (seenDataUrls.has(opt.dataUrl)) continue;
+          seenDataUrls.add(opt.dataUrl);
+          mergedOptions.push(opt);
+          if (mergedOptions.length >= 12) break;
+        }
+
+        const thumbnailOptions = mergedOptions.length > 0
+          ? mergedOptions
+          : generateThumbnailOptions(thumbTitle, project.aspectRatio, language, effectiveBrief);
+
         nextPkg = {
           ...nextPkg,
           thumbnailOptions,
@@ -3114,19 +3352,27 @@ export class AiEngine {
     });
   }
 
-  private buildAudioFilterArgs(audioProfile: AudioProfile, audioStreamCount: number, isSingleSegment: boolean): string[] {
+  private buildAudioFilterArgs(
+    audioProfile: AudioProfile,
+    audioStreamCount: number,
+    isSingleSegment: boolean,
+    isExternalAsset = false
+  ): string[] {
     if (audioStreamCount <= 0) return [];
-    const safeChain = YOUTUBE_AUDIO_MASTER_CHAIN;
-    const isObs4Track = audioProfile === "obs_game_discord_mic" || audioProfile === "obs_discord_game_mic";
+    if (isExternalAsset) {
+      return ["-af", YOUTUBE_ASSET_AUDIO_CHAIN, "-ar", "48000"];
+    }
+    const isObs4Track =
+      audioProfile === "obs_game_discord_mic" ||
+      audioProfile === "obs_discord_game_mic" ||
+      audioProfile === "auto";
     if (isSingleSegment && isObs4Track && audioStreamCount >= 4) {
-      // Mix stems 1+2+3 cleanly, skipping track 0 (OBS combined mix) to prevent double-mixing
-      const [g1, g2, g3] = audioProfile === "obs_game_discord_mic"
-        ? [0.85, 1.0, 1.15] // game, discord, mic
-        : [1.0, 0.85, 1.15]; // discord, game, mic
-      const filterComplex = `[0:a:1]volume=${g1}[a1];[0:a:2]volume=${g2}[a2];[0:a:3]volume=${g3}[a3];[a1][a2][a3]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,${safeChain}[aout]`;
+      const effectiveObsProfile: AudioProfile =
+        audioProfile === "auto" ? "obs_game_discord_mic" : audioProfile;
+      const filterComplex = buildObs4TrackMixFilter(0, effectiveObsProfile, "aout");
       return ["-filter_complex", filterComplex, "-map", "0:v:0", "-map", "[aout]", "-ar", "48000"];
     }
-    return ["-af", safeChain, "-ar", "48000"];
+    return ["-af", YOUTUBE_SINGLE_AUDIO_CHAIN, "-ar", "48000"];
   }
 
   private async runRenderJob(
@@ -3193,42 +3439,85 @@ export class AiEngine {
       let args: string[];
       if (resolvedSegments.length === 1) {
         const audioStreamCount = await this.probeAudioStreamCount(firstEntry.filePath);
-        const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, true);
-        args = [
-          "-y",
-          "-ss", String(firstEntry.seg.startSec),
-          "-to", String(firstEntry.seg.endSec),
-          "-i", firstEntry.filePath,
-          "-vf", vfFilter,
-          ...audioArgs,
-          "-c:v", "libx264",
-          "-preset", "veryfast",
-          "-crf", "23",
-          "-c:a", "aac",
-          "-ac", "2",
-          "-movflags", "+faststart",
-          outputPath
-        ];
+        const isExternal = Boolean(firstEntry.seg.assetPath && existsSync(firstEntry.seg.assetPath));
+        const isSingleObs4Track =
+          !isExternal &&
+          (audioProfile === "obs_game_discord_mic" ||
+            audioProfile === "obs_discord_game_mic" ||
+            audioProfile === "auto") &&
+          audioStreamCount >= 4;
+        if (isSingleObs4Track) {
+          const effectiveObsProfile: AudioProfile =
+            audioProfile === "auto" ? "obs_game_discord_mic" : audioProfile;
+          const filterComplex = `[0:v:0]${vfFilter}[vout];${buildObs4TrackMixFilter(0, effectiveObsProfile, "aout")}`;
+          args = [
+            "-y",
+            "-ss", String(firstEntry.seg.startSec),
+            "-to", String(firstEntry.seg.endSec),
+            "-i", firstEntry.filePath,
+            "-filter_complex", filterComplex,
+            "-map", "[vout]",
+            "-map", "[aout]",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-ar", "48000",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            outputPath
+          ];
+        } else {
+          const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, false, isExternal);
+          args = [
+            "-y",
+            "-ss", String(firstEntry.seg.startSec),
+            "-to", String(firstEntry.seg.endSec),
+            "-i", firstEntry.filePath,
+            "-vf", vfFilter,
+            ...audioArgs,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            outputPath
+          ];
+        }
       } else if (hasAssetPath || uniqueFiles.size > 1) {
-        // Normalize resolution, fps, pixel format, and 48kHz stereo audio per input for reliable multi-source concat
+        // Normalize resolution, fps, pixel format, and mastered 48kHz stereo audio per input
         const inputArgs: string[] = [];
         const filterParts: string[] = [];
         const concatInputs: string[] = [];
         for (let i = 0; i < resolvedSegments.length; i++) {
           const { seg, filePath } = resolvedSegments[i]!;
           const segDur = Math.max(0.5, round2(seg.endSec - seg.startSec));
+          const isExternal = Boolean(seg.assetPath && existsSync(seg.assetPath));
           inputArgs.push("-ss", String(seg.startSec), "-to", String(seg.endSec), "-i", filePath);
           const audioCount = await this.probeAudioStreamCount(filePath);
           filterParts.push(`[${i}:v]${vfFilter}[v${i}]`);
-          if (audioCount > 0) {
-            filterParts.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+          const isObs4Track =
+            !isExternal &&
+            (audioProfile === "obs_game_discord_mic" ||
+              audioProfile === "obs_discord_game_mic" ||
+              audioProfile === "auto") &&
+            audioCount >= 4;
+          if (isExternal && audioCount > 0) {
+            filterParts.push(`[${i}:a]${YOUTUBE_ASSET_AUDIO_CHAIN}[a${i}]`);
+          } else if (isObs4Track) {
+            const effectiveObsProfile: AudioProfile =
+              audioProfile === "auto" ? "obs_game_discord_mic" : audioProfile;
+            filterParts.push(buildObs4TrackMixFilter(i, effectiveObsProfile, `a${i}`));
+          } else if (audioCount > 0) {
+            filterParts.push(`[${i}:a]${YOUTUBE_SINGLE_AUDIO_CHAIN},aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
           } else {
             filterParts.push(`anullsrc=r=48000:cl=stereo:d=${segDur}[a${i}]`);
           }
           concatInputs.push(`[v${i}][a${i}]`);
         }
         filterParts.push(`${concatInputs.join("")}concat=n=${resolvedSegments.length}:v=1:a=1[vout][aout]`);
-        filterParts.push(`[aout]${YOUTUBE_AUDIO_MASTER_CHAIN}[afinal]`);
+        filterParts.push(`[aout]${YOUTUBE_SAFETY_LIMITER}[afinal]`);
         args = [
           "-y",
           ...inputArgs,
@@ -3248,7 +3537,11 @@ export class AiEngine {
         const audioStreamCount = firstMedia.hasAudio
           ? Math.max(1, await this.probeAudioStreamCount(firstEntry.filePath))
           : 0;
-        const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, false);
+        const isObs4Track =
+          (audioProfile === "obs_game_discord_mic" ||
+            audioProfile === "obs_discord_game_mic" ||
+            audioProfile === "auto") &&
+          audioStreamCount >= 4;
         const lines: string[] = [];
         for (const { seg, filePath } of resolvedSegments) {
           const escaped = filePath.replace(/'/g, "'\\''");
@@ -3257,21 +3550,45 @@ export class AiEngine {
           lines.push(`outpoint ${seg.endSec}`);
         }
         await writeFile(listFile, lines.join("\n"), "utf8");
-        args = [
-          "-y",
-          "-f", "concat",
-          "-safe", "0",
-          "-i", listFile,
-          "-vf", vfFilter,
-          ...audioArgs,
-          "-c:v", "libx264",
-          "-preset", "veryfast",
-          "-crf", "23",
-          "-c:a", "aac",
-          "-ac", "2",
-          "-movflags", "+faststart",
-          outputPath
-        ];
+        if (isObs4Track) {
+          const effectiveObsProfile: AudioProfile =
+            audioProfile === "auto" ? "obs_game_discord_mic" : audioProfile;
+          const filterComplex = `[0:v:0]${vfFilter}[vout];${buildObs4TrackMixFilter(0, effectiveObsProfile, "aout")}`;
+          args = [
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", listFile,
+            "-filter_complex", filterComplex,
+            "-map", "[vout]",
+            "-map", "[aout]",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-ar", "48000",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            outputPath
+          ];
+        } else {
+          const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, false);
+          args = [
+            "-y",
+            "-f", "concat",
+            "-safe", "0",
+            "-i", listFile,
+            "-vf", vfFilter,
+            ...audioArgs,
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-ac", "2",
+            "-movflags", "+faststart",
+            outputPath
+          ];
+        }
       }
 
       if (this.closed || ctx.isCancelled()) return;

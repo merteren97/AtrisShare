@@ -38,6 +38,7 @@ import {
   type V2Segment,
   type V2Settings,
   type V2YouTubeChannel,
+  type WhisperModelId,
   type YouTubePackage,
   type YouTubePermissions
 } from "./types.js";
@@ -127,6 +128,7 @@ export class V2Store {
         ai_provider TEXT NOT NULL DEFAULT 'auto',
         ai_model TEXT,
         audio_profile TEXT NOT NULL DEFAULT 'auto',
+        whisper_model TEXT NOT NULL DEFAULT 'large-v3-turbo-q5_0',
         update_mode TEXT NOT NULL DEFAULT 'notify',
         active_channel_id TEXT,
         updated_at TEXT NOT NULL
@@ -308,8 +310,8 @@ export class V2Store {
     const existing = this.db.prepare("SELECT id FROM v2_settings WHERE id = 1").get();
     if (!existing) {
       this.db.prepare(`
-        INSERT INTO v2_settings (id, workspace_root, import_mode, theme, language, ai_provider, ai_model, audio_profile, update_mode, active_channel_id, max_heavy_jobs, max_light_jobs, updated_at)
-        VALUES (1, ?, 'copy', 'dark', 'tr', 'auto', NULL, 'auto', 'notify', NULL, 1, 4, ?)
+        INSERT INTO v2_settings (id, workspace_root, import_mode, theme, language, ai_provider, ai_model, audio_profile, whisper_model, update_mode, active_channel_id, max_heavy_jobs, max_light_jobs, updated_at)
+        VALUES (1, ?, 'copy', 'dark', 'tr', 'auto', NULL, 'auto', 'large-v3-turbo-q5_0', 'notify', NULL, 1, 4, ?)
       `).run(this.defaultWorkspaceRoot, now());
     }
   }
@@ -329,6 +331,7 @@ export class V2Store {
     // Additive columns for existing databases
     this.ensureColumn("v2_settings", "ai_model", "TEXT");
     this.ensureColumn("v2_settings", "audio_profile", "TEXT NOT NULL DEFAULT 'auto'");
+    this.ensureColumn("v2_settings", "whisper_model", "TEXT NOT NULL DEFAULT 'large-v3-turbo-q5_0'");
     this.ensureColumn("v2_settings", "update_mode", "TEXT NOT NULL DEFAULT 'notify'");
     this.ensureColumn("v2_settings", "max_heavy_jobs", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("v2_settings", "max_light_jobs", "INTEGER NOT NULL DEFAULT 4");
@@ -414,6 +417,7 @@ export class V2Store {
       aiProvider: String(r.ai_provider) as AiProvider,
       aiModel: r.ai_model ? String(r.ai_model) : null,
       audioProfile: String(r.audio_profile ?? "auto") as AudioProfile,
+      whisperModel: (r.whisper_model ? String(r.whisper_model) : "large-v3-turbo-q5_0") as WhisperModelId,
       updateMode: String(r.update_mode ?? "notify") as UpdateMode,
       activeChannelId: r.active_channel_id ? String(r.active_channel_id) : null,
       updatedAt: String(r.updated_at)
@@ -428,6 +432,7 @@ export class V2Store {
     aiProvider?: AiProvider | undefined;
     aiModel?: string | null | undefined;
     audioProfile?: AudioProfile | undefined;
+    whisperModel?: WhisperModelId | undefined;
     updateMode?: UpdateMode | undefined;
     activeChannelId?: string | null | undefined;
   }): V2Settings {
@@ -440,15 +445,16 @@ export class V2Store {
       aiProvider: patch.aiProvider ?? current.aiProvider,
       aiModel: patch.aiModel !== undefined ? patch.aiModel : current.aiModel,
       audioProfile: patch.audioProfile ?? current.audioProfile,
+      whisperModel: patch.whisperModel ?? current.whisperModel,
       updateMode: patch.updateMode ?? current.updateMode,
       activeChannelId: patch.activeChannelId !== undefined ? patch.activeChannelId : current.activeChannelId,
       updatedAt: now()
     };
     this.db.prepare(`
       UPDATE v2_settings
-      SET workspace_root = ?, import_mode = ?, theme = ?, language = ?, ai_provider = ?, ai_model = ?, audio_profile = ?, update_mode = ?, active_channel_id = ?, updated_at = ?
+      SET workspace_root = ?, import_mode = ?, theme = ?, language = ?, ai_provider = ?, ai_model = ?, audio_profile = ?, whisper_model = ?, update_mode = ?, active_channel_id = ?, updated_at = ?
       WHERE id = 1
-    `).run(next.workspaceRoot, next.importMode, next.theme, next.language, next.aiProvider, next.aiModel, next.audioProfile, next.updateMode, next.activeChannelId, next.updatedAt);
+    `).run(next.workspaceRoot, next.importMode, next.theme, next.language, next.aiProvider, next.aiModel, next.audioProfile, next.whisperModel, next.updateMode, next.activeChannelId, next.updatedAt);
     return next;
   }
 

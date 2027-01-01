@@ -4,6 +4,7 @@ export const importModeSchema = z.enum(["copy", "move"]);
 export const themeSchema = z.enum(["dark", "light", "system"]);
 export const languageSchema = z.enum(["tr", "en"]);
 export const aiProviderSchema = z.enum(["auto", "local", "agy", "codex", "opencode"]);
+export const whisperModelSchema = z.enum(["large-v3-turbo-q5_0", "small", "base"]);
 export const audioProfileSchema = z.enum(["auto", "single", "obs_game_discord_mic", "obs_discord_game_mic"]);
 export const updateModeSchema = z.enum(["notify", "auto", "manual"]);
 export const aspectRatioSchema = z.enum(["9:16", "16:9"]);
@@ -16,6 +17,7 @@ export type ImportMode = z.infer<typeof importModeSchema>;
 export type ThemeMode = z.infer<typeof themeSchema>;
 export type Language = z.infer<typeof languageSchema>;
 export type AiProvider = z.infer<typeof aiProviderSchema>;
+export type WhisperModelId = z.infer<typeof whisperModelSchema>;
 export type AudioProfile = z.infer<typeof audioProfileSchema>;
 export type UpdateMode = z.infer<typeof updateModeSchema>;
 export type AspectRatio = z.infer<typeof aspectRatioSchema>;
@@ -157,10 +159,14 @@ export interface MediaToolsStatus {
   ffmpegSource: MediaToolSource;
   ffprobeSource: MediaToolSource;
   whisperSource: MediaToolSource;
+  whisperModel?: WhisperModelId | null;
+  whisperModelInstalled?: boolean;
+  installedWhisperModels?: WhisperModelId[];
 }
 
 export const installToolSchema = z.object({
-  tool: z.enum(["ffmpeg", "whisper", "all"])
+  tool: z.enum(["ffmpeg", "whisper", "all"]),
+  whisperModel: whisperModelSchema.optional()
 }).strict();
 
 export type InstallToolTarget = z.infer<typeof installToolSchema>["tool"];
@@ -173,6 +179,7 @@ export interface V2Settings {
   aiProvider: AiProvider;
   aiModel: string | null;
   audioProfile: AudioProfile;
+  whisperModel: WhisperModelId;
   updateMode: UpdateMode;
   activeChannelId: string | null;
   updatedAt: string;
@@ -186,6 +193,7 @@ export const updateSettingsSchema = z.object({
   aiProvider: aiProviderSchema.optional(),
   aiModel: z.string().trim().min(1).max(200).nullable().optional(),
   audioProfile: audioProfileSchema.optional(),
+  whisperModel: whisperModelSchema.optional(),
   updateMode: updateModeSchema.optional()
 }).strict();
 

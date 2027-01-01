@@ -8,7 +8,8 @@ import { basename, delimiter, extname, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { V2Store } from "./store.js";
-import type { ImportMode, MediaToolSource, MediaToolsStatus, ThumbnailOption, V2Media, V2ProjectDetail, V2Segment } from "./types.js";
+import type { ImportMode, MediaToolSource, MediaToolsStatus, ThumbnailOption, V2Media, V2ProjectDetail, V2Segment, WhisperModelId } from "./types.js";
+import { listInstalledWhisperModels } from "./media-analyzer.js";
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_CUSTOM_THUMB_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -167,10 +168,16 @@ export function resolveMediaToolBinary(
   return { path: null, source: null };
 }
 
-export function detectMediaToolsStatus(dataDirectory: string): MediaToolsStatus {
+export function detectMediaToolsStatus(
+  dataDirectory: string,
+  preferredWhisperModel: WhisperModelId | null = null
+): MediaToolsStatus {
   const ffmpeg = resolveMediaToolBinary("ffmpeg", dataDirectory);
   const ffprobe = resolveMediaToolBinary("ffprobe", dataDirectory);
   const whisper = resolveMediaToolBinary("whisper", dataDirectory);
+  const installedWhisperModels = dataDirectory ? listInstalledWhisperModels(dataDirectory) : [];
+  const activeWhisperModel = preferredWhisperModel ?? "large-v3-turbo-q5_0";
+  const whisperModelInstalled = installedWhisperModels.includes(activeWhisperModel);
   return {
     ffmpeg: ffmpeg.path,
     ffprobe: ffprobe.path,
@@ -180,7 +187,10 @@ export function detectMediaToolsStatus(dataDirectory: string): MediaToolsStatus 
     whisperAvailable: Boolean(whisper.path),
     ffmpegSource: ffmpeg.source,
     ffprobeSource: ffprobe.source,
-    whisperSource: whisper.source
+    whisperSource: whisper.source,
+    whisperModel: activeWhisperModel,
+    whisperModelInstalled,
+    installedWhisperModels
   };
 }
 
@@ -198,7 +208,7 @@ export class WorkspaceManager {
   }
 
   getMediaToolsStatus(): MediaToolsStatus {
-    return detectMediaToolsStatus(this.store.getDataDirectory());
+    return detectMediaToolsStatus(this.store.getDataDirectory(), this.store.getSettings().whisperModel);
   }
 
   getFfmpegBin(): string {

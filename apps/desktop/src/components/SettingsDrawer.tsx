@@ -27,6 +27,7 @@ import type {
   ThemeMode,
   UpdateMode,
   UpdateStatus,
+  WhisperModelId,
   YouTubeHubState
 } from "../lib/types.ts";
 
@@ -55,7 +56,7 @@ interface SettingsDrawerProps {
   onChangeWorkspace: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenOAuthModal: () => void;
-  onInstallTool: (tool: "ffmpeg" | "whisper" | "all") => void;
+  onInstallTool: (tool: "ffmpeg" | "whisper" | "all", whisperModel?: WhisperModelId) => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onPreviewUpdatePopover?: () => void;
@@ -497,6 +498,82 @@ export function SettingsDrawer({
                           );
                         })}
                       </div>
+
+                      {/* Whisper Speech Model Selector */}
+                      {(() => {
+                        const modelIds: WhisperModelId[] = [
+                          "large-v3-turbo-q5_0",
+                          "small",
+                          "base"
+                        ];
+                        const activeModel: WhisperModelId =
+                          settings?.whisperModel ?? "large-v3-turbo-q5_0";
+                        const installedModels = tools?.installedWhisperModels ?? [];
+                        const activeInstalled = installedModels.includes(activeModel);
+                        return (
+                          <div className="mt-3 space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                            <span className="block text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                              {dict.settings.whisperModelLabel}
+                            </span>
+                            <div className="space-y-1.5">
+                              {modelIds.map((modelId) => {
+                                const selected = activeModel === modelId;
+                                const isInstalled = installedModels.includes(modelId);
+                                const meta = dict.settings.whisperModels[modelId];
+                                return (
+                                  <button
+                                    key={modelId}
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateSettings({ whisperModel: modelId })
+                                    }
+                                    className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left transition-colors ${
+                                      selected
+                                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
+                                    }`}
+                                  >
+                                    <div className="min-w-0">
+                                      <div className="text-[12px] font-semibold text-[var(--text-primary)]">
+                                        {meta.name}
+                                      </div>
+                                      <div className="truncate text-[10.5px] text-[var(--text-muted)]">
+                                        {meta.hint}
+                                      </div>
+                                    </div>
+                                    {isInstalled && (
+                                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                                        {dict.settings.whisperModelInstalled}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {!activeInstalled && (
+                              <button
+                                type="button"
+                                disabled={installingTool}
+                                onClick={() => onInstallTool("whisper", activeModel)}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-2 text-[11.5px] font-semibold text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-55"
+                              >
+                                {installingTool ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    {dict.settings.installingTool}
+                                  </>
+                                ) : (
+                                  <>
+                                    <Download className="h-3.5 w-3.5" />
+                                    {dict.settings.whisperModelDownload}
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </>
                   );
                 })()}

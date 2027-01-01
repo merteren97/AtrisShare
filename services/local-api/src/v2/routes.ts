@@ -71,7 +71,7 @@ export async function handleV2Route(
   // ---- Media Tools 1-Click Install ----
   if (path === "/api/v2/tools/install" && method === "POST") {
     const input = installToolSchema.parse(await ctx.readJson());
-    const job = ctx.aiEngine.startToolInstall(input.tool);
+    const job = ctx.aiEngine.startToolInstall(input.tool, input.whisperModel);
     ctx.sendJson(202, job);
     return true;
   }

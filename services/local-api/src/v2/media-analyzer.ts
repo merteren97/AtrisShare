@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import type { WhisperModelId } from "./types.js";
 
 export type MomentKind = "comedy" | "action" | "reaction" | "story";
 
@@ -32,12 +33,13 @@ export interface MediaAnalysisStats {
 }
 
 export interface MediaAnalysisResult {
-  schemaVersion: 1;
+  schemaVersion: 2;
   mediaId: string;
   fileSize: number;
   mtimeMs: number;
   audioProfile: string;
   language: "tr" | "en";
+  whisperModel?: WhisperModelId | null;
   waveform: number[]; // up to 240 normalized ints 0..100
   moments: MediaMomentCandidate[]; // up to 80 ranked moments (score desc)
   stats: MediaAnalysisStats;
@@ -54,6 +56,7 @@ export interface AnalyzeMediaOptions {
   };
   audioProfile: string;
   language: "tr" | "en";
+  whisperModel?: WhisperModelId | null | undefined;
   ffmpegBin: string;
   ffprobeBin: string;
   whisperBin: string | null;
@@ -64,14 +67,27 @@ export interface AnalyzeMediaOptions {
 }
 
 const MIN_WHISPER_MODEL_BYTES = 10 * 1024 * 1024;
+const DEFAULT_WHISPER_MODEL: WhisperModelId = "large-v3-turbo-q5_0";
+const WHISPER_MODEL_FILES: Record<WhisperModelId, { filename: string; url: string }> = {
+  "large-v3-turbo-q5_0": {
+    filename: "ggml-large-v3-turbo-q5_0.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+  },
+  small: {
+    filename: "ggml-small.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin"
+  },
+  base: {
+    filename: "ggml-base.bin",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+  }
+};
 const WHISPER_MODEL_PRIORITY = [
   "ggml-large-v3-turbo-q5_0.bin",
   "ggml-small.bin",
   "ggml-base.bin",
   "ggml-tiny.bin"
 ];
-const WHISPER_BASE_MODEL_URL =
-  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
 const AUDIO_SAMPLE_RATE = 8000;
 const AUDIO_FRAME_SAMPLES = 800; // 100ms at 8 kHz
@@ -81,17 +97,20 @@ const MOTION_HEIGHT = 90;
 const MOTION_FRAME_BYTES = MOTION_WIDTH * MOTION_HEIGHT; // 14,400 bytes
 const LOW_MOTION_DIFF_THRESHOLD = 2.6;
 const WAVEFORM_MAX_BUCKETS = 240;
-const MAX_WHISPER_WINDOWS = 16;
+const MAX_WHISPER_WINDOWS = 36;
 const MAX_FINAL_MOMENTS = 80;
 
 const AUDIO_SCAN_TIMEOUT_MS = 10 * 60 * 1000;
 const MOTION_SCAN_TIMEOUT_MS = 10 * 60 * 1000;
-const WHISPER_DOWNLOAD_TIMEOUT_MS = 5 * 60 * 1000;
-const WHISPER_WINDOW_TIMEOUT_MS = 30 * 1000;
+const WHISPER_DOWNLOAD_TIMEOUT_MS = 15 * 60 * 1000;
+const WHISPER_WINDOW_TIMEOUT_MS = 45 * 1000;
 const FFPROBE_TIMEOUT_MS = 30 * 1000;
 
+const LAUGHTER_MARKER_PATTERN =
+  /\((?:gülüşme\w*|gülme\w*|kahkaha\w*|laughter|laughs?|chuckles?|giggles?)\)|\[(?:gülüşme\w*|gülme\w*|kahkaha\w*|laughter|laughs?)\]/iu;
+
 const FUNNY_PATTERN =
-  /\b(haha+|hehe+|sjsj+|komik|güldüm|gülüyor|kahkaha|saçma|rezalet|şaka|espri|patladım|öldüm|yapma|yok artık|nasıl ya|funny|hilarious|laugh|lol|lmao|wtf|bro|no way|dead|bruh)\b/iu;
+  /\b(gülüşme\w*|kahkaha\w*|komik|güldüm|gülüyor|saçma|rezalet|şaka|espri|patladım|öldüm|yapma|yok artık|nasıl ya|ne alaka|ne yaptın|tersten|oğlum|lan|abi|haha+|hehe+|sjsj+|funny|hilarious|laugh|lol|lmao|wtf|no way|bruh)\b/iu;
 const ACTION_PATTERN =
   /\b(koş|kaç|vur|ateş|patla|yandı|yanıyor|ölüyor|öldü|kurtar|geliyor|saldır|hızlı|acil|panik|yetiş|düşüyor|run|shoot|fire|bomb|panic|watch out|help|hurry|attack|kill|clutch|save|boss|dead|burn)\b/iu;
 const STORY_PATTERN =
@@ -139,38 +158,82 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
   await rename(tmpPath, filePath);
 }
 
-function cleanWhisperTranscript(raw: string): string {
+export function cleanWhisperTranscript(raw: string): { text: string; hasLaughter: boolean } {
+  const hasLaughter = LAUGHTER_MARKER_PATTERN.test(raw);
   const lines = raw
     .split(/\r?\n/g)
-    .map((line) => line.replace(/\[[^\]]*\]/g, " ").replace(/\s+/g, " ").trim())
+    .map((line) =>
+      line
+        .replace(/\[[^\]]*\]/g, " ")
+        .replace(/\([^)]*\)/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
     .filter((line) => line.length > 0);
   const kept = lines.filter((line) => {
     if (line.length < 2) return false;
     return !HALLUCINATION_PATTERNS.some((pattern) => pattern.test(line));
   });
   const joined = kept.join(" ").replace(/\s+/g, " ").trim();
-  if (joined.length < 2) return "";
-  if (HALLUCINATION_PATTERNS.some((pattern) => pattern.test(joined))) return "";
-  return joined.slice(0, 420);
+  if (joined.length < 2) return { text: "", hasLaughter };
+  if (HALLUCINATION_PATTERNS.some((pattern) => pattern.test(joined))) {
+    return { text: "", hasLaughter };
+  }
+  return { text: joined.slice(0, 420), hasLaughter };
 }
 
-export function resolveWhisperModelPath(dataDirectory: string): string | null {
-  const candidateDirs = [
+function whisperCandidateDirs(dataDirectory: string): string[] {
+  return [
     join(dataDirectory, "tools", "whisper", "models"),
     join(dataDirectory, "tools", "whisper")
   ];
+}
+
+function isValidWhisperModelFile(fullPath: string): boolean {
+  try {
+    const st = statSync(fullPath);
+    return st.isFile() && st.size > MIN_WHISPER_MODEL_BYTES;
+  } catch {
+    return false;
+  }
+}
+
+export function listInstalledWhisperModels(dataDirectory: string): WhisperModelId[] {
+  const dirs = whisperCandidateDirs(dataDirectory);
+  const installed: WhisperModelId[] = [];
+  const ids: WhisperModelId[] = ["large-v3-turbo-q5_0", "small", "base"];
+  for (const id of ids) {
+    const filename = WHISPER_MODEL_FILES[id].filename;
+    if (dirs.some((dir) => existsSync(dir) && isValidWhisperModelFile(join(dir, filename)))) {
+      installed.push(id);
+    }
+  }
+  return installed;
+}
+
+export function resolveWhisperModelPath(
+  dataDirectory: string,
+  preferredModel?: WhisperModelId | null
+): string | null {
+  const candidateDirs = whisperCandidateDirs(dataDirectory);
+
+  if (preferredModel && WHISPER_MODEL_FILES[preferredModel]) {
+    const preferredFilename = WHISPER_MODEL_FILES[preferredModel].filename;
+    for (const dir of candidateDirs) {
+      if (!existsSync(dir)) continue;
+      const fullPath = join(dir, preferredFilename);
+      if (isValidWhisperModelFile(fullPath)) {
+        return fullPath;
+      }
+    }
+  }
 
   for (const dir of candidateDirs) {
     if (!existsSync(dir)) continue;
     for (const name of WHISPER_MODEL_PRIORITY) {
       const fullPath = join(dir, name);
-      try {
-        const st = statSync(fullPath);
-        if (st.isFile() && st.size > MIN_WHISPER_MODEL_BYTES) {
-          return fullPath;
-        }
-      } catch {
-        // ignore missing/unreadable candidate
+      if (isValidWhisperModelFile(fullPath)) {
+        return fullPath;
       }
     }
     try {
@@ -180,13 +243,8 @@ export function resolveWhisperModelPath(dataDirectory: string): string | null {
         .sort();
       for (const entry of fallback) {
         const fullPath = join(dir, entry);
-        try {
-          const st = statSync(fullPath);
-          if (st.isFile() && st.size > MIN_WHISPER_MODEL_BYTES) {
-            return fullPath;
-          }
-        } catch {
-          // ignore
+        if (isValidWhisperModelFile(fullPath)) {
+          return fullPath;
         }
       }
     } catch {
@@ -199,13 +257,20 @@ export function resolveWhisperModelPath(dataDirectory: string): string | null {
 
 export async function ensureWhisperModel(
   dataDirectory: string,
+  preferredModel: WhisperModelId = DEFAULT_WHISPER_MODEL,
   signal?: AbortSignal
 ): Promise<string | null> {
-  const existing = resolveWhisperModelPath(dataDirectory);
-  if (existing) return existing;
+  const modelMeta = WHISPER_MODEL_FILES[preferredModel] ?? WHISPER_MODEL_FILES[DEFAULT_WHISPER_MODEL];
+  const candidateDirs = whisperCandidateDirs(dataDirectory);
+  for (const dir of candidateDirs) {
+    const exact = join(dir, modelMeta.filename);
+    if (existsSync(dir) && isValidWhisperModelFile(exact)) {
+      return exact;
+    }
+  }
 
   const modelsDir = join(dataDirectory, "tools", "whisper", "models");
-  const targetPath = join(modelsDir, "ggml-base.bin");
+  const targetPath = join(modelsDir, modelMeta.filename);
   const partPath = `${targetPath}.part`;
 
   const timeoutController = new AbortController();
@@ -216,12 +281,12 @@ export async function ensureWhisperModel(
 
   try {
     await mkdir(modelsDir, { recursive: true });
-    const response = await fetch(WHISPER_BASE_MODEL_URL, {
+    const response = await fetch(modelMeta.url, {
       redirect: "follow",
       signal: combinedSignal
     });
     if (!response.ok || !response.body) {
-      return null;
+      return resolveWhisperModelPath(dataDirectory, preferredModel);
     }
 
     const webStream = response.body as unknown as import("node:stream/web").ReadableStream<Uint8Array>;
@@ -232,14 +297,14 @@ export async function ensureWhisperModel(
     const st = await stat(partPath);
     if (!st.isFile() || st.size <= MIN_WHISPER_MODEL_BYTES) {
       await unlink(partPath).catch(() => {});
-      return null;
+      return resolveWhisperModelPath(dataDirectory, preferredModel);
     }
 
     await rename(partPath, targetPath);
     return targetPath;
   } catch {
     await unlink(partPath).catch(() => {});
-    return null;
+    return resolveWhisperModelPath(dataDirectory, preferredModel);
   } finally {
     clearTimeout(timer);
   }
@@ -249,7 +314,8 @@ export async function loadCachedAnalysis(
   projectDir: string,
   media: { id: string; filePath: string },
   audioProfile: string,
-  language: "tr" | "en"
+  language: "tr" | "en",
+  whisperModel?: string | null
 ): Promise<MediaAnalysisResult | null> {
   try {
     const cacheFile = analysisCachePath(projectDir, media.id);
@@ -259,12 +325,13 @@ export async function loadCachedAnalysis(
     ]);
     const parsed = JSON.parse(raw) as Partial<MediaAnalysisResult>;
     if (
-      parsed.schemaVersion !== 1 ||
+      parsed.schemaVersion !== 2 ||
       parsed.mediaId !== media.id ||
       parsed.fileSize !== fileStat.size ||
       parsed.mtimeMs !== fileStat.mtimeMs ||
       parsed.audioProfile !== audioProfile ||
       parsed.language !== language ||
+      (whisperModel && parsed.whisperModel && parsed.whisperModel !== whisperModel) ||
       !Array.isArray(parsed.waveform) ||
       !Array.isArray(parsed.moments) ||
       !parsed.stats
@@ -399,15 +466,15 @@ function normalizeTrackEnergy(
   const positiveBurst = burst.filter((v) => v > 0.00005);
   const positivePeak = peak.filter((v) => v > 0.0001);
 
-  const rmsP90 = Math.max(computePercentile(positiveRms, 0.9), 0.0015);
-  const burstP90 = Math.max(computePercentile(positiveBurst, 0.9), 0.0008);
-  const peakP90 = Math.max(computePercentile(positivePeak, 0.9), 0.005);
+  const rmsP95 = Math.max(computePercentile(positiveRms, 0.95), 0.0015);
+  const burstP95 = Math.max(computePercentile(positiveBurst, 0.95), 0.0008);
+  const peakP95 = Math.max(computePercentile(positivePeak, 0.95), 0.005);
 
-  const rmsNorm = rms.map((v) => clamp(v / rmsP90, 0, 1.5));
-  const burstNorm = burst.map((v) => clamp(v / burstP90, 0, 1.5));
-  const peakNorm = peak.map((v) => clamp(v / peakP90, 0, 1.5));
+  const rmsNorm = rms.map((v) => clamp(v / rmsP95, 0, 1.0));
+  const burstNorm = burst.map((v) => clamp(v / burstP95, 0, 1.0));
+  const peakNorm = peak.map((v) => clamp(v / peakP95, 0, 1.0));
 
-  const activeThreshold = Math.max(rmsP90 * 0.22, 0.0018);
+  const activeThreshold = Math.max(rmsP95 * 0.22, 0.0018);
   const active = rms.map((v) => v >= activeThreshold);
 
   return { rms, peak, burst, rmsNorm, burstNorm, peakNorm, active };
@@ -681,25 +748,27 @@ function buildWaveform(
   return result;
 }
 
-function pickPrimaryKind(scores: {
+export function pickPrimaryKind(scores: {
   comedy: number;
   action: number;
   reaction: number;
   story: number;
 }): MomentKind {
+  // Tie-break priority: comedy > action > story > reaction
   const entries: Array<[MomentKind, number]> = [
-    ["reaction", scores.reaction],
-    ["action", scores.action],
     ["comedy", scores.comedy],
-    ["story", scores.story]
+    ["action", scores.action],
+    ["story", scores.story],
+    ["reaction", scores.reaction]
   ];
   entries.sort((a, b) => b[1] - a[1]);
   return entries[0]?.[0] ?? "reaction";
 }
 
-function computeBaseScore(
+export function computeBaseScore(
   scores: { comedy: number; action: number; reaction: number; story: number },
-  lowMotion: boolean
+  lowMotion: boolean,
+  reasons: string[] = []
 ): { score: number; penalized: boolean } {
   const top = Math.max(scores.comedy, scores.action, scores.reaction, scores.story);
   const avgTopTwo = (() => {
@@ -710,8 +779,11 @@ function computeBaseScore(
   })();
   let score = top * 0.72 + avgTopTwo * 0.28;
   let penalized = false;
-  if (lowMotion && scores.comedy < 65 && scores.reaction < 80) {
-    score -= 22;
+  if (lowMotion) {
+    const isStrongComedy =
+      scores.comedy >= 75 &&
+      (reasons.includes("whisper_laughter") || reasons.includes("speech_funny"));
+    score -= isStrongComedy ? 8 : 26;
     penalized = true;
   }
   return { score: Math.round(clamp(score, 0, 100)), penalized };
@@ -727,7 +799,7 @@ async function transcribeWindow(
   startSec: number,
   endSec: number,
   signal?: AbortSignal
-): Promise<string> {
+): Promise<{ text: string; hasLaughter: boolean }> {
   const windowDur = Math.max(1, endSec - startSec);
   const tempDir = await mkdtemp(join(tmpdir(), "atris-whisper-"));
   const wavPath = join(tempDir, "window.wav");
@@ -769,18 +841,23 @@ async function transcribeWindow(
       WHISPER_WINDOW_TIMEOUT_MS,
       signal
     );
-    if (extract.code !== 0) return "";
+    if (extract.code !== 0) return { text: "", hasLaughter: false };
+
+    const threads = String(Math.min(8, Math.max(2, cpus().length)));
+    const promptText = language === "tr"
+      ? "Türkçe oyun videosu konuşmaları, sohbet, şakalar, gülüşmeler, takım oyunu."
+      : "Gaming commentary, jokes, laughter, reactions, co-op banter.";
 
     const whisper = await runCommandCapture(
       whisperBin,
-      ["-m", modelPath, "-f", wavPath, "-l", language, "-nt", "-np"],
+      ["-m", modelPath, "-f", wavPath, "-l", language, "-t", threads, "--prompt", promptText, "-nt", "-np"],
       WHISPER_WINDOW_TIMEOUT_MS,
       signal
     );
-    if (whisper.code !== 0) return "";
+    if (whisper.code !== 0) return { text: "", hasLaughter: false };
     return cleanWhisperTranscript(whisper.stdout);
   } catch {
-    return "";
+    return { text: "", hasLaughter: false };
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -794,6 +871,7 @@ export async function analyzeMedia(
     media,
     audioProfile,
     language,
+    whisperModel = DEFAULT_WHISPER_MODEL,
     ffmpegBin,
     ffprobeBin,
     whisperBin,
@@ -803,8 +881,10 @@ export async function analyzeMedia(
     onProgress
   } = options;
 
+  const preferredWhisperModel: WhisperModelId = whisperModel ?? DEFAULT_WHISPER_MODEL;
+
   if (!force) {
-    const cached = await loadCachedAnalysis(projectDir, media, audioProfile, language);
+    const cached = await loadCachedAnalysis(projectDir, media, audioProfile, language, preferredWhisperModel);
     if (cached) {
       onProgress?.(100, "cache_hit");
       return cached;
@@ -892,9 +972,9 @@ export async function analyzeMedia(
 
   const waveform = buildWaveform(durationSec, combinedRmsNorm);
 
-  // Adaptive motion normalization
+  // Adaptive motion normalization (p95, clamped to [0, 1.0])
   const positiveMotion = motion.motionBySec.filter((v) => v > 0.1);
-  const motionP90 = Math.max(computePercentile(positiveMotion, 0.9), 8.0);
+  const motionP95 = Math.max(computePercentile(positiveMotion, 0.95), 8.0);
 
   // Scan every 3 seconds for candidate windows
   interface InternalCandidate extends MediaMomentCandidate {
@@ -956,8 +1036,8 @@ export async function analyzeMedia(
     const avgRms = sumRms / span;
     const avgBurst = sumBurst / span;
     const avgMotion = motionSamples > 0 ? sumMotion / motionSamples : 0;
-    const motionNormAvg = motion.scanned ? clamp(avgMotion / motionP90, 0, 1.3) : 0.45;
-    const motionNormMax = motion.scanned ? clamp(maxMotion / motionP90, 0, 1.3) : 0.45;
+    const motionNormAvg = motion.scanned ? clamp(avgMotion / motionP95, 0, 1.0) : 0.45;
+    const motionNormMax = motion.scanned ? clamp(maxMotion / motionP95, 0, 1.0) : 0.45;
     const speechRatio = activeSecs / span;
     const turnRatio = clamp(turns / 4, 0, 1);
     const overlapRatio = clamp(overlaps / 3, 0, 1);
@@ -973,38 +1053,35 @@ export async function analyzeMedia(
     }
     if (lowMotion) reasons.push("low_motion");
 
+    const rawAction = motionNormMax * 38 + motionNormAvg * 26 + maxPeak * 16 + maxBurst * 12;
     const scores = {
       reaction: Math.round(
         clamp(
-          maxBurst * 36 + maxRms * 24 + overlapRatio * 20 + turnRatio * 12 + maxPeak * 12,
+          maxBurst * 32 + maxPeak * 28 + maxRms * 18 + overlapRatio * 14,
           0,
           100
         )
       ),
       action: Math.round(
-        clamp(
-          motionNormMax * 40 + motionNormAvg * 24 + maxPeak * 22 + maxBurst * 18,
-          0,
-          100
-        )
+        clamp(lowMotion ? Math.min(rawAction, 32) : rawAction, 0, 100)
       ),
       comedy: Math.round(
         clamp(
-          overlapRatio * 34 + turnRatio * 26 + avgBurst * 26 + maxBurst * 18 + (speechRatio > 0.4 ? 10 : 0),
+          overlapRatio * 28 + turnRatio * 24 + avgBurst * 22 + (speechRatio > 0.35 ? 12 : 0),
           0,
           100
         )
       ),
       story: Math.round(
         clamp(
-          speechRatio * 48 + turnRatio * 22 + avgRms * 22 + (lowMotion ? 0 : 10),
+          speechRatio * 42 + turnRatio * 20 + (avgRms > 0.25 && maxBurst < 0.7 ? 16 : 6) + (lowMotion ? 0 : 8),
           0,
           100
         )
       )
     };
 
-    const { score, penalized } = computeBaseScore(scores, lowMotion);
+    const { score, penalized } = computeBaseScore(scores, lowMotion, reasons);
     const startSec = round2(Math.max(0, peakSec - 10));
     const endSec = round2(Math.min(durationSec, peakSec + 12));
 
@@ -1037,13 +1114,13 @@ export async function analyzeMedia(
     if (initialPool.length >= 120) break;
   }
 
-  // Optional real Whisper pass on up to 16 distributed peaks
+  // Optional real Whisper pass on up to 36 distributed peaks
   let modelPath: string | null = null;
   if (whisperBin && process.env.ATRIS_V2_DISABLE_WHISPER !== "1" && tracksAnalyzed.length > 0) {
-    modelPath = resolveWhisperModelPath(dataDirectory);
+    modelPath = resolveWhisperModelPath(dataDirectory, preferredWhisperModel);
     if (!modelPath && !signal?.aborted) {
       onProgress?.(74, "whisper_model_download");
-      modelPath = await ensureWhisperModel(dataDirectory, signal);
+      modelPath = await ensureWhisperModel(dataDirectory, preferredWhisperModel, signal);
     }
   }
   let whisperUsed = false;
@@ -1051,12 +1128,12 @@ export async function analyzeMedia(
   if (whisperBin && modelPath && initialPool.length > 0) {
     onProgress?.(75, "whisper_transcribe");
     const selected = new Map<string, InternalCandidate>();
-    const eighths = 8;
+    const twelfths = 12;
 
-    // Ensure coverage across the whole recording (1 per eighth when available)
-    for (let e = 0; e < eighths; e += 1) {
-      const lo = (durationSec * e) / eighths;
-      const hi = (durationSec * (e + 1)) / eighths;
+    // Ensure coverage across the whole recording (1 per 12th when available)
+    for (let e = 0; e < twelfths; e += 1) {
+      const lo = (durationSec * e) / twelfths;
+      const hi = (durationSec * (e + 1)) / twelfths;
       const inSlice = initialPool.find(
         (c) => c.peakSec >= lo && c.peakSec < hi && !selected.has(c.id)
       );
@@ -1081,7 +1158,7 @@ export async function analyzeMedia(
 
       const wStart = Math.max(0, cand.peakSec - 8);
       const wEnd = Math.min(durationSec, cand.peakSec + 10);
-      const transcript = await transcribeWindow(
+      const { text: transcript, hasLaughter } = await transcribeWindow(
         ffmpegBin,
         whisperBin,
         modelPath,
@@ -1093,28 +1170,37 @@ export async function analyzeMedia(
         signal
       );
 
-      if (transcript.length > 0) {
+      if (transcript.length > 0 || hasLaughter) {
         whisperUsed = true;
-        cand.transcript = transcript;
-        if (FUNNY_PATTERN.test(transcript)) {
-          cand.scores.comedy = Math.round(clamp(cand.scores.comedy + 24, 0, 100));
+        if (transcript.length > 0) {
+          cand.transcript = transcript;
+        }
+        if (hasLaughter) {
+          cand.scores.comedy = Math.round(clamp(cand.scores.comedy + 30, 0, 100));
+          if (!cand.reasons.includes("whisper_laughter")) cand.reasons.push("whisper_laughter");
+        }
+        if (transcript.length > 0 && FUNNY_PATTERN.test(transcript)) {
+          cand.scores.comedy = Math.round(clamp(cand.scores.comedy + 22, 0, 100));
           if (!cand.reasons.includes("speech_funny")) cand.reasons.push("speech_funny");
         }
-        if (ACTION_PATTERN.test(transcript)) {
-          cand.scores.action = Math.round(clamp(cand.scores.action + 20, 0, 100));
+        if (transcript.length > 0 && ACTION_PATTERN.test(transcript)) {
+          cand.scores.action = Math.round(clamp(cand.scores.action + 18, 0, 100));
           if (!cand.reasons.includes("speech_action")) cand.reasons.push("speech_action");
         }
-        if (STORY_PATTERN.test(transcript)) {
-          cand.scores.story = Math.round(clamp(cand.scores.story + 20, 0, 100));
+        if (transcript.length > 0 && STORY_PATTERN.test(transcript)) {
+          cand.scores.story = Math.round(clamp(cand.scores.story + 24, 0, 100));
           if (!cand.reasons.includes("speech_story")) cand.reasons.push("speech_story");
         }
-        if (REACTION_PATTERN.test(transcript)) {
-          cand.scores.reaction = Math.round(clamp(cand.scores.reaction + 18, 0, 100));
+        if (transcript.length >= 45) {
+          cand.scores.story = Math.round(clamp(cand.scores.story + 12, 0, 100));
+        }
+        if (transcript.length > 0 && REACTION_PATTERN.test(transcript)) {
+          cand.scores.reaction = Math.round(clamp(cand.scores.reaction + 14, 0, 100));
           if (!cand.reasons.includes("speech_reaction")) cand.reasons.push("speech_reaction");
         }
 
         cand.kind = pickPrimaryKind(cand.scores);
-        const rescored = computeBaseScore(cand.scores, cand.lowMotion);
+        const rescored = computeBaseScore(cand.scores, cand.lowMotion, cand.reasons);
         cand.score = rescored.score;
         cand.penalizedLowMotion = rescored.penalized;
       }
@@ -1152,12 +1238,13 @@ export async function analyzeMedia(
   }
 
   const result: MediaAnalysisResult = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     mediaId: media.id,
     fileSize: fileStat.size,
     mtimeMs: fileStat.mtimeMs,
     audioProfile,
     language,
+    whisperModel: preferredWhisperModel,
     waveform,
     moments: finalMoments,
     stats: {

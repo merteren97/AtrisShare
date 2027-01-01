@@ -2222,7 +2222,7 @@ describe("AtrisShare v2 backend API", () => {
       assert.equal(getAnalysisAfter.status, 200);
       const analysisData = await getAnalysisAfter.json();
       assert.ok(analysisData.analysis);
-      assert.equal(analysisData.analysis.schemaVersion, 1);
+      assert.equal(analysisData.analysis.schemaVersion, 2);
 
       // 4. QC POST + GET cached
       const qcRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/${media.id}/qc`, { force: true });
@@ -2312,5 +2312,92 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(finalProj.segments[1].label, "Kanal İntrosu");
     assert.equal(finalProj.segments[1].assetPath, introFile);
     assert.equal(finalProj.segments[2].label, "Bölüm 1");
+  });
+
+  it("persists whisperModel setting and exposes installedWhisperModels in mediaTools", async () => {
+    const { origin, token } = await boot();
+
+    const initialRes = await request(origin, token, "GET", "/api/v2/settings");
+    assert.equal(initialRes.status, 200);
+    const initial = await initialRes.json();
+    assert.equal(initial.whisperModel, "large-v3-turbo-q5_0");
+    assert.equal(initial.mediaTools.whisperModel, "large-v3-turbo-q5_0");
+    assert.equal(initial.mediaTools.whisperModelInstalled, false);
+    assert.deepEqual(initial.mediaTools.installedWhisperModels, []);
+
+    const patchSmall = await request(origin, token, "PATCH", "/api/v2/settings", {
+      whisperModel: "small"
+    });
+    assert.equal(patchSmall.status, 200);
+    assert.equal((await patchSmall.json()).whisperModel, "small");
+
+    const afterGet = await (await request(origin, token, "GET", "/api/v2/settings")).json();
+    assert.equal(afterGet.whisperModel, "small");
+    assert.equal(afterGet.mediaTools.whisperModel, "small");
+
+    const patchBase = await request(origin, token, "PATCH", "/api/v2/settings", {
+      whisperModel: "base"
+    });
+    assert.equal(patchBase.status, 200);
+    assert.equal((await patchBase.json()).whisperModel, "base");
+
+    const invalidRes = await request(origin, token, "PATCH", "/api/v2/settings", {
+      whisperModel: "nonexistent-model"
+    });
+    assert.equal(invalidRes.status, 400);
+  });
+
+  it("package/generate thumbnails extracts real JPEG frames from project video instead of flat SVG boxes", async (t) => {
+    const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0;
+    if (!hasFfmpeg) {
+      t.skip("ffmpeg not available in PATH");
+      return;
+    }
+
+    const { dir, origin, token } = await boot();
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Gerçek Kare Kapak",
+      format: "long"
+    })).json();
+
+    const videoFile = join(dir, "thumb-src.mp4");
+    const gen = spawnSync("ffmpeg", [
+      "-y",
+      "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25:duration=6",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-shortest",
+      videoFile
+    ], { windowsHide: true });
+    assert.equal(gen.status, 0);
+
+    await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [videoFile],
+      mode: "copy"
+    });
+
+    const pkgRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/package/generate`, {
+      target: "thumbnails"
+    });
+    assert.equal(pkgRes.status, 202);
+    const { job } = await pkgRes.json();
+
+    let doneJob = null;
+    for (let i = 0; i < 80; i++) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === job.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneJob = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 80));
+    }
+    assert.equal(doneJob?.status, "completed", `package_ai failed: ${doneJob?.error ?? "timeout"}`);
+
+    const updated = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.ok(updated.youtubePackage.thumbnailOptions.length >= 1);
+    assert.equal(updated.youtubePackage.thumbnailOptions[0].style, "frame");
+    assert.ok(updated.youtubePackage.thumbnailOptions[0].dataUrl.startsWith("data:image/jpeg;base64,"));
+    assert.ok(updated.youtubePackage.thumbnailDataUrl.startsWith("data:image/jpeg;base64,"));
   });
 });

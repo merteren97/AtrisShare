@@ -101,6 +101,8 @@ export interface V2Revision {
   createdAt: string;
 }
 
+export type WhisperModelId = "large-v3-turbo-q5_0" | "small" | "base";
+
 export interface AppSettings {
   workspaceRoot: string;
   importMode: ImportMode;
@@ -109,6 +111,7 @@ export interface AppSettings {
   aiProvider: string;
   aiModel: string | null;
   audioProfile?: AudioProfile;
+  whisperModel?: WhisperModelId;
   updateMode?: UpdateMode;
   mediaTools?: {
     ffmpegAvailable?: boolean;
@@ -119,6 +122,9 @@ export interface AppSettings {
     ffmpegSource?: "managed" | "system" | null;
     ffprobeSource?: "managed" | "system" | null;
     whisperSource?: "managed" | "system" | null;
+    whisperModel?: WhisperModelId | null;
+    whisperModelInstalled?: boolean;
+    installedWhisperModels?: WhisperModelId[];
   };
 }
 
