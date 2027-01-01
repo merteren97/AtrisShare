@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { win32 } from "node:path";
 import { test } from "node:test";
-import { dpapi } from "../dist/packages/storage/src/vault.js";
+import { createCredentialVault, dpapi } from "../dist/packages/storage/src/vault.js";
 
 function helper() {
   const child = new EventEmitter(); child.stdin = new PassThrough(); child.stdout = new PassThrough();
@@ -46,4 +46,38 @@ test("malformed, empty and oversized helper output cannot be accepted as a crede
     const rejection = assert.rejects(result, /OS credential operation failed/);
     f.child.stdout.write(output); f.child.emit("close", 0); await rejection;
   });
+});
+
+test("createCredentialVault retries once after a cold-start DPAPI timeout on Windows", async t => {
+  if (process.platform !== "win32") return;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  let firstChild = null;
+  let secondChild = null;
+  let secondReceived = "";
+  const spawn = () => {
+    calls++;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.kill = () => true;
+    if (calls === 1) {
+      firstChild = child;
+    } else {
+      secondChild = child;
+      child.stdin.on("data", bytes => { secondReceived += bytes; });
+    }
+    return child;
+  };
+  const pending = createCredentialVault("C:\\temp\\atris-vault-retry-test", { spawn });
+  t.mock.timers.tick(15000);
+  firstChild.emit("close", 1);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  secondChild.stdout.write(secondReceived);
+  secondChild.emit("close", 0);
+  const vault = await pending;
+  assert.equal(vault.status.available, true);
+  assert.equal(vault.status.provider, "windows-dpapi");
 });

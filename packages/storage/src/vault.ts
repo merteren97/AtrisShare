@@ -84,11 +84,22 @@ class WindowsDpapiVault implements CredentialVault {
   }
 }
 
-export async function createCredentialVault(dataDirectory: string): Promise<CredentialVault> {
+export async function createCredentialVault(
+  dataDirectory: string,
+  options: { spawn?: typeof spawn } = {}
+): Promise<CredentialVault> {
   if (process.platform !== "win32") return new UnavailableVault();
-  try {
-    const probe = Buffer.from(randomUUID());
-    if (!(await dpapi(probe, "RoundTrip")).equals(probe)) return new UnavailableVault();
-    return new WindowsDpapiVault(join(dataDirectory, "vault"));
-  } catch { return new UnavailableVault(); }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const probe = Buffer.from(randomUUID());
+      if ((await dpapi(probe, "RoundTrip", options)).equals(probe)) {
+        return new WindowsDpapiVault(join(dataDirectory, "vault"));
+      }
+      return new UnavailableVault();
+    } catch (error) {
+      const timedOut = error instanceof Error && /timed out/i.test(error.message);
+      if (!timedOut || attempt === 1) return new UnavailableVault();
+    }
+  }
+  return new UnavailableVault();
 }
