@@ -10,6 +10,7 @@ import type {
   BlueprintBlockType,
   BlueprintKind,
   BlueprintSplitMode,
+  CaptionsMode,
   ChannelAnalyticsResponse,
   ChannelPlaylist,
   ChannelUploadDefaults,
@@ -36,6 +37,8 @@ import type {
   ResourceClass,
   RevisionPreset,
   RevisionTargetType,
+  SfxLevel,
+  ShortDraft,
   ThumbnailOption,
   TimelineLintResult,
   TimelineSegment,
@@ -44,10 +47,12 @@ import type {
   UpdateProgressPayload,
   V2Blueprint,
   V2Revision,
+  VerticalFramingMode,
   WhisperModelId,
   YouTubeChannel,
   YouTubeHubState,
-  YouTubePackage
+  YouTubePackage,
+  ZoomStyle
 } from "./types.ts";
 
 interface RuntimeConfig {
@@ -520,6 +525,7 @@ function normalizeProject(
     exports: (raw.exports ?? []).map(normalizeExport),
     segments: (raw.segments ?? []).map(normalizeSegment),
     revisions: (raw.revisions ?? []).map(normalizeRevision),
+    shorts: Array.isArray(raw.shorts) ? raw.shorts : [],
     youtubePackage: normalizePackage(raw.youtubePackage)
   };
 }
@@ -994,7 +1000,20 @@ export async function getProjectJobs(projectId: string): Promise<JobItem[]> {
 
 export async function renderProjectExport(
   projectId: string,
-  payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }
+  payload: {
+    segmentIds: string[];
+    aspectRatio: AspectRatio;
+    label: string;
+    framingMode?: VerticalFramingMode;
+    zoomStyle?: ZoomStyle;
+    zoomStrength?: number;
+    sfx?: SfxLevel;
+    captions?: CaptionsMode;
+    animatedCaptions?: boolean;
+    customSoundId?: string | null;
+    overlayId?: string | null;
+    blueprintId?: string | null;
+  }
 ): Promise<{ export?: ExportItem; job?: JobItem }> {
   const res = await apiRequest<RawJob | { export?: ExportItem; job?: RawJob }>(
     `/api/v2/projects/${encodeURIComponent(projectId)}/render`,
@@ -1386,6 +1405,134 @@ export async function generateBlueprintWithAi(
   );
   const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
   return normalizeBlueprint(item);
+}
+
+export async function tuneBlueprintWithAi(
+  blueprintId: string,
+  instruction: string
+): Promise<V2Blueprint> {
+  const res = await apiRequest<RawBlueprint | { blueprint: RawBlueprint }>(
+    `/api/v2/blueprints/${encodeURIComponent(blueprintId)}/ai-tune`,
+    {
+      method: "POST",
+      body: JSON.stringify({ instruction })
+    }
+  );
+  const item = "blueprint" in res && res.blueprint ? res.blueprint : (res as RawBlueprint);
+  return normalizeBlueprint(item);
+}
+
+/* ── Shorts Studio 2.0 API ── */
+export async function listShortDrafts(projectId: string): Promise<ShortDraft[]> {
+  const res = await apiRequest<{ shorts?: ShortDraft[] } | ShortDraft[]>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts`
+  );
+  if (Array.isArray(res)) return res;
+  return Array.isArray(res?.shorts) ? res.shorts : [];
+}
+
+export async function generateMultiShorts(
+  projectId: string,
+  payload: {
+    count: number;
+    sourceMediaId?: string;
+    blueprintId?: string | null;
+    framingMode?: VerticalFramingMode;
+    zoomStyle?: ZoomStyle;
+    zoomStrength?: number;
+    sfx?: SfxLevel;
+    captions?: CaptionsMode;
+    animatedCaptions?: boolean;
+    customSoundId?: string | null;
+    overlayId?: string | null;
+    autoReplay?: boolean;
+    goalNote?: string;
+    replaceExisting?: boolean;
+  }
+): Promise<{ job: JobItem }> {
+  const res = await apiRequest<RawJob | { job: RawJob }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
+  const job = "job" in res ? res.job : res;
+  return { job: normalizeJob(job) };
+}
+
+export async function updateShortDraft(
+  projectId: string,
+  shortId: string,
+  patch: Partial<
+    Pick<
+      ShortDraft,
+      | "title"
+      | "hookText"
+      | "startSec"
+      | "endSec"
+      | "framingMode"
+      | "zoomStyle"
+      | "zoomStrength"
+      | "zoomHoldSec"
+      | "zoomAtSec"
+      | "zoomFocusX"
+      | "zoomFocusY"
+      | "captions"
+      | "animatedCaptions"
+      | "sfx"
+      | "customSoundId"
+      | "overlayId"
+      | "autoReplay"
+    >
+  >
+): Promise<ShortDraft> {
+  return apiRequest<ShortDraft>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }
+  );
+}
+
+export async function reviseShortDraft(
+  projectId: string,
+  shortId: string,
+  instruction: string
+): Promise<ShortDraft> {
+  return apiRequest<ShortDraft>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/revise`,
+    {
+      method: "POST",
+      body: JSON.stringify({ instruction })
+    }
+  );
+}
+
+export async function deleteShortDraft(
+  projectId: string,
+  shortId: string
+): Promise<{ ok: boolean; deletedShortId: string }> {
+  return apiRequest<{ ok: boolean; deletedShortId: string }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function batchRenderShorts(
+  projectId: string,
+  shortIds: string[]
+): Promise<{ jobs: JobItem[] }> {
+  const res = await apiRequest<{ jobs?: RawJob[] } | RawJob[]>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/batch-render`,
+    {
+      method: "POST",
+      body: JSON.stringify({ shortIds })
+    }
+  );
+  const list = Array.isArray(res) ? res : (res.jobs ?? []);
+  return { jobs: list.map(normalizeJob) };
 }
 
 export async function getMediaAnalysis(

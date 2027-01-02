@@ -13,6 +13,7 @@ import {
   isValidCustomSoundId,
   parseFinishing,
   parseWhisperJsonCues,
+  selectSfxCuts,
   srtCuesToAnimatedCues,
   validateCustomSoundPath
 } from "../dist/services/local-api/src/v2/edit-finishing.js";
@@ -57,6 +58,84 @@ describe("v2 edit-finishing custom SFX", () => {
   it("parseFinishing handles animated captions off and omitted defaults", () => {
     assert.equal(parseFinishing("[Animated Captions] Off").animatedCaptions, false);
     assert.equal(parseFinishing("[Captions] All").animatedCaptions, undefined);
+  });
+
+  it("parseFinishing parses punchy SFX, framing, zoom style, zoom strength and shorts count", () => {
+    const parsed = parseFinishing([
+      "[SFX] Punchy",
+      "[Framing] blur_bg",
+      "[Zoom Style] crash",
+      "[Zoom Strength] 1.45",
+      "[Shorts Count] 8"
+    ].join("\n"));
+    assert.equal(parsed.sfx, "punchy");
+    assert.equal(parsed.framingMode, "blur_bg");
+    assert.equal(parsed.zoomStyle, "crash");
+    assert.equal(parsed.zoomStrength, 1.45);
+    assert.equal(parsed.shortsCount, 8);
+
+    assert.equal(parseFinishing("[SFX] Güçlü").sfx, "punchy");
+    assert.equal(parseFinishing("[SFX] Strong").sfx, "punchy");
+    assert.equal(parseFinishing("[SFX] Hafif").sfx, "subtle");
+  });
+
+  it("selectSfxCuts places hook and zoom SFX on 1-segment Shorts and raises punchy limit", () => {
+    const single = selectSfxCuts(
+      [{ tlStart: 0, tlEnd: 12, duration: 12, hookScore: 85 }],
+      { sfxLevel: "punchy", zoomOffsetsSec: [3.5, 8.2], totalDurationSec: 12 }
+    );
+    assert.equal(single.length, 3);
+    assert.equal(single[0].kind, "whoosh");
+    assert.equal(single[0].timeSec, 0.18);
+    assert.equal(single[1].kind, "impact");
+    assert.equal(single[1].timeSec, 3.5);
+    assert.equal(single[2].kind, "impact");
+    assert.equal(single[2].timeSec, 8.2);
+
+    const manySpans = Array.from({ length: 8 }, (_, i) => ({
+      tlStart: i * 2,
+      tlEnd: (i + 1) * 2,
+      duration: 2,
+      hookScore: 80 + (i % 3)
+    }));
+    const punchyCuts = selectSfxCuts(manySpans, { sfxLevel: "punchy", totalDurationSec: 16 });
+    assert.ok(punchyCuts.length > 2 && punchyCuts.length <= 7, `expected 3..7 punchy cues, got ${punchyCuts.length}`);
+
+    const subtleCuts = selectSfxCuts(manySpans, { sfxLevel: "subtle", totalDurationSec: 16 });
+    assert.ok(subtleCuts.length <= 4, `expected <=4 subtle cues, got ${subtleCuts.length}`);
+  });
+
+  it("finishEdit renders layered synthesized punchy SFX on a 1-segment Short", { skip: !FFMPEG_BIN || !FFPROBE_BIN }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "atris-finish-punchy-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const videoPath = join(dir, "short.mp4");
+    const mk = spawnSync(
+      FFMPEG_BIN,
+      [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=black:s=320x180:d=6:r=24",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6:sample_rate=48000",
+        "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        videoPath
+      ],
+      { windowsHide: true }
+    );
+    assert.equal(mk.status, 0);
+
+    await finishEdit({
+      outputPath: videoPath,
+      ffmpeg: FFMPEG_BIN,
+      whisper: null,
+      model: null,
+      language: "en",
+      captions: "off",
+      sfx: "punchy",
+      zoomOffsetsSec: [2.8],
+      segments: [{ startSec: 0, endSec: 6, hookScore: 92 }],
+      signal: new AbortController().signal
+    });
+    const st = await stat(videoPath);
+    assert.ok(st.size > 0);
   });
 
   it("escapeAssText and formatAssTimestamp neutralize override chars and format ASS times", () => {

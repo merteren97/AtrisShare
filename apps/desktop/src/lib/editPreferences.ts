@@ -1,14 +1,24 @@
+import type { VerticalFramingMode, ZoomStyle } from "./types.ts";
+
 export type EditStyle = "balanced" | "gaming" | "dynamic" | "natural";
 export type EditCaptions = "off" | "important" | "all";
-export type EditSfx = "off" | "subtle";
+export type EditSfx = "off" | "subtle" | "punchy";
 export type EditApproval = "review" | "auto";
 
 export const DEFAULT_CUSTOM_SFX_GAIN = 0.35;
 export const MIN_CUSTOM_SFX_GAIN = 0.05;
 export const MAX_CUSTOM_SFX_GAIN = 1.0;
 
+export const DEFAULT_ZOOM_STRENGTH = 1.3;
+export const MIN_ZOOM_STRENGTH = 1.1;
+export const MAX_ZOOM_STRENGTH = 1.65;
+
+export const DEFAULT_SHORTS_COUNT = 5;
+export const MIN_SHORTS_COUNT = 1;
+export const MAX_SHORTS_COUNT = 15;
+
 export interface EditPreferences {
-  overlayId?:string|null;
+  overlayId?: string | null;
   style: EditStyle | null;
   captions: EditCaptions | null;
   animatedCaptions?: boolean;
@@ -17,6 +27,10 @@ export interface EditPreferences {
   customSoundGain: number;
   autoZoom: boolean;
   autoReplay: boolean;
+  framingMode: VerticalFramingMode;
+  zoomStyle: ZoomStyle;
+  zoomStrength: number;
+  shortsCount: number;
   glossary: string[];
   approval?: EditApproval | null;
 }
@@ -30,6 +44,10 @@ export const EMPTY_EDIT_PREFERENCES: EditPreferences = {
   customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
   autoZoom: false,
   autoReplay: false,
+  framingMode: "smart_follow",
+  zoomStyle: "off",
+  zoomStrength: DEFAULT_ZOOM_STRENGTH,
+  shortsCount: DEFAULT_SHORTS_COUNT,
   glossary: [],
   approval: null
 };
@@ -41,6 +59,10 @@ const SFX_LINE_PREFIX = "[SFX]";
 const CUSTOM_SFX_LINE_PREFIX = "[Custom SFX]";
 const AUTO_ZOOM_LINE_PREFIX = "[Auto Zoom]";
 const AUTO_REPLAY_LINE_PREFIX = "[Auto Replay]";
+const FRAMING_LINE_PREFIX = "[Framing]";
+const ZOOM_STYLE_LINE_PREFIX = "[Zoom Style]";
+const ZOOM_STRENGTH_LINE_PREFIX = "[Zoom Strength]";
+const SHORTS_COUNT_LINE_PREFIX = "[Shorts Count]";
 const GLOSSARY_LINE_PREFIX = "[Glossary]";
 const APPROVAL_LINE_PREFIX = "[Approval]";
 
@@ -61,7 +83,8 @@ const CAPTIONS_INSTRUCTIONS: Record<EditCaptions, string> = {
 
 const SFX_INSTRUCTIONS: Record<EditSfx, string> = {
   off: `${SFX_LINE_PREFIX} Off — do not add extra sound effects or transitional stingers.`,
-  subtle: `${SFX_LINE_PREFIX} Subtle — use light, non-intrusive SFX sparingly for transitions or emphasis.`
+  subtle: `${SFX_LINE_PREFIX} Subtle — use light, non-intrusive SFX sparingly for transitions or emphasis.`,
+  punchy: `${SFX_LINE_PREFIX} Punchy — add energetic, bold SFX stingers on key hits, zooms, and punchlines.`
 };
 
 const STYLE_RE = /^\s*\[Edit Style\]\s*(.+)$/i;
@@ -71,6 +94,10 @@ const SFX_RE = /^\s*\[SFX\]\s*(.+)$/i;
 const CUSTOM_SFX_RE = /^\s*\[Custom SFX\]\s*(.*)$/i;
 const AUTO_ZOOM_RE = /^\s*\[Auto Zoom\]\s*(.+)$/i;
 const AUTO_REPLAY_RE = /^\s*\[Auto Replay\]\s*(.+)$/i;
+const FRAMING_RE = /^\s*\[Framing\]\s*(.+)$/i;
+const ZOOM_STYLE_RE = /^\s*\[Zoom Style\]\s*(.+)$/i;
+const ZOOM_STRENGTH_RE = /^\s*\[Zoom Strength\]\s*(.+)$/i;
+const SHORTS_COUNT_RE = /^\s*\[Shorts Count\]\s*(.+)$/i;
 const GLOSSARY_RE = /^\s*\[Glossary\]\s*(.+)$/i;
 const APPROVAL_RE = /^\s*\[Approval\]\s*(.+)$/i;
 
@@ -81,6 +108,16 @@ export function isValidCustomSoundId(value: string): boolean {
 export function clampCustomSoundGain(value: number): number {
   if (!Number.isFinite(value)) return DEFAULT_CUSTOM_SFX_GAIN;
   return Math.round(Math.min(MAX_CUSTOM_SFX_GAIN, Math.max(MIN_CUSTOM_SFX_GAIN, value)) * 100) / 100;
+}
+
+export function clampZoomStrength(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_ZOOM_STRENGTH;
+  return Math.round(Math.min(MAX_ZOOM_STRENGTH, Math.max(MIN_ZOOM_STRENGTH, value)) * 100) / 100;
+}
+
+export function clampShortsCount(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_SHORTS_COUNT;
+  return Math.round(Math.min(MAX_SHORTS_COUNT, Math.max(MIN_SHORTS_COUNT, value)));
 }
 
 export function parseGlossaryInput(raw: string): string[] {
@@ -120,6 +157,35 @@ function matchCaptions(body: string): EditCaptions | null {
 function matchSfx(body: string): EditSfx | null {
   if (/^\s*off\b/i.test(body)) return "off";
   if (/^\s*subtle\b/i.test(body)) return "subtle";
+  if (/^\s*(punchy|strong|g[üu][çc]l[üu])\b/i.test(body)) return "punchy";
+  return null;
+}
+
+function matchFramingMode(body: string): VerticalFramingMode | null {
+  const token = body.trim().split(/\s+/)[0]?.toLowerCase();
+  if (
+    token === "smart_follow" ||
+    token === "blur_bg" ||
+    token === "center_crop" ||
+    token === "full_fit" ||
+    token === "split_zoom"
+  ) {
+    return token;
+  }
+  return null;
+}
+
+function matchZoomStyle(body: string): ZoomStyle | null {
+  const token = body.trim().split(/\s+/)[0]?.toLowerCase();
+  if (
+    token === "off" ||
+    token === "punch" ||
+    token === "dramatic" ||
+    token === "smooth_hold" ||
+    token === "crash"
+  ) {
+    return token;
+  }
   return null;
 }
 
@@ -153,6 +219,10 @@ type ParsedLine =
   | { key: "customSfx"; id: string | null; gain: number }
   | { key: "autoZoom"; value: boolean }
   | { key: "autoReplay"; value: boolean }
+  | { key: "framingMode"; value: VerticalFramingMode }
+  | { key: "zoomStyle"; value: ZoomStyle }
+  | { key: "zoomStrength"; value: number }
+  | { key: "shortsCount"; value: number }
   | { key: "glossary"; value: string[] }
   | { key:"overlay"; value:string }
   | { key: "approval"; value: EditApproval };
@@ -193,6 +263,26 @@ function parseLine(line: string): ParsedLine | null {
     const value = matchToggle(autoReplayMatch[1] ?? "");
     if (value !== null) return { key: "autoReplay", value };
   }
+  const framingMatch = FRAMING_RE.exec(line);
+  if (framingMatch) {
+    const value = matchFramingMode(framingMatch[1] ?? "");
+    if (value) return { key: "framingMode", value };
+  }
+  const zoomStyleMatch = ZOOM_STYLE_RE.exec(line);
+  if (zoomStyleMatch) {
+    const value = matchZoomStyle(zoomStyleMatch[1] ?? "");
+    if (value) return { key: "zoomStyle", value };
+  }
+  const zoomStrengthMatch = ZOOM_STRENGTH_RE.exec(line);
+  if (zoomStrengthMatch) {
+    const num = Number((zoomStrengthMatch[1] ?? "").trim().split(/\s+/)[0]);
+    if (Number.isFinite(num)) return { key: "zoomStrength", value: clampZoomStrength(num) };
+  }
+  const shortsCountMatch = SHORTS_COUNT_RE.exec(line);
+  if (shortsCountMatch) {
+    const num = Number((shortsCountMatch[1] ?? "").trim().split(/\s+/)[0]);
+    if (Number.isFinite(num)) return { key: "shortsCount", value: clampShortsCount(num) };
+  }
   const glossaryMatch = GLOSSARY_RE.exec(line);
   if (glossaryMatch) {
     return { key: "glossary", value: parseGlossaryInput(glossaryMatch[1] ?? "") };
@@ -217,6 +307,10 @@ export function defaultEditPreferencesForKind(kind: "video" | "short"): EditPref
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
+    framingMode: "smart_follow",
+    zoomStyle: "off",
+    zoomStrength: DEFAULT_ZOOM_STRENGTH,
+    shortsCount: DEFAULT_SHORTS_COUNT,
     glossary: [],
     approval: null
   };
@@ -232,6 +326,10 @@ export function hasEditPreferences(prefs: EditPreferences): boolean {
     prefs.autoZoom ||
     !!prefs.overlayId ||
     prefs.autoReplay ||
+    prefs.framingMode !== "smart_follow" ||
+    prefs.zoomStyle !== "off" ||
+    Math.abs(prefs.zoomStrength - DEFAULT_ZOOM_STRENGTH) > 0.001 ||
+    prefs.shortsCount !== DEFAULT_SHORTS_COUNT ||
     prefs.glossary.length > 0 ||
     (prefs.approval !== null && prefs.approval !== undefined)
   );
@@ -251,11 +349,16 @@ export function parseEditPreferences(rulesText: string): EditPreferences {
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
+    framingMode: "smart_follow",
+    zoomStyle: "off",
+    zoomStrength: DEFAULT_ZOOM_STRENGTH,
+    shortsCount: DEFAULT_SHORTS_COUNT,
     glossary: [],
     approval: null
   };
   if (!rulesText) return result;
 
+  let sawZoomStyle = false;
   for (const line of rulesText.split(/\r?\n/)) {
     const parsed = parseLine(line);
     if (!parsed) continue;
@@ -268,9 +371,18 @@ export function parseEditPreferences(rulesText: string): EditPreferences {
       result.customSoundGain = parsed.gain;
     } else if (parsed.key === "autoZoom") result.autoZoom = parsed.value;
     else if (parsed.key === "autoReplay") result.autoReplay = parsed.value;
+    else if (parsed.key === "framingMode") result.framingMode = parsed.value;
+    else if (parsed.key === "zoomStyle") {
+      result.zoomStyle = parsed.value;
+      sawZoomStyle = true;
+    } else if (parsed.key === "zoomStrength") result.zoomStrength = parsed.value;
+    else if (parsed.key === "shortsCount") result.shortsCount = parsed.value;
     else if (parsed.key === "glossary") result.glossary = parsed.value;
     else if(parsed.key==="overlay") result.overlayId=parsed.value;
     else if (parsed.key === "approval") result.approval = parsed.value;
+  }
+  if (!sawZoomStyle && result.autoZoom) {
+    result.zoomStyle = "punch";
   }
   return result;
 }
@@ -313,6 +425,22 @@ export function formatEditPreferenceLines(prefs: EditPreferences): string[] {
   if (prefs.overlayId) lines.push("[Overlay] "+prefs.overlayId);
   if (prefs.autoZoom) lines.push(`${AUTO_ZOOM_LINE_PREFIX} On`);
   if (prefs.autoReplay) lines.push(`${AUTO_REPLAY_LINE_PREFIX} On`);
+  if (prefs.framingMode) {
+    lines.push(`${FRAMING_LINE_PREFIX} ${prefs.framingMode}`);
+  }
+  const effectiveZoomStyle: ZoomStyle =
+    prefs.zoomStyle === "off" && prefs.autoZoom ? "punch" : prefs.zoomStyle;
+  if (effectiveZoomStyle && effectiveZoomStyle !== "off") {
+    lines.push(`${ZOOM_STYLE_LINE_PREFIX} ${effectiveZoomStyle}`);
+  }
+  const zoomStrength = clampZoomStrength(prefs.zoomStrength);
+  if (effectiveZoomStyle !== "off" || Math.abs(zoomStrength - DEFAULT_ZOOM_STRENGTH) > 0.001) {
+    lines.push(`${ZOOM_STRENGTH_LINE_PREFIX} ${zoomStrength.toFixed(2)}`);
+  }
+  const shortsCount = clampShortsCount(prefs.shortsCount);
+  if (shortsCount !== DEFAULT_SHORTS_COUNT) {
+    lines.push(`${SHORTS_COUNT_LINE_PREFIX} ${shortsCount}`);
+  }
   const glossary = parseGlossaryInput(formatGlossaryInput(prefs.glossary));
   if (glossary.length > 0) {
     lines.push(`${GLOSSARY_LINE_PREFIX} ${glossary.join(", ")}`);

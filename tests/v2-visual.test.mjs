@@ -4,7 +4,16 @@ import {spawnSync} from "node:child_process";
 import {mkdtempSync,existsSync,rmSync,statSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
-import {applyVisualEffects,focusFilter,inspectScenes,trackFocus,zoomFilter} from "../dist/services/local-api/src/v2/visual-edit.js";
+import {
+  applyVisualEffects,
+  buildFramingFilter,
+  buildFramingGraph,
+  focusFilter,
+  inspectScenes,
+  trackFocus,
+  trackFocusTimeline,
+  zoomFilter
+} from "../dist/services/local-api/src/v2/visual-edit.js";
 
 test("visual strips are isolated, matched by index, confidence filtered and removed",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
  const dir=mkdtempSync(join(tmpdir(),"test-scenes-"));
@@ -49,7 +58,9 @@ test("focusFilter replaces 9:16 center crop, clamps coords and keeps smart punch
  const focused=focusFilter(base916,{startSec:1,endSec:5,zoomAtSec:3},"9:16",{x:0.8,y:0.4});
  assert.ok(focused.includes("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':'clip(iw*0.8-ow/2,0,iw-ow)':'clip(ih*0.4-oh/2,0,ih-oh)'"));
  assert.ok(focused.includes("scale=1080:1920:flags=lanczos"));
- assert.ok(focused.includes("zoompan=z='1+0.16*max(0,1-abs(on-60)/12)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30"));
+ assert.ok(focused.includes("zoompan=z='if(between(on,"));
+ assert.ok(focused.includes(",1.3,"));
+ assert.ok(focused.includes("x='clip(iw*0.5-iw/zoom/2,0,iw-iw/zoom)':y='clip(ih*0.5-ih/zoom/2,0,ih-ih/zoom)':d=1:s=1080x1920:fps=30"));
  const clamped=focusFilter(base916,{startSec:0,endSec:4,zoomAtSec:null},"9:16",{x:1.8,y:Number.NaN});
  assert.ok(clamped.includes("'clip(iw*1-ow/2,0,iw-ow)':'clip(ih*0.5-oh/2,0,ih-oh)'"));
  assert.ok(!clamped.includes("zoompan="));
@@ -84,4 +95,112 @@ test("trackFocus tracks off-center motion, ignores HUD edges, falls back safely 
  const vf=focusFilter("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p",{startSec:0,endSec:2,zoomAtSec:1},"9:16",tracked);
  const render=spawnSync("ffmpeg",["-v","error","-y","-i",moving,"-vf",vf,"-frames:v","10","-preset","ultrafast",out],{windowsHide:true});
  assert.equal(render.status,0,render.stderr.toString());
+});
+
+test("buildFramingFilter & buildFramingGraph support all 5 vertical modes and 16:9",()=>{
+ const wide=buildFramingFilter({aspect:"16:9"});
+ assert.equal(wide.isComplexGraph,false);
+ assert.ok(wide.filter.includes("scale=1920:1080"));
+
+ const center=buildFramingFilter({aspect:"9:16",framingMode:"center_crop"});
+ assert.equal(center.isComplexGraph,false);
+ assert.ok(center.filter.includes("scale=1080:1920:flags=lanczos"));
+
+ const fit=buildFramingFilter({aspect:"9:16",framingMode:"full_fit"});
+ assert.equal(fit.isComplexGraph,false);
+ assert.ok(fit.filter.includes("color=#09090b"));
+
+ const smart=buildFramingFilter({
+  aspect:"9:16",
+  framingMode:"smart_follow",
+  keyframes:[{timeSec:0,x:0.2,y:0.4},{timeSec:2,x:0.8,y:0.6}]
+ });
+ assert.equal(smart.isComplexGraph,false);
+ assert.ok(smart.filter.includes("between(t,0,2)"));
+ assert.ok(smart.filter.includes("clip((iw-ow)*("));
+
+ const blur=buildFramingFilter({aspect:"9:16",framingMode:"blur_bg"});
+ assert.equal(blur.isComplexGraph,true);
+ assert.ok(blur.filter.includes("boxblur=24:4"));
+ assert.ok(blur.filter.includes("overlay=(W-w)/2:(H-h)/2"));
+
+ const split=buildFramingFilter({
+  aspect:"9:16",
+  framingMode:"split_zoom",
+  keyframes:[{timeSec:0,x:0.3,y:0.5},{timeSec:3,x:0.7,y:0.5}]
+ });
+ assert.equal(split.isComplexGraph,true);
+ assert.ok(split.filter.includes("1080:1056"));
+ assert.ok(split.filter.includes("1080:864"));
+ assert.ok(split.filter.includes("vstack=inputs=2"));
+
+ const graph=buildFramingGraph("0:v","vout",{
+  aspect:"9:16",
+  framingMode:"blur_bg",
+  zoom:{cut:{startSec:0,endSec:5,zoomAtSec:2},config:{style:"punch",strength:1.35}}
+ });
+ assert.ok(graph.startsWith("[0:v]split=2"));
+ assert.ok(graph.includes("[vout_framed];[vout_framed]zoompan="));
+ assert.ok(graph.endsWith("[vout]"));
+});
+
+test("zoomFilter presets apply hold plateau, custom focus, strength clamp and off mode",()=>{
+ const base="scale=1080:1920";
+ const cut={startSec:0,endSec:6,zoomAtSec:2.5};
+ assert.equal(zoomFilter(base,cut,"9:16",{style:"off"}),base);
+ assert.equal(zoomFilter(base,{startSec:0,endSec:6,zoomAtSec:null},"9:16",{style:"punch"}),base);
+ assert.equal(zoomFilter(base,{startSec:0,endSec:6,zoomAtSec:0.05},"9:16",{style:"punch"}),base);
+
+ const punch=zoomFilter(base,cut,"9:16",{style:"punch"});
+ assert.ok(punch.includes(",1.3,"));
+ assert.ok(punch.includes("pow(1-("));
+
+ const dramatic=zoomFilter(base,cut,"9:16",{style:"dramatic",focusX:0.25,focusY:0.7});
+ assert.ok(dramatic.includes(",1.38,"));
+ assert.ok(dramatic.includes("iw*0.25-iw/zoom/2"));
+ assert.ok(dramatic.includes("ih*0.7-ih/zoom/2"));
+
+ const smooth=zoomFilter(base,cut,"9:16",{style:"smooth_hold"});
+ assert.ok(smooth.includes(",1.22,"));
+
+ const crashClamped=zoomFilter(base,cut,"9:16",{style:"crash",strength:2.5});
+ assert.ok(crashClamped.includes(",1.65,"));
+
+ const lowClamped=zoomFilter(base,cut,"9:16",{style:"punch",strength:0.8});
+ assert.ok(lowClamped.includes(",1.1,"));
+});
+
+test("applyVisualEffects allows up to 5 zoom cues on Shorts with 5s spacing",()=>{
+ const clips=Array.from({length:6},(_,i)=>({mediaId:"a",included:true,label:`clip-${i}`,startSec:i*6,endSec:i*6+5,hookScore:90-i}));
+ const hits=clips.map((c,i)=>({kind:"reaction",peakSec:c.startSec+2.5,score:90-i}));
+ const result=applyVisualEffects(clips,"[Auto Zoom] On",hits,"a",true,40,"en");
+ assert.equal(result.filter(c=>c.zoomAtSec!=null).length,5);
+});
+
+test("FFmpeg smoke renders blur_bg, split_zoom, smart_follow and punch zoom cleanly",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"test-framing-"));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const src=join(dir,"src.mp4");
+ const gen=spawnSync("ffmpeg",["-v","error","-y","-f","lavfi","-i","color=c=black:s=320x180:d=4:r=10","-f","lavfi","-i","color=c=white:s=36x36:d=4:r=10","-filter_complex","[0:v][1:v]overlay=x='40+200*t/4':y='70'","-pix_fmt","yuv420p","-preset","ultrafast",src],{windowsHide:true});
+ assert.equal(gen.status,0,gen.stderr.toString());
+
+ const timeline=await trackFocusTimeline({ffmpegBin:"ffmpeg",filePath:src,startSec:0,endSec:4});
+ assert.ok(timeline.length>=2,`expected multiple keyframes, got ${JSON.stringify(timeline)}`);
+ assert.ok(timeline[timeline.length-1].x>timeline[0].x,`expected motion tracking left->right, got ${JSON.stringify(timeline)}`);
+
+ const blurGraph=buildFramingGraph("0:v","vout",{
+  aspect:"9:16",
+  framingMode:"blur_bg",
+  zoom:{cut:{startSec:0,endSec:4,zoomAtSec:2},config:{style:"punch"}}
+ });
+ const rBlur=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",blurGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"blur.mp4")],{windowsHide:true});
+ assert.equal(rBlur.status,0,rBlur.stderr.toString());
+
+ const splitGraph=buildFramingGraph("0:v","vout",{aspect:"9:16",framingMode:"split_zoom",keyframes:timeline});
+ const rSplit=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",splitGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"split.mp4")],{windowsHide:true});
+ assert.equal(rSplit.status,0,rSplit.stderr.toString());
+
+ const smartFilter=buildFramingFilter({aspect:"9:16",framingMode:"smart_follow",keyframes:timeline}).filter;
+ const rSmart=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-vf",smartFilter,"-frames:v","10","-preset","ultrafast",join(dir,"smart.mp4")],{windowsHide:true});
+ assert.equal(rSmart.status,0,rSmart.stderr.toString());
 });

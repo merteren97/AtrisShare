@@ -11,9 +11,11 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Crop,
   Edit3,
   Film,
   FolderOpen,
+  Hash,
   Layers,
   Loader2,
   Paperclip,
@@ -33,13 +35,18 @@ import {
   generateBlueprintWithAi,
   listBlueprints,
   pickVideoFilesNative,
+  tuneBlueprintWithAi,
   updateBlueprint
 } from "../lib/api.ts";
 import {
   applyEditPreferences,
+  clampShortsCount,
+  clampZoomStrength,
   defaultEditPreferencesForKind,
   EMPTY_EDIT_PREFERENCES,
   formatGlossaryInput,
+  MAX_ZOOM_STRENGTH,
+  MIN_ZOOM_STRENGTH,
   parseApprovalPolicy,
   parseEditPreferences,
   parseGlossaryInput,
@@ -57,7 +64,9 @@ import type {
   BlueprintKind,
   BlueprintSplitMode,
   V2Blueprint,
-  YouTubeChannel
+  VerticalFramingMode,
+  YouTubeChannel,
+  ZoomStyle
 } from "../lib/types.ts";
 
 interface BlueprintsViewProps {
@@ -76,6 +85,24 @@ const BLOCK_TYPES: BlueprintBlockType[] = [
   "outro",
   "custom"
 ];
+
+const FRAMING_MODES: VerticalFramingMode[] = [
+  "smart_follow",
+  "blur_bg",
+  "center_crop",
+  "full_fit",
+  "split_zoom"
+];
+
+const ZOOM_STYLES: ZoomStyle[] = [
+  "off",
+  "punch",
+  "dramatic",
+  "smooth_hold",
+  "crash"
+];
+
+const SHORTS_COUNT_PRESETS = [1, 3, 5, 8, 10];
 
 function formatTargetDuration(sec: number, dict: Dictionary): string {
   if (sec >= 120) {
@@ -127,6 +154,8 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
   const [captionsTouched, setCaptionsTouched] = useState(false);
   const [isDefault, setIsDefault] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [tuneInstruction, setTuneInstruction] = useState("");
+  const [tuning, setTuning] = useState(false);
 
   const isTr = dict.blueprints.editor.cancel === "İptal";
   const prefCopy = isTr
@@ -152,11 +181,15 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
         sfxLabel: "Ses efektleri",
         sfx: {
           off: "Kapalı",
-          subtle: "Hafif"
+          subtle: "Hafif",
+          punchy: "Güçlü"
         } as Record<EditSfx, string>,
         effectsLabel: "Video efektleri",
         autoZoom: "Otomatik Zoom",
         autoReplay: "Otomatik Tekrar",
+        shortsCountLabel: "Varsayılan Shorts Adedi",
+        aiTuning: "Uygulanıyor...",
+        aiTunedToast: "Blueprint AI ile güncellendi.",
         glossaryLabel: "Sözlük",
         glossaryPlaceholder: "AtrisShare, Whisper, özel terim (virgülle ayırın)",
         glossaryHint: "İsteğe bağlı: özel isimler veya teknik terimler.",
@@ -195,11 +228,15 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
         sfxLabel: "Sound effects",
         sfx: {
           off: "Off",
-          subtle: "Subtle"
+          subtle: "Subtle",
+          punchy: "Punchy"
         } as Record<EditSfx, string>,
         effectsLabel: "Video effects",
         autoZoom: "Auto Punch Zoom",
         autoReplay: "Auto Replay",
+        shortsCountLabel: "Default Shorts Count",
+        aiTuning: "Applying...",
+        aiTunedToast: "Blueprint updated with AI.",
         glossaryLabel: "Glossary",
         glossaryPlaceholder: "AtrisShare, Whisper, custom term (comma-separated)",
         glossaryHint: "Optional: proper nouns or domain terms.",
@@ -259,6 +296,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     setGlossaryDraft("");
     setCaptionsTouched(false);
     setIsDefault(false);
+    setTuneInstruction("");
     setEditorOpen(true);
   };
 
@@ -292,6 +330,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     setRulesText(stripEditPreferences(bp.rulesText));
     setCaptionsTouched(true);
     setIsDefault(false);
+    setTuneInstruction("");
     setEditorOpen(true);
     onNotify("info", prefCopy.clonedToast);
   };
@@ -323,6 +362,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     setRulesText(stripEditPreferences(bp.rulesText));
     setCaptionsTouched(true);
     setIsDefault(bp.isDefault);
+    setTuneInstruction("");
     setEditorOpen(true);
   };
 
@@ -407,6 +447,39 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
       setAiGenerating(false);
+    }
+  };
+
+  const handleTuneCurrentBlueprint = async () => {
+    if (!editingId || !tuneInstruction.trim() || tuning) return;
+    setTuning(true);
+    try {
+      const tuned = await tuneBlueprintWithAi(editingId, tuneInstruction.trim());
+      setName(tuned.name);
+      setKind(tuned.kind);
+      setTargetDurationSec(tuned.targetDurationSec);
+      setSplitMode(tuned.splitMode);
+      setStructure(
+        (tuned.structure ?? []).map((b) => ({
+          ...b,
+          label: b.label || b.title || "",
+          notes: b.notes || b.instructions || ""
+        }))
+      );
+      setAudioSfxNotes(tuned.audioSfxNotes ?? "");
+      const parsedPrefs = parseEditPreferences(tuned.rulesText ?? "");
+      setEditPrefs(parsedPrefs);
+      setGlossaryDraft(formatGlossaryInput(parsedPrefs.glossary));
+      setRulesText(stripEditPreferences(tuned.rulesText ?? ""));
+      setCaptionsTouched(true);
+      setIsDefault(tuned.isDefault);
+      setTuneInstruction("");
+      setBlueprints((prev) => prev.map((b) => (b.id === tuned.id ? tuned : b)));
+      onNotify("success", prefCopy.aiTunedToast);
+    } catch (err) {
+      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setTuning(false);
     }
   };
 
@@ -784,6 +857,41 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
 
               {/* Modal Body */}
               <div className="flex-1 min-h-0 space-y-4 overflow-y-auto p-5">
+                {editingId && (
+                  <div className="flex flex-col gap-2 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/50 p-3 sm:flex-row sm:items-center">
+                    <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-semibold text-[var(--accent)]">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      <span>{dict.shortsStudio.aiTuneBlueprintTitle}</span>
+                    </div>
+                    <input
+                      type="text"
+                      value={tuneInstruction}
+                      onChange={(e) => setTuneInstruction(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleTuneCurrentBlueprint();
+                        }
+                      }}
+                      placeholder={dict.shortsStudio.aiTuneBlueprintPlaceholder}
+                      className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!tuneInstruction.trim() || tuning}
+                      onClick={() => void handleTuneCurrentBlueprint()}
+                      className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      {tuning ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Wand2 className="h-3.5 w-3.5" />
+                      )}
+                      {tuning ? prefCopy.aiTuning : dict.shortsStudio.aiTuneBlueprintButton}
+                    </button>
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <label className="block sm:col-span-2">
                     <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
@@ -1124,7 +1232,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         <AudioLines className="size-3.5 text-[var(--accent)]"/> {prefCopy.sfxLabel}
                       </span>
                       <div className="flex flex-wrap gap-1">
-                        {([null, "off", "subtle"] as const).map((opt) => {
+                        {([null, "off", "subtle", "punchy"] as const).map((opt) => {
                           const active = editPrefs.sfx === opt;
                           return (
                             <button
@@ -1154,7 +1262,18 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                           type="button"
                           aria-pressed={editPrefs.autoZoom}
                           onClick={() =>
-                            setEditPrefs((prev) => ({ ...prev, autoZoom: !prev.autoZoom }))
+                            setEditPrefs((prev) => {
+                              const nextAuto = !prev.autoZoom;
+                              return {
+                                ...prev,
+                                autoZoom: nextAuto,
+                                zoomStyle: nextAuto
+                                  ? prev.zoomStyle === "off"
+                                    ? "punch"
+                                    : prev.zoomStyle
+                                  : "off"
+                              };
+                            })
                           }
                           className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                             editPrefs.autoZoom
@@ -1182,6 +1301,136 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         </button>
                       </div>
                     </div>
+
+                    <div className="grid items-start gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 pt-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <ZoomIn className="size-3.5 text-[var(--accent)]"/> {dict.shortsStudio.zoomStyleLabel}
+                      </span>
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap gap-1">
+                          {ZOOM_STYLES.map((style) => {
+                            const active = editPrefs.zoomStyle === style;
+                            return (
+                              <button
+                                key={style}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setEditPrefs((prev) => ({
+                                    ...prev,
+                                    zoomStyle: style,
+                                    autoZoom: style !== "off"
+                                  }))
+                                }
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                {dict.shortsStudio.zoomStyles[style]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        {editPrefs.zoomStyle !== "off" && (
+                          <div className="flex items-center gap-3">
+                            <span className="shrink-0 text-[11px] font-medium text-[var(--text-secondary)]">
+                              {dict.shortsStudio.zoomStrengthLabel}
+                            </span>
+                            <input
+                              type="range"
+                              min={MIN_ZOOM_STRENGTH}
+                              max={MAX_ZOOM_STRENGTH}
+                              step={0.05}
+                              value={clampZoomStrength(editPrefs.zoomStrength)}
+                              onChange={(e) =>
+                                setEditPrefs((prev) => ({
+                                  ...prev,
+                                  zoomStrength: clampZoomStrength(Number(e.target.value))
+                                }))
+                              }
+                              className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
+                            />
+                            <span className="w-12 shrink-0 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)]">
+                              {clampZoomStrength(editPrefs.zoomStrength).toFixed(2)}x
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className={`grid items-start gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)] ${
+                        kind === "short"
+                          ? "rounded-xl border border-[var(--accent)]/30 bg-[var(--accent-soft)]/30 p-2.5"
+                          : ""
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 pt-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <Crop className="size-3.5 text-[var(--accent)]"/> {dict.shortsStudio.framingLabel}
+                      </span>
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap gap-1">
+                          {FRAMING_MODES.map((mode) => {
+                            const active = editPrefs.framingMode === mode;
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setEditPrefs((prev) => ({ ...prev, framingMode: mode }))
+                                }
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                {dict.shortsStudio.framing[mode]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[10.5px] text-[var(--text-muted)]">
+                          {dict.shortsStudio.framingHints[editPrefs.framingMode]}
+                        </p>
+                      </div>
+                    </div>
+
+                    {kind === "short" && (
+                      <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                        <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          <Hash className="size-3.5 text-[var(--accent)]"/> {prefCopy.shortsCountLabel}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {SHORTS_COUNT_PRESETS.map((cnt) => {
+                            const active = clampShortsCount(editPrefs.shortsCount) === cnt;
+                            return (
+                              <button
+                                key={cnt}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() =>
+                                  setEditPrefs((prev) => ({
+                                    ...prev,
+                                    shortsCount: clampShortsCount(cnt)
+                                  }))
+                                }
+                                className={`min-w-[34px] rounded-lg border px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                                  active
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                {cnt}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     <OverlayPicker language={isTr?"tr":"en"} value={editPrefs.overlayId ?? null} onChange={overlayId=>setEditPrefs(prev=>({...prev,overlayId}))}/>
                     <SfxLibrary

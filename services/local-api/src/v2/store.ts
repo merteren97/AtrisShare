@@ -11,6 +11,7 @@ import {
   type BlueprintBlock,
   type BlueprintKind,
   type BlueprintSplitMode,
+  type CaptionsMode,
   type ChannelPlaylistPrivacy,
   type ChannelStatus,
   type ChannelUploadDefaults,
@@ -26,6 +27,8 @@ import {
   type ResourceClass,
   type RevisionPreset,
   type RevisionTargetType,
+  type SfxLevel,
+  type ShortDraftStatus,
   type ThemeMode,
   type UpdateMode,
   type V2Blueprint,
@@ -39,11 +42,14 @@ import {
   type V2Revision,
   type V2Segment,
   type V2Settings,
+  type V2ShortDraft,
   type V2YouTubeChannel,
+  type VerticalFramingMode,
   type WhisperModelId,
   type YouTubePackage,
   type YouTubePackagePatch,
-  type YouTubePermissions
+  type YouTubePermissions,
+  type ZoomStyle
 } from "./types.js";
 
 type Row = Record<string, string | number | null>;
@@ -303,6 +309,42 @@ export class V2Store {
 
       CREATE INDEX IF NOT EXISTS idx_v2_revisions_target
         ON v2_revisions (project_id, target_type, target_id, version_number);
+
+      CREATE TABLE IF NOT EXISTS v2_shorts (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES v2_projects(id) ON DELETE CASCADE,
+        source_media_id TEXT NOT NULL,
+        blueprint_id TEXT,
+        title TEXT NOT NULL,
+        hook_text TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'comedy',
+        score REAL NOT NULL DEFAULT 0,
+        start_sec REAL NOT NULL,
+        end_sec REAL NOT NULL,
+        framing_mode TEXT NOT NULL DEFAULT 'smart_follow',
+        zoom_style TEXT NOT NULL DEFAULT 'punch',
+        zoom_strength REAL NOT NULL DEFAULT 1.30,
+        zoom_hold_sec REAL NOT NULL DEFAULT 1.0,
+        zoom_at_sec REAL,
+        zoom_focus_x REAL NOT NULL DEFAULT 0.5,
+        zoom_focus_y REAL NOT NULL DEFAULT 0.5,
+        captions TEXT NOT NULL DEFAULT 'important',
+        animated_captions INTEGER NOT NULL DEFAULT 1,
+        sfx TEXT NOT NULL DEFAULT 'subtle',
+        custom_sound_id TEXT,
+        overlay_id TEXT,
+        auto_replay INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'draft',
+        export_id TEXT,
+        media_id TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_v2_shorts_project
+        ON v2_shorts (project_id, score DESC, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS v2_jobs (
         id TEXT PRIMARY KEY,
@@ -1137,6 +1179,7 @@ export class V2Store {
       youtubePackage: normalizeYouTubePackage(JSON.parse(String(r.youtube_package_json)) as Partial<YouTubePackage>),
       media: this.listMedia(id),
       segments: this.listSegments(id),
+      shorts: this.listShortDrafts(id),
       revisions: this.listRevisions(id),
       exports: this.listExports(id),
       jobs: this.listJobs(id),
@@ -1501,6 +1544,197 @@ export class V2Store {
     }
     this.touchProject(projectId);
     return this.listSegments(projectId);
+  }
+
+  // ---- Short Drafts ----
+  private shortDraftFromRow(r: Row): V2ShortDraft {
+    return {
+      id: String(r.id),
+      projectId: String(r.project_id),
+      sourceMediaId: String(r.source_media_id),
+      blueprintId: r.blueprint_id ? String(r.blueprint_id) : null,
+      title: String(r.title),
+      hookText: String(r.hook_text ?? ""),
+      reason: String(r.reason ?? ""),
+      kind: String(r.kind ?? "comedy"),
+      score: Number(r.score ?? 0),
+      startSec: Number(r.start_sec),
+      endSec: Number(r.end_sec),
+      framingMode: String(r.framing_mode ?? "smart_follow") as VerticalFramingMode,
+      zoomStyle: String(r.zoom_style ?? "punch") as ZoomStyle,
+      zoomStrength: Number(r.zoom_strength ?? 1.3),
+      zoomHoldSec: Number(r.zoom_hold_sec ?? 1.0),
+      zoomAtSec: r.zoom_at_sec !== null && r.zoom_at_sec !== undefined ? Number(r.zoom_at_sec) : null,
+      zoomFocusX: Number(r.zoom_focus_x ?? 0.5),
+      zoomFocusY: Number(r.zoom_focus_y ?? 0.5),
+      captions: String(r.captions ?? "important") as CaptionsMode,
+      animatedCaptions: Boolean(r.animated_captions),
+      sfx: String(r.sfx ?? "subtle") as SfxLevel,
+      customSoundId: r.custom_sound_id ? String(r.custom_sound_id) : null,
+      overlayId: r.overlay_id ? String(r.overlay_id) : null,
+      autoReplay: Boolean(r.auto_replay),
+      status: String(r.status ?? "draft") as ShortDraftStatus,
+      exportId: r.export_id ? String(r.export_id) : null,
+      mediaId: r.media_id ? String(r.media_id) : null,
+      error: r.error ? String(r.error) : null,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    };
+  }
+
+  listShortDrafts(projectId: string): V2ShortDraft[] {
+    const rows = this.db.prepare(
+      "SELECT * FROM v2_shorts WHERE project_id = ? ORDER BY score DESC, created_at DESC, rowid DESC"
+    ).all(projectId) as Row[];
+    return rows.map(r => this.shortDraftFromRow(r));
+  }
+
+  getShortDraft(projectId: string, shortId: string): V2ShortDraft | null {
+    const r = this.db.prepare(
+      "SELECT * FROM v2_shorts WHERE project_id = ? AND id = ?"
+    ).get(projectId, shortId) as Row | undefined;
+    return r ? this.shortDraftFromRow(r) : null;
+  }
+
+  createShortDraft(input: Omit<V2ShortDraft, "id" | "createdAt" | "updatedAt"> & { id?: string | undefined }): V2ShortDraft {
+    const id = input.id ?? `sh:${randomUUID().slice(0, 12)}`;
+    const ts = now();
+    this.db.prepare(`
+      INSERT INTO v2_shorts (
+        id, project_id, source_media_id, blueprint_id, title, hook_text, reason, kind, score,
+        start_sec, end_sec, framing_mode, zoom_style, zoom_strength, zoom_hold_sec, zoom_at_sec,
+        zoom_focus_x, zoom_focus_y, captions, animated_captions, sfx, custom_sound_id, overlay_id,
+        auto_replay, status, export_id, media_id, error, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      input.projectId,
+      input.sourceMediaId,
+      input.blueprintId ?? null,
+      input.title,
+      input.hookText ?? "",
+      input.reason ?? "",
+      input.kind ?? "comedy",
+      Number(input.score ?? 0),
+      Number(input.startSec),
+      Number(input.endSec),
+      input.framingMode ?? "smart_follow",
+      input.zoomStyle ?? "punch",
+      Number(input.zoomStrength ?? 1.3),
+      Number(input.zoomHoldSec ?? 1.0),
+      input.zoomAtSec ?? null,
+      Number(input.zoomFocusX ?? 0.5),
+      Number(input.zoomFocusY ?? 0.5),
+      input.captions ?? "important",
+      input.animatedCaptions ? 1 : 0,
+      input.sfx ?? "subtle",
+      input.customSoundId ?? null,
+      input.overlayId ?? null,
+      input.autoReplay ? 1 : 0,
+      input.status ?? "draft",
+      input.exportId ?? null,
+      input.mediaId ?? null,
+      input.error ?? null,
+      ts,
+      ts
+    );
+    this.touchProject(input.projectId);
+    return this.getShortDraft(input.projectId, id)!;
+  }
+
+  updateShortDraft(
+    projectId: string,
+    shortId: string,
+    patch: { [K in keyof Omit<V2ShortDraft, "id" | "projectId" | "createdAt">]?: Omit<V2ShortDraft, "id" | "projectId" | "createdAt">[K] | undefined }
+  ): V2ShortDraft | null {
+    const existing = this.getShortDraft(projectId, shortId);
+    if (!existing) return null;
+    const next: V2ShortDraft = {
+      ...existing,
+      sourceMediaId: patch.sourceMediaId !== undefined ? patch.sourceMediaId : existing.sourceMediaId,
+      blueprintId: patch.blueprintId !== undefined ? patch.blueprintId : existing.blueprintId,
+      title: patch.title !== undefined ? patch.title : existing.title,
+      hookText: patch.hookText !== undefined ? patch.hookText : existing.hookText,
+      reason: patch.reason !== undefined ? patch.reason : existing.reason,
+      kind: patch.kind !== undefined ? patch.kind : existing.kind,
+      score: patch.score !== undefined ? patch.score : existing.score,
+      startSec: patch.startSec !== undefined ? patch.startSec : existing.startSec,
+      endSec: patch.endSec !== undefined ? patch.endSec : existing.endSec,
+      framingMode: patch.framingMode !== undefined ? patch.framingMode : existing.framingMode,
+      zoomStyle: patch.zoomStyle !== undefined ? patch.zoomStyle : existing.zoomStyle,
+      zoomStrength: patch.zoomStrength !== undefined ? patch.zoomStrength : existing.zoomStrength,
+      zoomHoldSec: patch.zoomHoldSec !== undefined ? patch.zoomHoldSec : existing.zoomHoldSec,
+      zoomAtSec: patch.zoomAtSec !== undefined ? patch.zoomAtSec : existing.zoomAtSec,
+      zoomFocusX: patch.zoomFocusX !== undefined ? patch.zoomFocusX : existing.zoomFocusX,
+      zoomFocusY: patch.zoomFocusY !== undefined ? patch.zoomFocusY : existing.zoomFocusY,
+      captions: patch.captions !== undefined ? patch.captions : existing.captions,
+      animatedCaptions: patch.animatedCaptions !== undefined ? patch.animatedCaptions : existing.animatedCaptions,
+      sfx: patch.sfx !== undefined ? patch.sfx : existing.sfx,
+      customSoundId: patch.customSoundId !== undefined ? patch.customSoundId : existing.customSoundId,
+      overlayId: patch.overlayId !== undefined ? patch.overlayId : existing.overlayId,
+      autoReplay: patch.autoReplay !== undefined ? patch.autoReplay : existing.autoReplay,
+      status: patch.status !== undefined ? patch.status : existing.status,
+      exportId: patch.exportId !== undefined ? patch.exportId : existing.exportId,
+      mediaId: patch.mediaId !== undefined ? patch.mediaId : existing.mediaId,
+      error: patch.error !== undefined ? patch.error : existing.error,
+      updatedAt: now()
+    };
+    this.db.prepare(`
+      UPDATE v2_shorts SET
+        source_media_id = ?, blueprint_id = ?, title = ?, hook_text = ?, reason = ?, kind = ?, score = ?,
+        start_sec = ?, end_sec = ?, framing_mode = ?, zoom_style = ?, zoom_strength = ?, zoom_hold_sec = ?,
+        zoom_at_sec = ?, zoom_focus_x = ?, zoom_focus_y = ?, captions = ?, animated_captions = ?,
+        sfx = ?, custom_sound_id = ?, overlay_id = ?, auto_replay = ?, status = ?, export_id = ?,
+        media_id = ?, error = ?, updated_at = ?
+      WHERE project_id = ? AND id = ?
+    `).run(
+      next.sourceMediaId,
+      next.blueprintId,
+      next.title,
+      next.hookText,
+      next.reason,
+      next.kind,
+      next.score,
+      next.startSec,
+      next.endSec,
+      next.framingMode,
+      next.zoomStyle,
+      next.zoomStrength,
+      next.zoomHoldSec,
+      next.zoomAtSec,
+      next.zoomFocusX,
+      next.zoomFocusY,
+      next.captions,
+      next.animatedCaptions ? 1 : 0,
+      next.sfx,
+      next.customSoundId,
+      next.overlayId,
+      next.autoReplay ? 1 : 0,
+      next.status,
+      next.exportId,
+      next.mediaId,
+      next.error,
+      next.updatedAt,
+      projectId,
+      shortId
+    );
+    this.touchProject(projectId);
+    return this.getShortDraft(projectId, shortId);
+  }
+
+  deleteShortDraft(projectId: string, shortId: string): V2ShortDraft | null {
+    const existing = this.getShortDraft(projectId, shortId);
+    if (!existing) return null;
+    this.db.prepare("DELETE FROM v2_shorts WHERE project_id = ? AND id = ?").run(projectId, shortId);
+    this.touchProject(projectId);
+    return existing;
+  }
+
+  clearShortDrafts(projectId: string): number {
+    const info = this.db.prepare("DELETE FROM v2_shorts WHERE project_id = ?").run(projectId);
+    const changes = Number(info.changes);
+    if (changes > 0) this.touchProject(projectId);
+    return changes;
   }
 
   // ---- Revisions ----

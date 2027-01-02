@@ -30,6 +30,103 @@ export const revisionTargetTypeSchema = z.enum(["video", "short"]);
 export const mediaRoleSchema = z.enum(["raw", "produced", "short"]);
 export type MediaRole = z.infer<typeof mediaRoleSchema>;
 
+export const verticalFramingModeSchema = z.enum(["smart_follow", "blur_bg", "center_crop", "full_fit", "split_zoom"]);
+export type VerticalFramingMode = z.infer<typeof verticalFramingModeSchema>;
+
+export const zoomStyleSchema = z.enum(["off", "punch", "dramatic", "smooth_hold", "crash"]);
+export type ZoomStyle = z.infer<typeof zoomStyleSchema>;
+
+export const sfxLevelSchema = z.enum(["off", "subtle", "punchy"]);
+export type SfxLevel = z.infer<typeof sfxLevelSchema>;
+
+export const captionsModeSchema = z.enum(["off", "important", "always"]);
+export type CaptionsMode = z.infer<typeof captionsModeSchema>;
+
+export const shortDraftStatusSchema = z.enum(["draft", "rendering", "ready", "failed"]);
+export type ShortDraftStatus = z.infer<typeof shortDraftStatusSchema>;
+
+export interface V2ShortDraft {
+  id: string;
+  projectId: string;
+  sourceMediaId: string;
+  blueprintId: string | null;
+  title: string;
+  hookText: string;
+  reason: string;
+  kind: string;
+  score: number;
+  startSec: number;
+  endSec: number;
+  framingMode: VerticalFramingMode;
+  zoomStyle: ZoomStyle;
+  zoomStrength: number;
+  zoomHoldSec: number;
+  zoomAtSec: number | null;
+  zoomFocusX: number;
+  zoomFocusY: number;
+  captions: CaptionsMode;
+  animatedCaptions: boolean;
+  sfx: SfxLevel;
+  customSoundId: string | null;
+  overlayId: string | null;
+  autoReplay: boolean;
+  status: ShortDraftStatus;
+  exportId: string | null;
+  mediaId: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const generateShortsSchema = z.object({
+  count: z.number().int().min(1).max(15).default(5),
+  sourceMediaId: z.string().trim().min(1).max(120).optional(),
+  blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
+  framingMode: verticalFramingModeSchema.optional(),
+  zoomStyle: zoomStyleSchema.optional(),
+  zoomStrength: z.number().min(1.1).max(1.65).optional(),
+  sfx: sfxLevelSchema.optional(),
+  captions: captionsModeSchema.optional(),
+  animatedCaptions: z.boolean().optional(),
+  customSoundId: z.string().trim().min(1).max(120).nullable().optional(),
+  overlayId: z.string().trim().min(1).max(120).nullable().optional(),
+  autoReplay: z.boolean().optional(),
+  goalNote: z.string().trim().max(1000).optional(),
+  replaceExisting: z.boolean().default(false)
+}).strict();
+
+export const updateShortDraftSchema = z.object({
+  title: z.string().trim().min(1).max(120).optional(),
+  hookText: z.string().trim().max(240).optional(),
+  startSec: z.number().min(0).optional(),
+  endSec: z.number().min(0.5).optional(),
+  framingMode: verticalFramingModeSchema.optional(),
+  zoomStyle: zoomStyleSchema.optional(),
+  zoomStrength: z.number().min(1.1).max(1.65).optional(),
+  zoomHoldSec: z.number().min(0.3).max(2.5).optional(),
+  zoomAtSec: z.number().min(0).nullable().optional(),
+  zoomFocusX: z.number().min(0).max(1).optional(),
+  zoomFocusY: z.number().min(0).max(1).optional(),
+  captions: captionsModeSchema.optional(),
+  animatedCaptions: z.boolean().optional(),
+  sfx: sfxLevelSchema.optional(),
+  customSoundId: z.string().trim().min(1).max(120).nullable().optional(),
+  overlayId: z.string().trim().min(1).max(120).nullable().optional(),
+  autoReplay: z.boolean().optional()
+}).strict();
+
+export const reviseShortDraftSchema = z.object({
+  instruction: z.string().trim().min(1).max(1000)
+}).strict();
+
+export const batchRenderShortsSchema = z.object({
+  shortIds: z.array(z.string().trim().min(1).max(120)).min(1).max(15)
+}).strict();
+
+export const aiTuneBlueprintSchema = z.object({
+  instruction: z.string().trim().min(1).max(1000)
+}).strict();
+
 export const blueprintKindSchema = z.enum(["video", "short"]);
 export type BlueprintKind = z.infer<typeof blueprintKindSchema>;
 
@@ -587,6 +684,7 @@ export interface V2ProjectDetail {
   youtubePackage: YouTubePackage;
   media: V2Media[];
   segments: V2Segment[];
+  shorts?: V2ShortDraft[];
   revisions: V2Revision[];
   exports: V2Export[];
   jobs: V2Job[];
@@ -641,7 +739,16 @@ export const aiGenerateSchema = z.object({
 export const renderRequestSchema = z.object({
   segmentIds: z.array(z.string().min(1).max(100)).min(1).max(100).optional(),
   aspectRatio: aspectRatioSchema.optional(),
-  label: z.string().trim().min(1).max(120).optional()
+  label: z.string().trim().min(1).max(120).optional(),
+  framingMode: verticalFramingModeSchema.optional(),
+  zoomStyle: zoomStyleSchema.optional(),
+  zoomStrength: z.number().min(1.1).max(1.65).optional(),
+  sfx: sfxLevelSchema.optional(),
+  captions: captionsModeSchema.optional(),
+  animatedCaptions: z.boolean().optional(),
+  customSoundId: z.string().trim().min(1).max(120).nullable().optional(),
+  overlayId: z.string().trim().min(1).max(120).nullable().optional(),
+  blueprintId: z.string().trim().min(1).max(120).nullable().optional()
 }).strict();
 
 export const publishRequestSchema = z.object({

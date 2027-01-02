@@ -53,6 +53,28 @@ export async function inspectScenes(input: Pick<InvokeAiCliOptions,"provider"|"m
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
 
+export type VerticalFramingMode = "smart_follow" | "blur_bg" | "center_crop" | "full_fit" | "split_zoom";
+export type ZoomStyle = "off" | "punch" | "dramatic" | "smooth_hold" | "crash";
+export interface ZoomEffectConfig {
+  style: ZoomStyle;
+  strength?: number;   // 1.10..1.65 (defaults by style: punch=1.30, dramatic=1.38, smooth_hold=1.22, crash=1.45)
+  holdSec?: number;    // 0.3..2.5 (defaults by style: punch=1.0, dramatic=1.5, smooth_hold=1.4, crash=0.85)
+  focusX?: number;     // 0..1 (default 0.5)
+  focusY?: number;     // 0..1 (default 0.5)
+}
+export interface FocusKeyframe { timeSec: number; x: number; y: number; }
+export type FocusPoint = { x:number; y:number };
+
+const ZOOM_PRESETS: Record<Exclude<ZoomStyle, "off">, { inDur: number; holdSec: number; outDur: number; strength: number }> = {
+  punch: { inDur: 0.25, holdSec: 1.0, outDur: 0.35, strength: 1.30 },
+  dramatic: { inDur: 1.1, holdSec: 1.5, outDur: 0.5, strength: 1.38 },
+  smooth_hold: { inDur: 0.45, holdSec: 1.4, outDur: 0.45, strength: 1.22 },
+  crash: { inDur: 0.12, holdSec: 0.85, outDur: 0.25, strength: 1.45 }
+};
+
+const clampRange = (v: number, min: number, max: number, fallback: number) =>
+  Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+
 type Cut = { mediaId:string; startSec:number; endSec:number; assetPath?:string|null; label:string;
   hookScore:number; included:boolean; orderIndex:number; zoomAtSec?:number|null };
 export function applyVisualEffects<T extends Cut>(cuts:T[],rules:string,moments:MediaMomentCandidate[],source:string,short:boolean,target:number,language:string):T[] {
@@ -62,14 +84,17 @@ export function applyVisualEffects<T extends Cut>(cuts:T[],rules:string,moments:
   const result = cuts.map(c=>({...c}));
   const ranked = result.flatMap(c=>{
     if (!c.included || c.assetPath || c.mediaId!==source || /intro|outro|cold.open|önizleme|preview/i.test(c.label)) return [];
-    const peak = moments.filter(m=>!m.lowMotion && m.kind!=="story" && m.peakSec>=c.startSec+0.6 && m.peakSec<=c.endSec-0.6)
+    const pad = Math.min(0.6, Math.max(0.15, (c.endSec - c.startSec) * 0.12));
+    const peak = moments.filter(m=>!m.lowMotion && m.kind!=="story" && m.peakSec>=c.startSec+pad && m.peakSec<=c.endSec-pad)
       .sort((a,b)=>b.score-a.score)[0];
     return peak ? [{c,peak}] : [];
   }).sort((a,b)=>b.peak.score-a.peak.score);
   const used:number[] = [];
+  const maxZooms = short ? 5 : 6;
+  const minSpacing = short ? 5 : 8;
   for (const {c,peak} of ranked) {
-    if (!zoom || used.length>=(short?2:6)) break;
-    if (used.some(t=>Math.abs(t-peak.peakSec)<8)) continue;
+    if (!zoom || used.length>=maxZooms) break;
+    if (used.some(t=>Math.abs(t-peak.peakSec)<minSpacing)) continue;
     c.zoomAtSec=peak.peakSec;
     used.push(peak.peakSec);
   }
@@ -91,18 +116,56 @@ export function applyVisualEffects<T extends Cut>(cuts:T[],rules:string,moments:
   return result.map((c,orderIndex)=>({...c,orderIndex}));
 }
 
-export function zoomFilter(base:string,cut:Pick<Cut,"zoomAtSec"|"startSec"|"endSec">,aspect:string) {
-  const at=cut.zoomAtSec;
-  if (at==null || at<cut.startSec || at>cut.endSec) return base;
-  const frame=Math.round((at-cut.startSec)*30);
-  return base+",zoompan=z='1+0.16*max(0,1-abs(on-"+frame+")/12)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s="+(aspect==="9:16"?"1080x1920":"1920x1080")+":fps=30,setsar=1";
+function buildZoompanFilter(
+  cut: Pick<Cut, "zoomAtSec" | "startSec" | "endSec">,
+  aspect: string,
+  config?: ZoomEffectConfig
+): string | null {
+  const style: ZoomStyle = config?.style ?? "punch";
+  if (style === "off") return null;
+  const at = cut.zoomAtSec;
+  if (at == null || !Number.isFinite(at) || at < cut.startSec + 0.1 || at > cut.endSec - 0.1) return null;
+
+  const preset = ZOOM_PRESETS[style] ?? ZOOM_PRESETS.punch;
+  const peak = Math.round(clampRange(config?.strength ?? preset.strength, 1.10, 1.65, preset.strength) * 1000) / 1000;
+  const holdSec = clampRange(config?.holdSec ?? preset.holdSec, 0.3, 2.5, preset.holdSec);
+  const delta = Math.round((peak - 1) * 1000) / 1000;
+  const fx = round3(config?.focusX ?? 0.5);
+  const fy = round3(config?.focusY ?? 0.5);
+
+  const inFrames = Math.max(1, Math.round(preset.inDur * 30));
+  const holdFrames = Math.max(1, Math.round(holdSec * 30));
+  const outFrames = Math.max(1, Math.round(preset.outDur * 30));
+  const tCenter = Math.round((at - cut.startSec) * 30);
+  const tStart = Math.max(0, tCenter - inFrames);
+  const tInEnd = tStart + inFrames;
+  const tHoldEnd = tInEnd + holdFrames;
+  const tOutEnd = tHoldEnd + outFrames;
+
+  const zExpr =
+    `if(between(on,${tStart},${tInEnd}),1+${delta}*(1-pow(1-(on-${tStart})/${inFrames},2)),` +
+    `if(between(on,${tInEnd},${tHoldEnd}),${peak},` +
+    `if(between(on,${tHoldEnd},${tOutEnd}),1+${delta}*pow(1-(on-${tHoldEnd})/${outFrames},2),1)))`;
+  const size = aspect === "9:16" ? "1080x1920" : "1920x1080";
+  return `zoompan=z='${zExpr}':x='clip(iw*${fx}-iw/zoom/2,0,iw-iw/zoom)':y='clip(ih*${fy}-ih/zoom/2,0,ih-ih/zoom)':d=1:s=${size}:fps=30,setsar=1`;
 }
 
-type FocusPoint = { x:number; y:number };
+export function zoomFilter(
+  base: string,
+  cut: Pick<Cut, "zoomAtSec" | "startSec" | "endSec">,
+  aspect: string,
+  config?: ZoomEffectConfig
+): string {
+  const zp = buildZoompanFilter(cut, aspect, config);
+  if (!zp) return base;
+  return `${base},${zp}`;
+}
+
 const CENTER_FOCUS:FocusPoint = { x:0.5, y:0.5 };
 const CENTER_CROP_9_16 = "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'";
 const clamp01 = (v:number) => Number.isFinite(v) ? Math.min(1,Math.max(0,v)) : 0.5;
 const round3 = (v:number) => Math.round(clamp01(v)*1000)/1000;
+const round2 = (v:number) => Math.round(v*100)/100;
 
 function weightedMedian(samples:Array<{ v:number; w:number }>):number {
   const sorted = [...samples].sort((a,b)=>a.v-b.v);
@@ -114,6 +177,228 @@ function weightedMedian(samples:Array<{ v:number; w:number }>):number {
     if (running >= total/2) return s.v;
   }
   return sorted[sorted.length-1]!.v;
+}
+
+export async function trackFocusTimeline(input: {
+  ffmpegBin: string;
+  filePath: string;
+  startSec: number;
+  endSec: number;
+  signal?: AbortSignal;
+}): Promise<FocusKeyframe[]> {
+  const { ffmpegBin, filePath, startSec, endSec, signal } = input;
+  if (
+    signal?.aborted ||
+    !ffmpegBin ||
+    !filePath ||
+    !Number.isFinite(startSec) ||
+    !Number.isFinite(endSec) ||
+    endSec <= startSec
+  ) {
+    return [{ timeSec: 0, x: 0.5, y: 0.5 }];
+  }
+  const W = 64;
+  const H = 36;
+  const frameSize = W * H;
+  const start = Math.max(0, startSec);
+  const dur = Math.min(30, Math.max(0.5, endSec - start));
+  const fps = 2;
+  let raw: Buffer;
+  try {
+    const res = await promisify(execFile)(
+      ffmpegBin,
+      [
+        "-nostdin", "-v", "error",
+        "-ss", String(start),
+        "-t", String(dur),
+        "-i", filePath,
+        "-an", "-sn", "-dn",
+        "-vf", `fps=${fps},scale=${W}:${H}:flags=fast_bilinear,format=gray`,
+        "-frames:v", "60",
+        "-f", "rawvideo",
+        "-pix_fmt", "gray",
+        "pipe:1"
+      ],
+      { encoding: "buffer", maxBuffer: 4 * 1024 * 1024, timeout: 12000, windowsHide: true, signal }
+    );
+    raw = res.stdout;
+  } catch {
+    return [{ timeSec: 0, x: 0.5, y: 0.5 }];
+  }
+  if (!Buffer.isBuffer(raw) || raw.length < frameSize * 2) {
+    return [{ timeSec: 0, x: 0.5, y: 0.5 }];
+  }
+  const frameCount = Math.floor(raw.length / frameSize);
+  const x0 = Math.floor(W * 0.08);
+  const x1 = Math.ceil(W * 0.92);
+  const y0 = Math.floor(H * 0.14);
+  const y1 = Math.ceil(H * 0.86);
+  const roiPixels = Math.max(1, (x1 - x0) * (y1 - y0));
+
+  const bucketSec = 1.5;
+  const maxKeyframes = 12;
+  const buckets = new Map<number, { xs: Array<{ v: number; w: number }>; ys: Array<{ v: number; w: number }>; weight: number }>();
+  let totalWeight = 0;
+
+  for (let f = 1; f < frameCount; f++) {
+    const prevOff = (f - 1) * frameSize;
+    const currOff = f * frameSize;
+    let changed = 0;
+    let sumW = 0;
+    let sumX = 0;
+    let sumY = 0;
+    for (let y = y0; y < y1; y++) {
+      const rowOff = y * W;
+      for (let x = x0; x < x1; x++) {
+        const diff = Math.abs(raw[currOff + rowOff + x]! - raw[prevOff + rowOff + x]!);
+        if (diff < 12) continue;
+        changed++;
+        const w = Math.min(diff - 12, 68);
+        sumW += w;
+        sumX += x * w;
+        sumY += y * w;
+      }
+    }
+    if (sumW <= 0 || changed / roiPixels > 0.65) continue;
+    const t = f / fps;
+    const bucketIdx = Math.min(maxKeyframes - 1, Math.floor(t / bucketSec));
+    let bucket = buckets.get(bucketIdx);
+    if (!bucket) {
+      bucket = { xs: [], ys: [], weight: 0 };
+      buckets.set(bucketIdx, bucket);
+    }
+    bucket.xs.push({ v: (sumX / sumW + 0.5) / W, w: sumW });
+    bucket.ys.push({ v: (sumY / sumW + 0.5) / H, w: sumW });
+    bucket.weight += sumW;
+    totalWeight += sumW;
+  }
+
+  if (buckets.size === 0 || totalWeight < 150) {
+    return [{ timeSec: 0, x: 0.5, y: 0.5 }];
+  }
+
+  const alpha = 0.42;
+  const maxStep = 0.18;
+  const indices = [...buckets.keys()].sort((a, b) => a - b).slice(0, maxKeyframes);
+  const keyframes: FocusKeyframe[] = [];
+  let prevX: number | null = null;
+  let prevY: number | null = null;
+
+  for (const idx of indices) {
+    const bucket = buckets.get(idx)!;
+    const rawX = clamp01(weightedMedian(bucket.xs));
+    const rawY = clamp01(weightedMedian(bucket.ys));
+    let x: number;
+    let y: number;
+    if (prevX === null || prevY === null) {
+      x = rawX;
+      y = rawY;
+    } else {
+      const smX = alpha * rawX + (1 - alpha) * prevX;
+      const smY = alpha * rawY + (1 - alpha) * prevY;
+      x = prevX + Math.max(-maxStep, Math.min(maxStep, smX - prevX));
+      y = prevY + Math.max(-maxStep, Math.min(maxStep, smY - prevY));
+    }
+    prevX = x;
+    prevY = y;
+    keyframes.push({
+      timeSec: round2(Math.min(dur, idx * bucketSec)),
+      x: round3(x),
+      y: round3(y)
+    });
+  }
+
+  return keyframes.length > 0 ? keyframes : [{ timeSec: 0, x: 0.5, y: 0.5 }];
+}
+
+function buildPiecewiseExpr(points: Array<{ t: number; v: number }>): string {
+  if (points.length === 0) return "0.5";
+  if (points.length === 1) return String(round3(points[0]!.v));
+  const sorted = [...points].sort((a, b) => a.t - b.t);
+  let expr = String(round3(sorted[sorted.length - 1]!.v));
+  for (let i = sorted.length - 2; i >= 0; i--) {
+    const p0 = sorted[i]!;
+    const p1 = sorted[i + 1]!;
+    const t0 = round2(p0.t);
+    const t1 = round2(p1.t);
+    const dt = Math.max(0.01, round2(t1 - t0));
+    const v0 = round3(p0.v);
+    const dv = Math.round((round3(p1.v) - v0) * 1000) / 1000;
+    const seg = dv === 0 ? String(v0) : `(${v0}+(${dv})*(t-${t0})/${dt})`;
+    expr = `if(between(t,${t0},${t1}),${seg},${expr})`;
+  }
+  const first = sorted[0]!;
+  return `if(lt(t,${round2(first.t)}),${round3(first.v)},${expr})`;
+}
+
+export function buildFramingFilter(options: {
+  aspect: "16:9" | "9:16";
+  framingMode?: VerticalFramingMode;
+  keyframes?: FocusKeyframe[];
+  focus?: FocusPoint | null;
+}): { filter: string; isComplexGraph: boolean } {
+  if (options.aspect === "16:9") {
+    return {
+      filter: "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
+      isComplexGraph: false
+    };
+  }
+
+  const mode: VerticalFramingMode = options.framingMode ?? "smart_follow";
+  const kfs = options.keyframes && options.keyframes.length > 0 ? options.keyframes : [];
+  const fallbackX = round3(options.focus?.x ?? kfs[0]?.x ?? 0.5);
+  const fallbackY = round3(options.focus?.y ?? kfs[0]?.y ?? 0.5);
+  const xExpr = kfs.length > 1 ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.x }))) : String(fallbackX);
+  const yExpr = kfs.length > 1 ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.y }))) : String(fallbackY);
+
+  switch (mode) {
+    case "center_crop":
+      return {
+        filter: `${CENTER_CROP_9_16},scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p`,
+        isComplexGraph: false
+      };
+    case "full_fit":
+      return {
+        filter: "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#09090b,setsar=1,fps=30,format=yuv420p",
+        isComplexGraph: false
+      };
+    case "blur_bg":
+      return {
+        filter: `split=2[bg][fg];[bg]${CENTER_CROP_9_16},scale=1080:1920:flags=fast_bilinear,boxblur=24:4,eq=brightness=-0.12:saturation=1.15[bgf];[fg]scale=1080:-2:flags=lanczos[fgf];[bgf][fgf]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p`,
+        isComplexGraph: true
+      };
+    case "split_zoom":
+      return {
+        filter: `split=2[top][bot];[top]crop='min(iw,ih*1080/1056)':'min(ih,iw*1056/1080)':'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1056:flags=lanczos[topf];[bot]scale=1080:864:force_original_aspect_ratio=decrease,pad=1080:864:(ow-iw)/2:(oh-ih)/2:color=#09090b[botf];[topf][botf]vstack=inputs=2,setsar=1,fps=30,format=yuv420p`,
+        isComplexGraph: true
+      };
+    case "smart_follow":
+    default:
+      return {
+        filter: `${CENTER_CROP_9_16}:'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p`,
+        isComplexGraph: false
+      };
+  }
+}
+
+export function buildFramingGraph(
+  inputLabel: string,
+  outputLabel: string,
+  options: {
+    aspect: "16:9" | "9:16";
+    framingMode?: VerticalFramingMode;
+    keyframes?: FocusKeyframe[];
+    focus?: FocusPoint | null;
+    zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig };
+  }
+): string {
+  const { filter } = buildFramingFilter(options);
+  const zp = options.zoom ? buildZoompanFilter(options.zoom.cut, options.aspect, options.zoom.config) : null;
+  if (!zp) {
+    return `[${inputLabel}]${filter}[${outputLabel}]`;
+  }
+  const framedLabel = `${outputLabel}_framed`;
+  return `[${inputLabel}]${filter}[${framedLabel}];[${framedLabel}]${zp}[${outputLabel}]`;
 }
 
 export async function trackFocus(
@@ -206,10 +491,10 @@ export function focusFilter(
         `${CENTER_CROP_9_16}:'clip(iw*${fx}-ow/2,0,iw-ow)':'clip(ih*${fy}-oh/2,0,ih-oh)'`
       )
     : base;
-  const zoomed = zoomFilter(focusedBase, cut, aspect);
-  if (replaced || zoomed === focusedBase) return zoomed;
-  return zoomed.replace(
-    "x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2'",
-    `x='clip(iw*${fx}-iw/zoom/2,0,iw-iw/zoom)':y='clip(ih*${fy}-ih/zoom/2,0,ih-ih/zoom)'`
+  return zoomFilter(
+    focusedBase,
+    cut,
+    aspect,
+    replaced ? { style: "punch", focusX: 0.5, focusY: 0.5 } : { style: "punch", focusX: fx, focusY: fy }
   );
 }

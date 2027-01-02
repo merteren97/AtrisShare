@@ -1,7 +1,7 @@
 import {transitionFilters} from "./cut-transitions.js";
 import {overlayPath} from "./overlay-library.js";
 import { resolveSound } from "./sound-library.js";
-import { inspectScenes, applyVisualEffects, focusFilter, trackFocus } from "./visual-edit.js";
+import { inspectScenes, applyVisualEffects, buildFramingGraph, focusFilter, trackFocus, trackFocusTimeline, type FocusKeyframe, type VerticalFramingMode, type ZoomEffectConfig, type ZoomStyle } from "./visual-edit.js";
 import { finishEdit, parseFinishing, type FinishingOptions } from "./edit-finishing.js";
 import { resolveWhisperModelPath } from "./media-analyzer.js";
 import { spawn } from "node:child_process";
@@ -48,6 +48,7 @@ import type {
   BlueprintBlockType,
   BlueprintKind,
   BlueprintSplitMode,
+  CaptionsMode,
   ChannelAnalyticsResponse,
   ChannelStrategyProfile,
   InstallToolTarget,
@@ -58,12 +59,14 @@ import type {
   ProjectFormat,
   RevisionPreset,
   RevisionTargetType,
+  SfxLevel,
   ThumbnailOption,
   V2Blueprint,
   V2Export,
   V2Job,
   V2Media,
   V2Segment,
+  V2ShortDraft,
   WhisperModelId,
   YouTubePackage
 } from "./types.js";
@@ -1571,9 +1574,10 @@ export class AiEngine {
         aspectRatio: AspectRatio;
         label: string;
         language: Language;
+        renderOptions?: RenderJobOptions;
       };
       const projectId = job.projectId;
-      return (ctx) => this.runRenderJob(ctx, projectId, payload.segmentIds, payload.aspectRatio, payload.label, payload.language, payload.finishing);
+      return (ctx) => this.runRenderJob(ctx, projectId, payload.segmentIds, payload.aspectRatio, payload.label, payload.language, payload.finishing, payload.renderOptions);
     });
 
     this.queue.registerRetryFactory("revise", (job) => {
@@ -2554,8 +2558,9 @@ export class AiEngine {
 
       if (effectiveCli && !this.closed && !ctx.isCancelled()) {
         const mediaLines = sourcePool.map(m => `- id="${m.id}" name="${m.originalName}" durationSec=${m.durationSec || 60} size=${m.width}x${m.height}`).join("\n");
+        const bpAudioNotes = blueprint?.audioSfxNotes?.trim() ? `\nAudio/SFX Notes: ${blueprint.audioSfxNotes.trim()}` : "";
         const bpText = blueprint
-          ? `Selected Blueprint "${blueprint.name}" (${blueprint.kind}, targetDurationSec=${blueprint.targetDurationSec}, splitMode=${blueprint.splitMode}):\nRules: ${blueprint.rulesText.replace(/^\[(?:Custom SFX|Overlay)\].*$/gmi,"")}\nBlocks (honor EXACT order):\n${blueprint.structure.map((b, idx) => `${idx + 1}. [${b.type}] ${b.label} (${b.durationSec}s)${b.assetPath ? ` [hasAsset=true]` : ""}: ${b.notes}`).join("\n")}`
+          ? `Selected Blueprint "${blueprint.name}" (${blueprint.kind}, targetDurationSec=${blueprint.targetDurationSec}, splitMode=${blueprint.splitMode}):\nRules: ${blueprint.rulesText.replace(/^\[(?:Custom SFX|Overlay)\].*$/gmi,"")}${bpAudioNotes}\nBlocks (honor EXACT order):\n${blueprint.structure.map((b, idx) => `${idx + 1}. [${b.type}] ${b.label} (${b.durationSec}s)${b.assetPath ? ` [hasAsset=true]` : ""}: ${b.notes}`).join("\n")}`
           : "No blueprint selected.";
         const strategyText = strategy
           ? `Channel Strategy: ${effectiveFormat === "shorts" && !blueprint ? "target duration per short=" + strategy.optimalShortDurationSec + "s, " : ""}recommendedPacing=${strategy.recommendedPacing}, topKeywords=[${strategy.topKeywords.slice(0, 8).join(", ")}]`
@@ -3593,6 +3598,15 @@ export class AiEngine {
     segmentIds?: string[] | undefined;
     aspectRatio?: AspectRatio | undefined;
     label?: string | undefined;
+    framingMode?: VerticalFramingMode | undefined;
+    zoomStyle?: ZoomStyle | undefined;
+    zoomStrength?: number | undefined;
+    sfx?: SfxLevel | undefined;
+    captions?: CaptionsMode | undefined;
+    animatedCaptions?: boolean | undefined;
+    customSoundId?: string | null | undefined;
+    overlayId?: string | null | undefined;
+    blueprintId?: string | null | undefined;
   }, finishing?: FinishingOptions): V2Job {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
@@ -3610,14 +3624,62 @@ export class AiEngine {
     if (!finishing) {
       for (const job of project.jobs) {
         if (job.kind !== "ai_generate" || job.status !== "completed" || !job.resultJson) continue;
-        const result = JSON.parse(job.resultJson);
-        if (result.finishing && result.editSegmentIds?.some((id: string) => segmentIds.includes(id))) {
-          finishing = result.finishing;
-          break;
+        try {
+          const result = JSON.parse(job.resultJson) as { finishing?: FinishingOptions; editSegmentIds?: string[] };
+          if (result.finishing && result.editSegmentIds?.some((id: string) => segmentIds.includes(id))) {
+            finishing = { ...result.finishing };
+            break;
+          }
+        } catch {
+          // ignore malformed job resultJson
         }
       }
     }
-    const payload = { segmentIds, aspectRatio, label, language, finishing };
+    const primaryMedia = project.media.find(m => m.id === selected[0]?.mediaId) ?? null;
+    const fallbackBlueprint = this.resolveRenderBlueprint(project, input.blueprintId ?? primaryMedia?.blueprintId ?? null, aspectRatio);
+    if (!finishing && fallbackBlueprint) {
+      finishing = parseFinishing(fallbackBlueprint.rulesText ?? "");
+    }
+    const hasExplicitFx =
+      input.framingMode !== undefined ||
+      input.zoomStyle !== undefined ||
+      input.zoomStrength !== undefined ||
+      input.sfx !== undefined ||
+      input.captions !== undefined ||
+      input.animatedCaptions !== undefined ||
+      input.customSoundId !== undefined ||
+      input.overlayId !== undefined;
+    if (hasExplicitFx) {
+      const base: FinishingOptions = finishing ? { ...finishing } : { captions: "off", sfx: "off" };
+      if (input.captions !== undefined) base.captions = mapCaptionsToFinishing(input.captions);
+      if (input.animatedCaptions !== undefined) base.animatedCaptions = input.animatedCaptions;
+      if (input.sfx !== undefined) base.sfx = input.sfx;
+      if (input.customSoundId !== undefined) {
+        if (input.customSoundId) base.customSoundId = input.customSoundId;
+        else delete base.customSoundId;
+      }
+      if (input.overlayId !== undefined) {
+        if (input.overlayId) base.overlayId = input.overlayId;
+        else delete base.overlayId;
+      }
+      if (input.framingMode !== undefined) base.framingMode = input.framingMode;
+      if (input.zoomStyle !== undefined) base.zoomStyle = input.zoomStyle;
+      if (input.zoomStrength !== undefined) base.zoomStrength = input.zoomStrength;
+      finishing = base;
+    }
+
+    const effectiveFramingMode = input.framingMode ?? finishing?.framingMode ?? (aspectRatio === "9:16" ? "smart_follow" : undefined);
+    const effectiveZoomStyle = input.zoomStyle ?? finishing?.zoomStyle;
+    const effectiveZoomStrength = input.zoomStrength ?? finishing?.zoomStrength;
+    const renderOptions: RenderJobOptions = {
+      ...(effectiveFramingMode ? { framingMode: effectiveFramingMode } : {}),
+      ...(effectiveZoomStyle || effectiveZoomStrength !== undefined
+        ? { zoomConfig: { style: effectiveZoomStyle ?? "punch", ...(effectiveZoomStrength !== undefined ? { strength: effectiveZoomStrength } : {}) } }
+        : {}),
+      ...(fallbackBlueprint?.id ? { blueprintId: fallbackBlueprint.id } : {})
+    };
+
+    const payload = { segmentIds, aspectRatio, label, language, finishing, renderOptions };
 
     return this.queue.enqueue(
       {
@@ -3631,8 +3693,23 @@ export class AiEngine {
         stage: language === "tr" ? "FFmpeg render başlatılıyor" : "Starting FFmpeg render",
         payloadJson: JSON.stringify(payload)
       },
-      (ctx) => this.runRenderJob(ctx, projectId, segmentIds, aspectRatio, label, language, finishing)
+      (ctx) => this.runRenderJob(ctx, projectId, segmentIds, aspectRatio, label, language, finishing, renderOptions)
     );
+  }
+
+  private resolveRenderBlueprint(
+    project: NonNullable<ReturnType<V2Store["getProject"]>>,
+    explicitBlueprintId: string | null | undefined,
+    aspectRatio: AspectRatio
+  ): V2Blueprint | null {
+    if (explicitBlueprintId) {
+      const bp = this.store.getBlueprint(explicitBlueprintId);
+      if (bp) return bp;
+    }
+    if (!project.channelId) return null;
+    const kind: BlueprintKind = aspectRatio === "9:16" ? "short" : "video";
+    const list = this.store.listBlueprints(project.channelId);
+    return list.find(b => b.isDefault && b.kind === kind) ?? null;
   }
 
   private probeAudioStreamCount(filePath: string): Promise<number> {
@@ -3705,22 +3782,27 @@ export class AiEngine {
     aspectRatio: AspectRatio,
     label: string,
     language: Language,
-    finishing?: FinishingOptions
+    finishing?: FinishingOptions,
+    renderOptions?: RenderJobOptions
   ): Promise<void> {
     const listFile = join(this.workspace.getProjectDirs(projectId).exports, `concat-${ctx.jobId}.txt`);
     const tempRenderFiles: string[] = [];
+    const shortId = renderOptions?.shortId ?? null;
     try {
       const dirs = await this.workspace.ensureProjectDirs(projectId);
       const project = this.store.getProject(projectId);
       if (!project) {
+        if (shortId) this.store.updateShortDraft(projectId, shortId, { status: "failed", error: "project_not_found" });
         ctx.fail({ error: "project_not_found" });
         return;
       }
 
       const mediaMap = new Map(project.media.map(m => [m.id, m]));
-      const segments = segmentIds
-        .map(id => project.segments.find(s => s.id === id))
-        .filter((s): s is NonNullable<typeof s> => Boolean(s));
+      const segments = renderOptions?.segmentsOverride?.length
+        ? renderOptions.segmentsOverride
+        : segmentIds
+            .map(id => project.segments.find(s => s.id === id))
+            .filter((s): s is NonNullable<typeof s> => Boolean(s));
 
       const exportId = randomUUID();
       const outputPath = join(dirs.exports, `export-${exportId.slice(0, 8)}.mp4`);
@@ -3737,10 +3819,12 @@ export class AiEngine {
         throw new Error("segment_media_missing");
       }
 
-      // Check single-segment vs multi-segment concat
-      const baseFilter = aspectRatio === "9:16"
-        ? "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p"
-        : "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p";
+      const framingMode: VerticalFramingMode = renderOptions?.framingMode ?? finishing?.framingMode ?? "smart_follow";
+      const zoomConfig: ZoomEffectConfig | undefined = renderOptions?.zoomConfig
+        ?? (finishing?.zoomStyle
+          ? { style: finishing.zoomStyle, ...(finishing.zoomStrength !== undefined ? { strength: finishing.zoomStrength } : {}) }
+          : undefined);
+      const useComplexFraming = aspectRatio === "9:16" && (framingMode === "blur_bg" || framingMode === "split_zoom");
 
       const resolveSegPath = (seg: V2Segment): string | null => {
         if (seg.assetPath && existsSync(seg.assetPath)) return seg.assetPath;
@@ -3757,14 +3841,48 @@ export class AiEngine {
       }
 
       const firstEntry = resolvedSegments[0]!;
-      const filterFor = async ({seg,filePath}:typeof firstEntry) => {
+      const videoGraphFor = async (entry: typeof firstEntry, inLabel: string, outLabel: string): Promise<string> => {
+        const { seg, filePath } = entry;
         if (ctx.signal.aborted) throw new Error("cancelled");
-        const focus = !seg.assetPath && (aspectRatio==="9:16" || seg.zoomAtSec!=null)
-          ? await trackFocus(this.workspace.getFfmpegBin(),filePath,seg,ctx.signal)
-          : {x:0.5,y:0.5};
-        return focusFilter(baseFilter,seg,aspectRatio,focus);
+        let keyframes: FocusKeyframe[] | undefined;
+        let focus = { x: zoomConfig?.focusX ?? 0.5, y: zoomConfig?.focusY ?? 0.5 };
+        if (!seg.assetPath && aspectRatio === "9:16" && (framingMode === "smart_follow" || framingMode === "split_zoom")) {
+          keyframes = await trackFocusTimeline({
+            ffmpegBin: this.workspace.getFfmpegBin(),
+            filePath,
+            startSec: seg.startSec,
+            endSec: seg.endSec,
+            signal: ctx.signal
+          });
+          if (keyframes.length > 0 && zoomConfig?.focusX === undefined && zoomConfig?.focusY === undefined) {
+            focus = { x: keyframes[0]!.x, y: keyframes[0]!.y };
+          }
+        } else if (!seg.assetPath && (aspectRatio === "9:16" || seg.zoomAtSec != null) && zoomConfig?.focusX === undefined && zoomConfig?.focusY === undefined) {
+          focus = await trackFocus(this.workspace.getFfmpegBin(), filePath, seg, ctx.signal);
+        }
+        const zoomSpec = seg.zoomAtSec != null && zoomConfig?.style !== "off"
+          ? { cut: seg, config: zoomConfig ? { ...zoomConfig, focusX: zoomConfig.focusX ?? focus.x, focusY: zoomConfig.focusY ?? focus.y } : { style: "punch" as ZoomStyle, focusX: focus.x, focusY: focus.y } }
+          : undefined;
+        const graph = buildFramingGraph(inLabel, outLabel, {
+          aspect: aspectRatio,
+          framingMode,
+          ...(keyframes ? { keyframes } : {}),
+          focus,
+          ...(zoomSpec ? { zoom: zoomSpec } : {})
+        });
+        return scopeFramingLabels(graph, outLabel);
       };
-      const vfFilter=await filterFor(firstEntry);
+      const baseFilter = aspectRatio === "9:16"
+        ? "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p"
+        : "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p";
+      const filterFor = async ({ seg, filePath }: typeof firstEntry) => {
+        if (ctx.signal.aborted) throw new Error("cancelled");
+        const focus = !seg.assetPath && (aspectRatio === "9:16" || seg.zoomAtSec != null)
+          ? await trackFocus(this.workspace.getFfmpegBin(), filePath, seg, ctx.signal)
+          : { x: 0.5, y: 0.5 };
+        return focusFilter(baseFilter, seg, aspectRatio, focus);
+      };
+      const vfFilter = useComplexFraming ? "" : await filterFor(firstEntry);
       const uniqueFiles = new Set(resolvedSegments.map(x => x.filePath));
       const hasAssetPath = resolvedSegments.some(x => Boolean(x.seg.assetPath && existsSync(x.seg.assetPath)));
       const audioProfile = this.store.getSettings().audioProfile;
@@ -3835,7 +3953,8 @@ export class AiEngine {
         if (isSingleObs4Track) {
           const effectiveObsProfile: AudioProfile =
             audioProfile === "auto" ? "obs_game_discord_mic" : audioProfile;
-          const filterComplex = `[0:v:0]${vfFilter}[vout];${buildObs4TrackMixFilter(0, effectiveObsProfile, "aout")}`;
+          const vGraph = await videoGraphFor(firstEntry, "0:v:0", "vout");
+          const filterComplex = `${vGraph};${buildObs4TrackMixFilter(0, effectiveObsProfile, "aout")}`;
           args = [
             "-y",
             "-ss", String(firstEntry.seg.startSec),
@@ -3852,13 +3971,16 @@ export class AiEngine {
             outputPath
           ];
         } else {
+          const vGraph = await videoGraphFor(firstEntry, "0:v:0", "vout");
           const audioArgs = this.buildAudioFilterArgs(audioProfile, audioStreamCount, false, isExternal);
           args = [
             "-y",
             "-ss", String(firstEntry.seg.startSec),
             "-to", String(firstEntry.seg.endSec),
             "-i", firstEntry.filePath,
-            "-vf", vfFilter,
+            "-filter_complex", vGraph,
+            "-map", "[vout]",
+            ...(audioStreamCount > 0 ? ["-map", "0:a:0?"] : []),
             ...audioArgs,
             ...encoderArgs,
             "-c:a", "aac",
@@ -3894,7 +4016,7 @@ export class AiEngine {
             const until=seg.endSec+Math.max(0,tail);
             inputArgs.push("-ss", String(from), "-to", String(until), "-i", filePath);
             const audioCount = await getAudioCount(filePath);
-            filterParts.push(`[${i}:v]${seg===firstEntry.seg?vfFilter:await filterFor({seg:{...seg,startSec:from},filePath})}[v${i}]`);
+            filterParts.push(await videoGraphFor({ seg: { ...seg, startSec: from }, filePath }, `${i}:v`, `v${i}`));
             const isObs4Track =
               !isExternal &&
               (audioProfile === "obs_game_discord_mic" ||
@@ -4060,6 +4182,9 @@ export class AiEngine {
           status: "failed",
           error: errCode
         });
+        if (shortId) {
+          this.store.updateShortDraft(projectId, shortId, { status: "failed", error: errCode });
+        }
         ctx.fail({
           stage: language === "tr" ? "Render başarısız" : "Render failed",
           error: errCode
@@ -4067,12 +4192,37 @@ export class AiEngine {
         return;
       }
 
+      const zoomOffsetsSec: number[] = [];
+      let tlCursor = 0;
+      for (const seg of segments) {
+        const dur = Math.max(0.1, seg.endSec - seg.startSec);
+        if (
+          zoomConfig?.style !== "off" &&
+          seg.zoomAtSec != null &&
+          Number.isFinite(seg.zoomAtSec) &&
+          seg.zoomAtSec >= seg.startSec &&
+          seg.zoomAtSec <= seg.endSec
+        ) {
+          zoomOffsetsSec.push(Math.round((tlCursor + (seg.zoomAtSec - seg.startSec)) * 100) / 100);
+        }
+        tlCursor += dur;
+      }
+
       if (finishing && (finishing.captions !== "off" || finishing.sfx !== "off" || finishing.overlayId || finishing.customSoundId)) {
         ctx.update({ progress: 90, stage: language === "tr" ? "Altyazı ve ses efektleri" : "Captions and audio effects" });
         try {
           await finishEdit({
-            ...finishing, portrait:aspectRatio==="9:16", ...(finishing.overlayId && !["wow","oops"].includes(finishing.overlayId) ? {overlayFile:await overlayPath(this.store,finishing.overlayId)} : {}), ...(finishing.customSoundId ? {customSoundPath:resolveSound(this.store,finishing.customSoundId)} : {}), outputPath, segments, language, signal: ctx.signal,
-            ffmpeg: this.workspace.getFfmpegBin(), whisper: this.workspace.getWhisperBin(),
+            ...finishing,
+            portrait: aspectRatio === "9:16",
+            ...(zoomOffsetsSec.length > 0 ? { zoomOffsetsSec } : {}),
+            ...(finishing.overlayId && !["wow", "oops"].includes(finishing.overlayId) ? { overlayFile: await overlayPath(this.store, finishing.overlayId) } : {}),
+            ...(finishing.customSoundId ? { customSoundPath: resolveSound(this.store, finishing.customSoundId) } : {}),
+            outputPath,
+            segments,
+            language,
+            signal: ctx.signal,
+            ffmpeg: this.workspace.getFfmpegBin(),
+            whisper: this.workspace.getWhisperBin(),
             model: resolveWhisperModelPath(this.workspace.getDataDirectory(), this.store.getSettings().whisperModel)
           });
         } catch (error) {
@@ -4092,12 +4242,12 @@ export class AiEngine {
         segmentIds,
         status: "ready",
         error: null
-      },segments);
+      }, segments);
 
       const renderedMediaId = randomUUID();
       const probe = await this.workspace.probeMedia(outputPath);
       const thumbPath = await this.workspace.extractThumbnail(projectId, outputPath, renderedMediaId);
-      const sourceParentMediaId = firstSeg.parentMediaId ?? firstMedia.id;
+      const sourceParentMediaId = renderOptions?.sourceMediaId ?? firstSeg.parentMediaId ?? firstMedia.id;
       const renderedRole = aspectRatio === "9:16" ? "short" : "produced";
       const safeOriginalName = label.toLowerCase().endsWith(".mp4") ? label : `${label}.mp4`;
       const renderedMedia = this.store.addMedia({
@@ -4116,19 +4266,32 @@ export class AiEngine {
         thumbPath,
         role: renderedRole,
         parentMediaId: sourceParentMediaId,
-        blueprintId: null
+        blueprintId: renderOptions?.blueprintId ?? null
       });
+
+      if (shortId) {
+        this.store.updateShortDraft(projectId, shortId, {
+          status: "ready",
+          exportId: savedExport.id,
+          mediaId: renderedMedia.id,
+          error: null
+        });
+      }
 
       ctx.complete({
         stage: language === "tr" ? "Render tamamlandı" : "Render completed",
         message: label,
-        resultJson: JSON.stringify({ exportId: savedExport.id, bytes: savedExport.bytes, renderedMediaId: renderedMedia.id })
+        resultJson: JSON.stringify({ exportId: savedExport.id, bytes: savedExport.bytes, renderedMediaId: renderedMedia.id, ...(shortId ? { shortId } : {}) })
       });
     } catch (err) {
       if (this.closed || ctx.isCancelled()) return;
+      const errMsg = err instanceof Error ? err.message : "render_failed";
+      if (shortId) {
+        this.store.updateShortDraft(projectId, shortId, { status: "failed", error: errMsg });
+      }
       ctx.fail({
         stage: language === "tr" ? "Render hatası" : "Render error",
-        error: err instanceof Error ? err.message : "render_failed"
+        error: errMsg
       });
     } finally {
       await unlink(listFile).catch(() => undefined);
@@ -4399,4 +4562,815 @@ export class AiEngine {
       warnings
     };
   }
+
+  startMultiShortsGeneration(projectId: string, input: GenerateShortsInput): V2Job {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const sourceMedia = input.sourceMediaId
+      ? project.media.find(m => m.id === input.sourceMediaId)
+      : (project.media.find(m => m.role === "produced")
+          ?? project.media.find(m => m.role === "raw")
+          ?? project.media[0]);
+    if (!sourceMedia) {
+      throw new WorkspaceError(input.sourceMediaId ? 404 : 400, input.sourceMediaId ? "media_not_found" : "no_media");
+    }
+
+    const blueprint = input.blueprintId
+      ? this.store.getBlueprint(input.blueprintId)
+      : (input.blueprintId === null ? null : this.resolveRenderBlueprint(project, null, "9:16"));
+    const bpFinishing = parseFinishing(blueprint?.rulesText ?? "");
+    const targetCount = Math.round(clampNum(input.count ?? bpFinishing.shortsCount ?? 5, 1, 15, 5));
+    const language = this.store.getSettings().language;
+
+    return this.queue.enqueue(
+      {
+        projectId,
+        projectTitle: project.title,
+        channelId: project.channelId,
+        kind: "ai_generate",
+        resourceClass: "light",
+        conflictKey: `project:${projectId}:shorts-gen`,
+        progress: 10,
+        stage: language === "tr" ? "Shorts adayları aranıyor" : "Finding Shorts candidates",
+        payloadJson: JSON.stringify({ sourceMediaId: sourceMedia.id, count: targetCount, blueprintId: blueprint?.id ?? null })
+      },
+      async (ctx) => {
+        try {
+          const settings = this.store.getSettings();
+          let analysis: MediaAnalysisResult | null = null;
+          try {
+            const projectDir = this.workspace.getProjectDirs(projectId).root;
+            analysis = await loadCachedAnalysis(
+              projectDir,
+              { id: sourceMedia.id, filePath: sourceMedia.filePath },
+              settings.audioProfile,
+              language,
+              settings.whisperModel
+            );
+            if (!analysis && !ctx.isCancelled()) {
+              ctx.update({ progress: 30, stage: language === "tr" ? "Medya analiz ediliyor" : "Analyzing media" });
+              analysis = await analyzeMedia({
+                projectDir,
+                media: {
+                  id: sourceMedia.id,
+                  filePath: sourceMedia.filePath,
+                  durationSec: sourceMedia.durationSec,
+                  hasAudio: sourceMedia.hasAudio
+                },
+                audioProfile: settings.audioProfile,
+                language,
+                whisperModel: settings.whisperModel,
+                ffmpegBin: this.workspace.getFfmpegBin(),
+                ffprobeBin: this.workspace.getFfprobeBin(),
+                whisperBin: this.workspace.getWhisperBin(),
+                dataDirectory: this.workspace.getDataDirectory(),
+                signal: ctx.signal
+              });
+            }
+          } catch {
+            analysis = null;
+          }
+          if (this.closed || ctx.isCancelled()) return;
+
+          const mediaDur = Math.max(1, sourceMedia.durationSec || 60);
+          const targetShortDur = Math.round(clampNum(blueprint?.targetDurationSec ?? 32, 8, 58, 32));
+          const poolSize = Math.max(targetCount * 3, 24);
+          const rawPool = selectShortCandidateWindows(
+            analysis?.moments ?? [],
+            mediaDur,
+            poolSize,
+            targetShortDur,
+            language,
+            project.title
+          );
+          const noteLower = (input.goalNote ?? "").trim().toLowerCase();
+          const noteTokens = noteLower
+            .split(/[^a-z0-9ğüşöçıİ]+/i)
+            .filter(tok => tok.length >= 3);
+          const fullPool = noteLower
+            ? [...rawPool]
+                .map(c => {
+                  let boost = 0;
+                  if (/(komik|mizah|kahkaha|gül|espri|eğlen|funny|comedy|laugh)/.test(noteLower) && c.kind === "comedy") boost += 18;
+                  if (/(panik|tepki|çığlık|şaşkın|öfke|rage|panic|react)/.test(noteLower) && c.kind === "reaction") boost += 16;
+                  if (/(aksiyon|kurtar|clutch|kavga|savaş|action|save)/.test(noteLower) && c.kind === "action") boost += 16;
+                  if (/(hikaye|hikâye|diyalog|atışma|sohbet|banter|story)/.test(noteLower) && (c.kind === "story" || c.kind === "comedy")) boost += 14;
+                  const hay = `${c.title} ${c.hookText} ${c.reason}`.toLowerCase();
+                  for (const tok of noteTokens) {
+                    if (hay.includes(tok)) boost += 6;
+                  }
+                  return { ...c, score: Math.min(100, c.score + boost) };
+                })
+                .sort((a, b) => b.score - a.score)
+            : rawPool;
+          const candidates = fullPool.slice(0, Math.min(fullPool.length, targetCount));
+
+          let chosen: ShortCandidateDraft[] = candidates;
+          const cliDisabled = process.env.ATRIS_V2_DISABLE_CLI === "1";
+          const effectiveCli = !cliDisabled && settings.aiProvider !== "local"
+            ? resolveEffectiveCliProvider(settings.aiProvider, await detectLocalAiClis())
+            : null;
+
+          if (effectiveCli && !this.closed && !ctx.isCancelled()) {
+            ctx.update({ progress: 65, stage: language === "tr" ? "AI Shorts taslakları seçiliyor" : "Selecting AI Shorts drafts" });
+            const prompt = [
+              `You are a viral YouTube Shorts producer. Return ONLY a JSON array of exactly ${targetCount} distinct Shorts objects:`,
+              `[{ "title": string, "hookText": string, "reason": string, "startSec": number, "endSec": number, "kind": "comedy"|"reaction"|"action"|"story", "zoomAtSec": number|null, "framingMode"?: "smart_follow"|"blur_bg"|"center_crop"|"full_fit"|"split_zoom", "zoomStyle"?: "off"|"punch"|"dramatic"|"smooth_hold"|"crash" }]`,
+              `Language: ${language === "tr" ? "Turkish" : "English"}.`,
+              `Source duration: ${mediaDur.toFixed(1)}s. Every timestamp MUST satisfy 0 <= startSec < endSec <= ${mediaDur.toFixed(1)}.`,
+              input.goalNote ? `USER'S EXTRA INSTRUCTIONS (HIGH PRIORITY): ${input.goalNote}` : "",
+              blueprint
+                ? `Blueprint "${blueprint.name}":\nRules: ${blueprint.rulesText}\n${blueprint.audioSfxNotes ? `Audio/SFX Notes: ${blueprint.audioSfxNotes}` : ""}`
+                : "",
+              `Candidate windows:\n${fullPool.map((c, i) => `${i + 1}. [${c.startSec.toFixed(1)}-${c.endSec.toFixed(1)}s] (${c.kind}, score=${c.score.toFixed(2)}) ${c.title}`).join("\n")}`
+            ].filter(Boolean).join("\n\n");
+
+            const cliRes = await invokeAiCli({
+              provider: effectiveCli,
+              model: settings.aiModel,
+              prompt,
+              cwd: settings.workspaceRoot,
+              timeoutMs: 90_000,
+              signal: ctx.signal
+            }).catch(() => null);
+
+            if (cliRes?.ok && cliRes.text) {
+              const parsed = parseShortsArrayFromCli(cliRes.text, mediaDur, targetCount);
+              if (parsed.length > 0) {
+                const merged: ShortCandidateDraft[] = [...parsed];
+                for (const fb of candidates) {
+                  if (merged.length >= targetCount) break;
+                  const overlaps = merged.some(m => Math.abs(m.startSec - fb.startSec) < 3);
+                  if (!overlaps) merged.push(fb);
+                }
+                chosen = merged.slice(0, targetCount);
+              }
+            }
+          }
+
+          if (this.closed || ctx.isCancelled()) return;
+
+          if (input.replaceExisting) {
+            this.store.clearShortDrafts(projectId);
+          }
+
+          const framingMode: VerticalFramingMode = input.framingMode ?? bpFinishing.framingMode ?? "smart_follow";
+          const zoomStyle: ZoomStyle = input.zoomStyle ?? bpFinishing.zoomStyle ?? "punch";
+          const zoomStrength = clampNum(
+            input.zoomStrength ?? bpFinishing.zoomStrength ?? defaultZoomStrengthForStyle(zoomStyle),
+            1.1,
+            1.65,
+            1.3
+          );
+          const zoomHoldSec = defaultZoomHoldForStyle(zoomStyle);
+          const captions: CaptionsMode = input.captions ?? mapFinishingToCaptions(bpFinishing.captions);
+          const animatedCaptions = input.animatedCaptions ?? bpFinishing.animatedCaptions ?? false;
+          const sfx: SfxLevel = input.sfx ?? bpFinishing.sfx ?? "off";
+          const customSoundId = input.customSoundId !== undefined ? input.customSoundId : (bpFinishing.customSoundId ?? null);
+          const overlayId = input.overlayId !== undefined ? input.overlayId : (bpFinishing.overlayId ?? null);
+          const autoReplay = input.autoReplay ?? /^\[Auto Replay\]\s+On\s*$/im.test(blueprint?.rulesText ?? "");
+
+          const createdIds: string[] = [];
+          for (const item of chosen) {
+            const safeStart = Math.max(0, Math.min(mediaDur - 0.5, round2(item.startSec)));
+            const safeEnd = Math.max(safeStart + 0.5, Math.min(mediaDur, round2(item.endSec)));
+            const itemZoomAt = zoomStyle === "off"
+              ? null
+              : (item.zoomAtSec != null && item.zoomAtSec >= safeStart + 0.1 && item.zoomAtSec <= safeEnd - 0.1
+                  ? round2(item.zoomAtSec)
+                  : round2(safeStart + (safeEnd - safeStart) * 0.4));
+            const draft = this.store.createShortDraft({
+              projectId,
+              sourceMediaId: sourceMedia.id,
+              blueprintId: blueprint?.id ?? null,
+              title: item.title.slice(0, 120),
+              hookText: item.hookText.slice(0, 240),
+              reason: item.reason.slice(0, 500),
+              kind: item.kind,
+              score: item.score,
+              startSec: safeStart,
+              endSec: safeEnd,
+              framingMode: item.framingMode ?? framingMode,
+              zoomStyle: item.zoomStyle ?? zoomStyle,
+              zoomStrength,
+              zoomHoldSec,
+              zoomAtSec: itemZoomAt,
+              zoomFocusX: 0.5,
+              zoomFocusY: 0.5,
+              captions,
+              animatedCaptions,
+              sfx,
+              customSoundId: customSoundId ?? null,
+              overlayId: overlayId ?? null,
+              autoReplay,
+              status: "draft",
+              exportId: null,
+              mediaId: null,
+              error: null
+            });
+            createdIds.push(draft.id);
+          }
+
+          ctx.complete({
+            stage: language === "tr" ? `${createdIds.length} Short taslağı hazır` : `${createdIds.length} Short drafts ready`,
+            resultJson: JSON.stringify({ generatedShortsCount: createdIds.length, shortIds: createdIds })
+          });
+        } catch (err) {
+          if (this.closed || ctx.isCancelled()) return;
+          ctx.fail({
+            stage: language === "tr" ? "Shorts üretim hatası" : "Shorts generation failed",
+            error: err instanceof Error ? err.message : "shorts_generation_failed"
+          });
+        }
+      }
+    );
+  }
+
+  startBatchRenderShorts(projectId: string, shortIds: string[]): V2Job[] {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const uniqueIds = [...new Set(shortIds)];
+    const drafts = uniqueIds
+      .map(id => this.store.getShortDraft(projectId, id))
+      .filter((s): s is V2ShortDraft => Boolean(s));
+    if (drafts.length === 0) throw new WorkspaceError(404, "short_not_found");
+
+    const language = this.store.getSettings().language;
+    const jobs: V2Job[] = [];
+
+    for (const short of drafts) {
+      this.store.updateShortDraft(projectId, short.id, { status: "rendering", error: null });
+      const label = `${short.title} (9:16 Short)`.slice(0, 120);
+      const baseSeg: V2Segment = {
+        id: `short-seg-${short.id}`,
+        projectId,
+        mediaId: short.sourceMediaId,
+        label: short.title,
+        startSec: short.startSec,
+        endSec: short.endSec,
+        orderIndex: 0,
+        hookScore: short.score,
+        included: true,
+        aspectRatio: "9:16",
+        zoomAtSec: short.zoomStyle === "off" ? null : short.zoomAtSec,
+        assetPath: null,
+        transition: null,
+        parentMediaId: short.sourceMediaId
+      };
+      const segmentsOverride: V2Segment[] = [baseSeg];
+      if (short.autoReplay && short.endSec - short.startSec >= 8) {
+        const peak = short.zoomAtSec ?? (short.startSec + (short.endSec - short.startSec) * 0.45);
+        const rStart = Math.max(short.startSec, peak - 1.2);
+        const rEnd = Math.min(short.endSec, rStart + 2.1);
+        if (rEnd - rStart >= 0.8) {
+          segmentsOverride.push({
+            ...baseSeg,
+            id: `short-replay-${short.id}`,
+            label: `${language === "tr" ? "↻ Tekrar · " : "↻ Replay · "}${short.title}`.slice(0, 100),
+            startSec: round2(rStart),
+            endSec: round2(rEnd),
+            orderIndex: 1,
+            zoomAtSec: null
+          });
+        }
+      }
+
+      const finishing: FinishingOptions = {
+        captions: mapCaptionsToFinishing(short.captions),
+        animatedCaptions: short.animatedCaptions,
+        sfx: short.sfx,
+        ...(short.customSoundId ? { customSoundId: short.customSoundId } : {}),
+        ...(short.overlayId ? { overlayId: short.overlayId } : {}),
+        framingMode: short.framingMode,
+        zoomStyle: short.zoomStyle,
+        zoomStrength: short.zoomStrength
+      };
+      const renderOptions: RenderJobOptions = {
+        framingMode: short.framingMode,
+        zoomConfig: {
+          style: short.zoomStyle,
+          strength: short.zoomStrength,
+          holdSec: short.zoomHoldSec,
+          focusX: short.zoomFocusX,
+          focusY: short.zoomFocusY
+        },
+        shortId: short.id,
+        sourceMediaId: short.sourceMediaId,
+        blueprintId: short.blueprintId,
+        segmentsOverride
+      };
+      const segmentIds = segmentsOverride.map(s => s.id);
+      const payload = { segmentIds, aspectRatio: "9:16" as AspectRatio, label, language, finishing, renderOptions };
+      const job = this.queue.enqueue(
+        {
+          projectId,
+          projectTitle: project.title,
+          channelId: project.channelId,
+          kind: "render",
+          resourceClass: "heavy",
+          conflictKey: `project:${projectId}:short:${short.id}`,
+          progress: 5,
+          stage: language === "tr" ? `"${short.title}" render ediliyor` : `Rendering "${short.title}"`,
+          payloadJson: JSON.stringify(payload)
+        },
+        (ctx) => this.runRenderJob(ctx, projectId, segmentIds, "9:16", label, language, finishing, renderOptions)
+      );
+      jobs.push(job);
+    }
+
+    return jobs;
+  }
+
+  async reviseShortDraft(projectId: string, shortId: string, instruction: string): Promise<V2ShortDraft> {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    const short = this.store.getShortDraft(projectId, shortId);
+    if (!short) throw new WorkspaceError(404, "short_not_found");
+    const sourceMedia = project.media.find(m => m.id === short.sourceMediaId);
+    const maxDur = Math.max(1, sourceMedia?.durationSec ?? Math.max(short.endSec, 60));
+
+    const patch: Partial<Omit<V2ShortDraft, "id" | "projectId" | "createdAt">> = {
+      ...parseShortRevisionInstruction(short, instruction, maxDur)
+    };
+
+    const settings = this.store.getSettings();
+    const cliDisabled = process.env.ATRIS_V2_DISABLE_CLI === "1";
+    const effectiveCli = !cliDisabled && settings.aiProvider !== "local"
+      ? resolveEffectiveCliProvider(settings.aiProvider, await detectLocalAiClis())
+      : null;
+
+    if (effectiveCli && !this.closed) {
+      const prompt = [
+        `Update this YouTube Short draft according to the user instruction.`,
+        `Return ONLY valid JSON with any subset of: { title?, hookText?, startSec?, endSec?, framingMode?, zoomStyle?, zoomStrength?, zoomHoldSec?, zoomAtSec?, sfx?, captions?, animatedCaptions?, autoReplay? }.`,
+        `Bounds: 0 <= startSec < endSec <= ${maxDur.toFixed(1)}, zoomStrength in [1.10, 1.65], zoomHoldSec in [0.3, 2.5].`,
+        `Current Short JSON: ${JSON.stringify(short)}`,
+        `User instruction: "${instruction}"`
+      ].join("\n\n");
+      const cliRes = await invokeAiCli({
+        provider: effectiveCli,
+        model: settings.aiModel,
+        prompt,
+        cwd: settings.workspaceRoot,
+        timeoutMs: 45_000
+      }).catch(() => null);
+      if (cliRes?.ok && cliRes.text) {
+        const obj = extractJsonObject(cliRes.text);
+        if (obj && typeof obj === "object") {
+          const raw = obj as Record<string, unknown>;
+          if (typeof raw.title === "string" && raw.title.trim()) patch.title = raw.title.trim().slice(0, 120);
+          if (typeof raw.hookText === "string") patch.hookText = raw.hookText.trim().slice(0, 240);
+          if (typeof raw.startSec === "number" && Number.isFinite(raw.startSec)) {
+            patch.startSec = round2(clampNum(raw.startSec, 0, maxDur - 0.5, patch.startSec ?? short.startSec));
+          }
+          if (typeof raw.endSec === "number" && Number.isFinite(raw.endSec)) {
+            patch.endSec = round2(clampNum(raw.endSec, 0.5, maxDur, patch.endSec ?? short.endSec));
+          }
+          if (typeof raw.framingMode === "string" && VALID_FRAMING_MODES.has(raw.framingMode as VerticalFramingMode)) {
+            patch.framingMode = raw.framingMode as VerticalFramingMode;
+          }
+          if (typeof raw.zoomStyle === "string" && VALID_ZOOM_STYLES.has(raw.zoomStyle as ZoomStyle)) {
+            patch.zoomStyle = raw.zoomStyle as ZoomStyle;
+          }
+          if (typeof raw.zoomStrength === "number" && Number.isFinite(raw.zoomStrength)) {
+            patch.zoomStrength = round2(clampNum(raw.zoomStrength, 1.1, 1.65, short.zoomStrength));
+          }
+          if (typeof raw.zoomHoldSec === "number" && Number.isFinite(raw.zoomHoldSec)) {
+            patch.zoomHoldSec = round2(clampNum(raw.zoomHoldSec, 0.3, 2.5, short.zoomHoldSec));
+          }
+          if (raw.zoomAtSec === null) patch.zoomAtSec = null;
+          else if (typeof raw.zoomAtSec === "number" && Number.isFinite(raw.zoomAtSec)) {
+            patch.zoomAtSec = round2(clampNum(raw.zoomAtSec, 0, maxDur, short.zoomAtSec ?? short.startSec));
+          }
+          if (typeof raw.sfx === "string" && VALID_SFX_LEVELS.has(raw.sfx as SfxLevel)) {
+            patch.sfx = raw.sfx as SfxLevel;
+          }
+          if (typeof raw.captions === "string" && VALID_CAPTIONS_MODES.has(raw.captions as CaptionsMode)) {
+            patch.captions = raw.captions as CaptionsMode;
+          }
+          if (typeof raw.animatedCaptions === "boolean") patch.animatedCaptions = raw.animatedCaptions;
+          if (typeof raw.autoReplay === "boolean") patch.autoReplay = raw.autoReplay;
+        }
+      }
+    }
+
+    const nextStart = patch.startSec ?? short.startSec;
+    const nextEnd = patch.endSec ?? short.endSec;
+    if (nextEnd <= nextStart) {
+      patch.startSec = Math.max(0, Math.min(maxDur - 0.5, short.startSec));
+      patch.endSec = Math.min(maxDur, Math.max(patch.startSec + 0.5, short.endSec));
+    }
+
+    const updated = this.store.updateShortDraft(projectId, shortId, {
+      ...patch,
+      status: "draft",
+      error: null
+    });
+    if (!updated) throw new WorkspaceError(404, "short_not_found");
+    return updated;
+  }
+
+  async tuneBlueprintWithAi(blueprintId: string, instruction: string): Promise<V2Blueprint> {
+    const bp = this.store.getBlueprint(blueprintId);
+    if (!bp) throw new WorkspaceError(404, "blueprint_not_found");
+
+    const tuned = parseBlueprintTuneInstruction(bp, instruction);
+    let nextName = bp.name;
+    let nextTargetDurationSec = tuned.targetDurationSec;
+    let nextStructure = bp.structure;
+    let nextRulesText = tuned.rulesText;
+    let nextAudioSfxNotes = tuned.audioSfxNotes;
+
+    const settings = this.store.getSettings();
+    const cliDisabled = process.env.ATRIS_V2_DISABLE_CLI === "1";
+    const effectiveCli = !cliDisabled && settings.aiProvider !== "local"
+      ? resolveEffectiveCliProvider(settings.aiProvider, await detectLocalAiClis())
+      : null;
+
+    if (effectiveCli && !this.closed) {
+      const prompt = [
+        `Tune this YouTube editing Blueprint according to the user instruction.`,
+        `Preserve bracket directive lines like [Framing], [Zoom Style], [Zoom Strength], [SFX], [Captions], [Animated Captions], [Shorts Count], [Auto Replay] when relevant.`,
+        `Return ONLY valid JSON with any subset of: { name?, targetDurationSec?, structure?, rulesText?, audioSfxNotes? }.`,
+        `Current Blueprint: ${JSON.stringify({ name: bp.name, kind: bp.kind, targetDurationSec: nextTargetDurationSec, rulesText: nextRulesText, audioSfxNotes: nextAudioSfxNotes, structure: bp.structure })}`,
+        `User instruction: "${instruction}"`
+      ].join("\n\n");
+      const cliRes = await invokeAiCli({
+        provider: effectiveCli,
+        model: settings.aiModel,
+        prompt,
+        cwd: settings.workspaceRoot,
+        timeoutMs: 45_000
+      }).catch(() => null);
+      if (cliRes?.ok && cliRes.text) {
+        const obj = extractJsonObject(cliRes.text);
+        if (obj && typeof obj === "object") {
+          const raw = obj as Record<string, unknown>;
+          if (typeof raw.name === "string" && raw.name.trim()) nextName = raw.name.trim().slice(0, 160);
+          if (typeof raw.targetDurationSec === "number" && Number.isFinite(raw.targetDurationSec)) {
+            nextTargetDurationSec = clampNum(raw.targetDurationSec, 5, 36000, nextTargetDurationSec);
+          }
+          if (typeof raw.rulesText === "string") nextRulesText = raw.rulesText.slice(0, 4000);
+          if (typeof raw.audioSfxNotes === "string") nextAudioSfxNotes = raw.audioSfxNotes.slice(0, 2000);
+          if (Array.isArray(raw.structure) && raw.structure.length > 0) {
+            const normalized = normalizeBlueprintFromCli(raw, bp.kind, bp.name, nextTargetDurationSec, settings.language);
+            if (normalized && normalized.structure.length > 0) nextStructure = normalized.structure;
+          }
+        }
+      }
+    }
+
+    const updated = this.store.updateBlueprint(blueprintId, {
+      name: nextName,
+      targetDurationSec: nextTargetDurationSec,
+      structure: nextStructure,
+      rulesText: nextRulesText,
+      audioSfxNotes: nextAudioSfxNotes
+    });
+    if (!updated) throw new WorkspaceError(404, "blueprint_not_found");
+    return updated;
+  }
+}
+
+export interface GenerateShortsInput {
+  count?: number | undefined;
+  sourceMediaId?: string | undefined;
+  blueprintId?: string | null | undefined;
+  framingMode?: VerticalFramingMode | undefined;
+  zoomStyle?: ZoomStyle | undefined;
+  zoomStrength?: number | undefined;
+  sfx?: SfxLevel | undefined;
+  captions?: CaptionsMode | undefined;
+  animatedCaptions?: boolean | undefined;
+  customSoundId?: string | null | undefined;
+  overlayId?: string | null | undefined;
+  autoReplay?: boolean | undefined;
+  goalNote?: string | undefined;
+  replaceExisting?: boolean | undefined;
+}
+
+interface RenderJobOptions {
+  framingMode?: VerticalFramingMode | undefined;
+  zoomConfig?: ZoomEffectConfig | undefined;
+  shortId?: string | null | undefined;
+  sourceMediaId?: string | null | undefined;
+  blueprintId?: string | null | undefined;
+  segmentsOverride?: V2Segment[] | undefined;
+}
+
+interface ShortCandidateDraft {
+  title: string;
+  hookText: string;
+  reason: string;
+  kind: string;
+  score: number;
+  startSec: number;
+  endSec: number;
+  zoomAtSec: number | null;
+  framingMode?: VerticalFramingMode | undefined;
+  zoomStyle?: ZoomStyle | undefined;
+}
+
+const VALID_FRAMING_MODES = new Set<VerticalFramingMode>(["smart_follow", "blur_bg", "center_crop", "full_fit", "split_zoom"]);
+const VALID_ZOOM_STYLES = new Set<ZoomStyle>(["off", "punch", "dramatic", "smooth_hold", "crash"]);
+const VALID_SFX_LEVELS = new Set<SfxLevel>(["off", "subtle", "punchy"]);
+const VALID_CAPTIONS_MODES = new Set<CaptionsMode>(["off", "important", "always"]);
+
+function clampNum(value: number, min: number, max: number, fallback: number): number {
+  return Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+function mapCaptionsToFinishing(captions?: CaptionsMode): FinishingOptions["captions"] {
+  if (captions === "always") return "all";
+  if (captions === "important") return "important";
+  return "off";
+}
+
+function mapFinishingToCaptions(captions?: FinishingOptions["captions"]): CaptionsMode {
+  if (captions === "all") return "always";
+  if (captions === "important") return "important";
+  return "off";
+}
+
+function defaultZoomStrengthForStyle(style: ZoomStyle): number {
+  switch (style) {
+    case "crash": return 1.45;
+    case "dramatic": return 1.38;
+    case "smooth_hold": return 1.22;
+    case "punch":
+    default: return 1.30;
+  }
+}
+
+function defaultZoomHoldForStyle(style: ZoomStyle): number {
+  switch (style) {
+    case "crash": return 0.85;
+    case "dramatic": return 1.50;
+    case "smooth_hold": return 1.40;
+    case "punch":
+    default: return 1.00;
+  }
+}
+
+function scopeFramingLabels(graph: string, outLabel: string): string {
+  return graph
+    .replace(/\[bg\]/g, `[${outLabel}_bg]`)
+    .replace(/\[fg\]/g, `[${outLabel}_fg]`)
+    .replace(/\[bgf\]/g, `[${outLabel}_bgf]`)
+    .replace(/\[fgf\]/g, `[${outLabel}_fgf]`)
+    .replace(/\[top\]/g, `[${outLabel}_top]`)
+    .replace(/\[bot\]/g, `[${outLabel}_bot]`)
+    .replace(/\[topf\]/g, `[${outLabel}_topf]`)
+    .replace(/\[botf\]/g, `[${outLabel}_botf]`);
+}
+
+function selectShortCandidateWindows(
+  moments: MediaMomentCandidate[],
+  durationSec: number,
+  count: number,
+  targetDurationSec: number,
+  language: Language,
+  baseTitle: string
+): ShortCandidateDraft[] {
+  const safeDur = Math.max(1, durationSec);
+  const results: ShortCandidateDraft[] = [];
+  const preferredDur = safeDur >= 20 ? Math.min(58, Math.max(15, targetDurationSec)) : Math.max(1, Math.min(45, safeDur));
+  const minSpacing = safeDur >= 40 ? 12 : Math.max(0.5, safeDur / Math.max(2, count * 1.5));
+
+  const ranked = [...moments]
+    .filter(m => !m.lowMotion)
+    .sort((a, b) => {
+      const bonusA = a.kind === "comedy" || a.kind === "reaction" || a.kind === "action" ? 0.12 : 0;
+      const bonusB = b.kind === "comedy" || b.kind === "reaction" || b.kind === "action" ? 0.12 : 0;
+      return (b.score + bonusB) - (a.score + bonusA);
+    });
+
+  for (const m of ranked) {
+    if (results.length >= count) break;
+    const peak = clampNum(m.peakSec, 0, safeDur, 0);
+    if (results.some(r => Math.abs((r.startSec + r.endSec) / 2 - peak) < minSpacing)) continue;
+    let startSec = Math.max(0, peak - preferredDur * 0.42);
+    let endSec = startSec + preferredDur;
+    if (endSec > safeDur) {
+      endSec = safeDur;
+      startSec = Math.max(0, endSec - preferredDur);
+    }
+    if (endSec - startSec < 0.8) continue;
+    const idx = results.length + 1;
+    results.push({
+      title: (language === "tr" ? `${baseTitle} · An #${idx}` : `${baseTitle} · Moment #${idx}`).slice(0, 120),
+      hookText: (m.transcript || (language === "tr" ? "Bu ana dikkat!" : "Watch this moment!")).slice(0, 240),
+      reason: ((m.reasons && m.reasons[0]) || (language === "tr" ? `Yüksek ${m.kind} skoru` : `High ${m.kind} score`)).slice(0, 500),
+      kind: m.kind,
+      score: Math.round(clampNum(m.score > 1 ? m.score / 100 : m.score, 0, 1, 0.7) * 100) / 100,
+      startSec: round2(startSec),
+      endSec: round2(endSec),
+      zoomAtSec: round2(clampNum(peak, startSec + 0.15, endSec - 0.15, startSec + (endSec - startSec) * 0.4))
+    });
+  }
+
+  if (results.length < count) {
+    const remaining = count - results.length;
+    const maxWindows = Math.max(1, Math.min(count, Math.floor(safeDur / 2) || 1));
+    const desiredTotal = Math.max(results.length + 1, Math.min(count, maxWindows));
+    const winDur = Math.max(1, Math.min(45, safeDur / Math.max(1, desiredTotal)));
+    for (let i = 0; i < desiredTotal && results.length < count; i++) {
+      const startSec = round2(Math.min(safeDur - Math.min(winDur, safeDur), i * (safeDur / desiredTotal)));
+      const endSec = round2(Math.min(safeDur, Math.max(startSec + Math.min(1, safeDur), startSec + winDur)));
+      if (results.some(r => Math.abs(r.startSec - startSec) < Math.max(0.4, winDur * 0.35)) && results.length >= 1) {
+        if (remaining > 0) continue;
+      }
+      const idx = results.length + 1;
+      results.push({
+        title: (language === "tr" ? `${baseTitle} · Short #${idx}` : `${baseTitle} · Short #${idx}`).slice(0, 120),
+        hookText: (language === "tr" ? "Öne çıkan an" : "Highlight moment").slice(0, 240),
+        reason: (language === "tr" ? "Otomatik dengeli kesit" : "Auto-balanced window").slice(0, 500),
+        kind: "action",
+        score: 0.65,
+        startSec,
+        endSec,
+        zoomAtSec: round2(startSec + (endSec - startSec) * 0.45)
+      });
+    }
+  }
+
+  if (results.length === 0) {
+    results.push({
+      title: (language === "tr" ? `${baseTitle} · Short #1` : `${baseTitle} · Short #1`).slice(0, 120),
+      hookText: (language === "tr" ? "Öne çıkan an" : "Highlight moment").slice(0, 240),
+      reason: (language === "tr" ? "Varsayılan kesit" : "Default window").slice(0, 500),
+      kind: "action",
+      score: 0.6,
+      startSec: 0,
+      endSec: round2(Math.min(safeDur, 45)),
+      zoomAtSec: round2(Math.min(safeDur, 45) * 0.4)
+    });
+  }
+
+  return results.slice(0, count);
+}
+
+function parseShortsArrayFromCli(text: string, mediaDur: number, maxCount: number): ShortCandidateDraft[] {
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) return [];
+  let arr: unknown;
+  try {
+    arr = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(arr)) return [];
+  const out: ShortCandidateDraft[] = [];
+  for (const item of arr) {
+    if (out.length >= maxCount) break;
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const startSec = Number(raw.startSec);
+    const endSec = Number(raw.endSec);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0 || endSec <= startSec + 0.5 || startSec >= mediaDur) {
+      continue;
+    }
+    const clampedEnd = Math.min(mediaDur, endSec);
+    const zoomAtRaw = raw.zoomAtSec;
+    const zoomAtSec = typeof zoomAtRaw === "number" && Number.isFinite(zoomAtRaw) && zoomAtRaw >= startSec && zoomAtRaw <= clampedEnd
+      ? round2(zoomAtRaw)
+      : round2(startSec + (clampedEnd - startSec) * 0.4);
+    const framingMode = typeof raw.framingMode === "string" && VALID_FRAMING_MODES.has(raw.framingMode as VerticalFramingMode)
+      ? (raw.framingMode as VerticalFramingMode)
+      : undefined;
+    const zoomStyle = typeof raw.zoomStyle === "string" && VALID_ZOOM_STYLES.has(raw.zoomStyle as ZoomStyle)
+      ? (raw.zoomStyle as ZoomStyle)
+      : undefined;
+    out.push({
+      title: (typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : `Short #${out.length + 1}`).slice(0, 120),
+      hookText: (typeof raw.hookText === "string" ? raw.hookText.trim() : "").slice(0, 240),
+      reason: (typeof raw.reason === "string" ? raw.reason.trim() : "").slice(0, 500),
+      kind: typeof raw.kind === "string" ? raw.kind : "action",
+      score: 0.8,
+      startSec: round2(startSec),
+      endSec: round2(clampedEnd),
+      zoomAtSec,
+      ...(framingMode ? { framingMode } : {}),
+      ...(zoomStyle ? { zoomStyle } : {})
+    });
+  }
+  return out;
+}
+
+function parseShortRevisionInstruction(
+  short: V2ShortDraft,
+  instruction: string,
+  maxDur: number
+): Partial<Omit<V2ShortDraft, "id" | "projectId" | "createdAt">> {
+  const lower = instruction.toLocaleLowerCase("tr-TR");
+  const patch: Partial<Omit<V2ShortDraft, "id" | "projectId" | "createdAt">> = {};
+
+  if (/bulanık|blur|tam oyun/.test(lower)) patch.framingMode = "blur_bg";
+  else if (/takip|follow|karakter/.test(lower)) patch.framingMode = "smart_follow";
+  else if (/bölünmüş|split/.test(lower)) patch.framingMode = "split_zoom";
+  else if (/tam sığdır|letterbox|full fit/.test(lower)) patch.framingMode = "full_fit";
+  else if (/kırp|center/.test(lower)) patch.framingMode = "center_crop";
+
+  if (/zoom\s*kapat|zoomsuz|no\s*zoom/.test(lower)) {
+    patch.zoomStyle = "off";
+  } else if (/crash|komedi\s*zoom|ani\s*zoom/.test(lower)) {
+    patch.zoomStyle = "crash";
+  } else if (/dramatik|yavaş\s*zoom/.test(lower)) {
+    patch.zoomStyle = "dramatic";
+  } else if (/yumuşak|smooth/.test(lower)) {
+    patch.zoomStyle = "smooth_hold";
+  } else if (/sert|punch|güçlü\s*zoom/.test(lower)) {
+    patch.zoomStyle = "punch";
+    patch.zoomStrength = round2(Math.min(1.55, short.zoomStrength + 0.12));
+  }
+  if (/daha\s*az\s*zoom|hafif\s*zoom/.test(lower)) {
+    patch.zoomStrength = 1.18;
+  }
+
+  if (/sfx\s*kapat|sessiz\s*efekt/.test(lower)) patch.sfx = "off";
+  else if (/güçlü\s*sfx|guclu\s*sfx|punchy|ses\s*efekti\s*ekle|sert\s*sfx/.test(lower)) patch.sfx = "punchy";
+  else if (/hafif\s*sfx|subtle/.test(lower)) patch.sfx = "subtle";
+
+  if (/altyazı\s*kapat|altyazi\s*kapat/.test(lower)) patch.captions = "off";
+  else if (/her\s*zaman\s*altyazı|tüm\s*altyazı|tum\s*altyazi/.test(lower)) patch.captions = "always";
+  if (/karaoke/.test(lower)) patch.animatedCaptions = true;
+
+  if (/tekrar\s*kaldır|tekrar\s*kaldir/.test(lower)) patch.autoReplay = false;
+  else if (/tekrar\s*ekle|replay/.test(lower)) patch.autoReplay = true;
+
+  let nextStart = short.startSec;
+  let nextEnd = short.endSec;
+  const earlierMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:erken|önce)\s*başla/.exec(lower);
+  if (earlierMatch) nextStart = Math.max(0, nextStart - Number(earlierMatch[1]));
+  const extendMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:uzat|sonra\s*bitir)/.exec(lower);
+  if (extendMatch) nextEnd = Math.min(maxDur, nextEnd + Number(extendMatch[1]));
+  const shortenMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:kısalt|kisalt)/.exec(lower);
+  if (shortenMatch) nextEnd = Math.max(nextStart + 0.5, nextEnd - Number(shortenMatch[1]));
+
+  if (nextStart !== short.startSec) patch.startSec = round2(nextStart);
+  if (nextEnd !== short.endSec) patch.endSec = round2(nextEnd);
+  return patch;
+}
+
+function upsertBracketRule(rulesText: string, tag: string, value: string): string {
+  const re = new RegExp(`^\\[${tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\]\\s*.*$`, "im");
+  const line = `[${tag}] ${value}`;
+  if (re.test(rulesText)) {
+    return rulesText.replace(re, line);
+  }
+  return rulesText.trim() ? `${rulesText.trim()}\n${line}` : line;
+}
+
+function parseBlueprintTuneInstruction(
+  bp: V2Blueprint,
+  instruction: string
+): { rulesText: string; audioSfxNotes: string; targetDurationSec: number } {
+  const lower = instruction.toLocaleLowerCase("tr-TR");
+  let rulesText = bp.rulesText ?? "";
+  let audioSfxNotes = bp.audioSfxNotes ?? "";
+  let targetDurationSec = bp.targetDurationSec;
+
+  if (/bulanık|blur|tam oyun/.test(lower)) rulesText = upsertBracketRule(rulesText, "Framing", "blur_bg");
+  else if (/takip|follow|karakter/.test(lower)) rulesText = upsertBracketRule(rulesText, "Framing", "smart_follow");
+  else if (/bölünmüş|split/.test(lower)) rulesText = upsertBracketRule(rulesText, "Framing", "split_zoom");
+  else if (/tam sığdır|letterbox|full fit/.test(lower)) rulesText = upsertBracketRule(rulesText, "Framing", "full_fit");
+  else if (/kırp|center/.test(lower)) rulesText = upsertBracketRule(rulesText, "Framing", "center_crop");
+
+  if (/zoom\s*kapat|zoomsuz|no\s*zoom/.test(lower)) rulesText = upsertBracketRule(rulesText, "Zoom Style", "off");
+  else if (/crash|komedi\s*zoom|ani\s*zoom/.test(lower)) rulesText = upsertBracketRule(rulesText, "Zoom Style", "crash");
+  else if (/dramatik|yavaş\s*zoom/.test(lower)) rulesText = upsertBracketRule(rulesText, "Zoom Style", "dramatic");
+  else if (/yumuşak|smooth/.test(lower)) rulesText = upsertBracketRule(rulesText, "Zoom Style", "smooth_hold");
+  else if (/sert|punch|güçlü\s*zoom/.test(lower)) rulesText = upsertBracketRule(rulesText, "Zoom Style", "punch");
+
+  if (/sfx\s*kapat|sessiz\s*efekt/.test(lower)) rulesText = upsertBracketRule(rulesText, "SFX", "off");
+  else if (/güçlü\s*sfx|guclu\s*sfx|punchy|ses\s*efekti\s*ekle|sert\s*sfx/.test(lower)) {
+    rulesText = upsertBracketRule(rulesText, "SFX", "punchy");
+    if (!/punchy|güçlü/i.test(audioSfxNotes)) {
+      audioSfxNotes = audioSfxNotes.trim() ? `${audioSfxNotes.trim()}\nPunchy SFX hits on hooks and zoom peaks.` : "Punchy SFX hits on hooks and zoom peaks.";
+    }
+  } else if (/hafif\s*sfx|subtle/.test(lower)) {
+    rulesText = upsertBracketRule(rulesText, "SFX", "subtle");
+  }
+
+  if (/altyazı\s*kapat|altyazi\s*kapat/.test(lower)) rulesText = upsertBracketRule(rulesText, "Captions", "off");
+  else if (/her\s*zaman\s*altyazı|tüm\s*altyazı|tum\s*altyazi/.test(lower)) rulesText = upsertBracketRule(rulesText, "Captions", "all");
+  if (/karaoke/.test(lower)) rulesText = upsertBracketRule(rulesText, "Animated Captions", "on");
+
+  if (/tekrar\s*kaldır|tekrar\s*kaldir/.test(lower)) rulesText = upsertBracketRule(rulesText, "Auto Replay", "Off");
+  else if (/tekrar\s*ekle|replay/.test(lower)) rulesText = upsertBracketRule(rulesText, "Auto Replay", "On");
+
+  const shortsCountMatch = /(\d{1,2})\s*(?:tane\s*)?(?:short|shorts|klip)/.exec(lower);
+  if (shortsCountMatch) {
+    const count = Math.min(20, Math.max(1, Number(shortsCountMatch[1])));
+    rulesText = upsertBracketRule(rulesText, "Shorts Count", String(count));
+  }
+  const durMatch = /(\d{1,4})\s*(?:sn|saniye|s)\b/.exec(lower);
+  if (durMatch) {
+    targetDurationSec = clampNum(Number(durMatch[1]), 5, 36000, targetDurationSec);
+  }
+
+  return { rulesText, audioSfxNotes, targetDurationSec };
 }

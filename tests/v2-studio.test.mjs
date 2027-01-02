@@ -3069,4 +3069,208 @@ describe("AtrisShare v2 backend API", () => {
       store.close();
     }
   });
+
+  it("Shorts Studio 2.0: multi-generate, patch, AI revise, batch render 9:16 MP4s, delete lifecycle, and Blueprint AI tune", {
+    skip: spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status !== 0
+  }, async () => {
+    const { dir, origin, token } = await boot();
+
+    // Create channel & blueprint for AI tune
+    const chRes = await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "ShortsLab",
+      handle: "@shortslab"
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const bpRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${channel.id}/blueprints`, {
+      name: "Viral Shorts Base",
+      kind: "short",
+      targetDurationSec: 30,
+      splitMode: "single",
+      structure: [{ id: "b1", type: "chapter", label: "Main Highlight", durationSec: 30, notes: "Fast cut" }],
+      rulesText: "[Framing] smart_follow\n[Zoom Style] punch\n[SFX] subtle",
+      audioSfxNotes: "Light whoosh on opener.",
+      isDefault: true
+    });
+    assert.equal(bpRes.status, 201);
+    const bp = await bpRes.json();
+
+    // 5) POST /api/v2/blueprints/:id/ai-tune
+    const tuneRes = await request(origin, token, "POST", `/api/v2/blueprints/${bp.id}/ai-tune`, {
+      instruction: "bulanık arka plan yap, crash zoom kullan, güçlü sfx ekle, 6 short üret, 45 saniye"
+    });
+    assert.equal(tuneRes.status, 200);
+    const tunedBp = await tuneRes.json();
+    assert.match(tunedBp.rulesText, /\[Framing\]\s+blur_bg/i);
+    assert.match(tunedBp.rulesText, /\[Zoom Style\]\s+crash/i);
+    assert.match(tunedBp.rulesText, /\[SFX\]\s+punchy/i);
+    assert.match(tunedBp.rulesText, /\[Shorts Count\]\s+6/i);
+    assert.equal(tunedBp.targetDurationSec, 45);
+    assert.match(tunedBp.audioSfxNotes, /punchy/i);
+
+    // Create synthetic 10s 16:9 video fixture with audio
+    const fixturePath = join(dir, "fixture-long.mp4");
+    const ff = spawnSync("ffmpeg", [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc=duration=10:size=640x360:rate=30",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-ar", "48000", "-ac", "2",
+      fixturePath
+    ], { windowsHide: true });
+    assert.equal(ff.status, 0);
+
+    // Create project & import media
+    const projRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Shorts Studio Test",
+      format: "long",
+      channelId: channel.id
+    });
+    assert.equal(projRes.status, 201);
+    const project = await projRes.json();
+
+    const impRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [fixturePath]
+    });
+    assert.equal(impRes.status, 201);
+    const imported = await impRes.json();
+    const sourceMedia = imported.media[0];
+    assert.ok(sourceMedia);
+
+    // Add an existing long-form segment and ensure shorts/generate does NOT wipe it
+    const segRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      segments: [{
+        mediaId: sourceMedia.id,
+        label: "Long Cut 1",
+        startSec: 0,
+        endSec: 8,
+        orderIndex: 0,
+        hookScore: 0.9,
+        included: true,
+        aspectRatio: "16:9"
+      }]
+    });
+    assert.equal(segRes.status, 200);
+
+    const waitForJob = async (jobId) => {
+      for (let i = 0; i < 120; i++) {
+        const res = await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`);
+        const data = await res.json();
+        const found = data.jobs.find(j => j.id === jobId);
+        if (found && (found.status === "completed" || found.status === "failed" || found.status === "cancelled")) {
+          return found;
+        }
+        await new Promise(r => setTimeout(r, 150));
+      }
+      throw new Error(`Job ${jobId} timed out`);
+    };
+
+    // 1) POST /api/v2/projects/:id/shorts/generate
+    const genRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/generate`, {
+      count: 4,
+      sourceMediaId: sourceMedia.id,
+      blueprintId: tunedBp.id,
+      framingMode: "blur_bg",
+      zoomStyle: "crash",
+      sfx: "punchy"
+    });
+    assert.equal(genRes.status, 202);
+    const genJob = await waitForJob((await genRes.json()).id);
+    assert.equal(genJob.status, "completed", `shorts generate failed: ${genJob.error}`);
+
+    const listRes = await request(origin, token, "GET", `/api/v2/projects/${project.id}/shorts`);
+    assert.equal(listRes.status, 200);
+    const { shorts } = await listRes.json();
+    assert.ok(shorts.length >= 2, `expected >= 2 drafts, got ${shorts.length}`);
+    assert.equal(shorts[0].framingMode, "blur_bg");
+    assert.equal(shorts[0].zoomStyle, "crash");
+    assert.equal(shorts[0].sfx, "punchy");
+
+    // Existing long-form segment MUST remain untouched
+    const projAfterGen = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(projAfterGen.segments.length, 1);
+    assert.equal(projAfterGen.segments[0].label, "Long Cut 1");
+    assert.equal(projAfterGen.shorts.length, shorts.length);
+
+    // 2) PATCH & POST /revise
+    const targetShort = shorts[0];
+    const patchShortRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}/shorts/${targetShort.id}`, {
+      framingMode: "center_crop",
+      zoomStyle: "smooth_hold",
+      zoomStrength: 1.25,
+      zoomFocusX: 0.35,
+      zoomFocusY: 0.45,
+      sfx: "subtle",
+      startSec: 0,
+      endSec: 2.5
+    });
+    assert.equal(patchShortRes.status, 200);
+    const patchedShort = await patchShortRes.json();
+    assert.equal(patchedShort.framingMode, "center_crop");
+    assert.equal(patchedShort.zoomStyle, "smooth_hold");
+    assert.equal(patchedShort.zoomStrength, 1.25);
+    assert.equal(patchedShort.zoomFocusX, 0.35);
+    assert.equal(patchedShort.zoomFocusY, 0.45);
+    assert.equal(patchedShort.sfx, "subtle");
+    assert.equal(patchedShort.endSec, 2.5);
+
+    const reviseRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${targetShort.id}/revise`, {
+      instruction: "bulanık arka plan yap, zoom'u crash yap, güçlü sfx ekle"
+    });
+    assert.equal(reviseRes.status, 200);
+    const revisedShort = await reviseRes.json();
+    assert.equal(revisedShort.framingMode, "blur_bg");
+    assert.equal(revisedShort.zoomStyle, "crash");
+    assert.equal(revisedShort.sfx, "punchy");
+
+    // 3) POST /api/v2/projects/:id/shorts/batch-render for 2 selected Shorts
+    const secondShort = shorts[1];
+    await request(origin, token, "PATCH", `/api/v2/projects/${project.id}/shorts/${secondShort.id}`, {
+      startSec: 2,
+      endSec: 4.5,
+      framingMode: "center_crop",
+      zoomStyle: "punch",
+      sfx: "off"
+    });
+
+    const batchRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/batch-render`, {
+      shortIds: [targetShort.id, secondShort.id]
+    });
+    assert.equal(batchRes.status, 202);
+    const { jobs: renderJobs } = await batchRes.json();
+    assert.equal(renderJobs.length, 2);
+
+    for (const rj of renderJobs) {
+      const done = await waitForJob(rj.id);
+      assert.equal(done.status, "completed", `batch short render failed: ${done.error}`);
+    }
+
+    const projAfterRender = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    const shortExports = projAfterRender.exports.filter(e => e.aspectRatio === "9:16" && e.status === "ready");
+    assert.equal(shortExports.length, 2);
+    const shortMedia = projAfterRender.media.filter(m => m.role === "short");
+    assert.equal(shortMedia.length, 2);
+
+    const readyShort1 = projAfterRender.shorts.find(s => s.id === targetShort.id);
+    const readyShort2 = projAfterRender.shorts.find(s => s.id === secondShort.id);
+    assert.equal(readyShort1.status, "ready");
+    assert.ok(readyShort1.exportId && readyShort1.mediaId);
+    assert.equal(readyShort2.status, "ready");
+    assert.ok(readyShort2.exportId && readyShort2.mediaId);
+
+    const deletedExportPath = projAfterRender.exports.find(e => e.id === readyShort1.exportId).filePath;
+    const { existsSync } = await import("node:fs");
+    assert.equal(existsSync(deletedExportPath), true);
+
+    // 4) DELETE /api/v2/projects/:id/shorts/:shortId removes draft, export, and file on disk
+    const delRes = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/shorts/${targetShort.id}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(existsSync(deletedExportPath), false);
+
+    const projAfterDel = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    assert.equal(projAfterDel.shorts.some(s => s.id === targetShort.id), false);
+    assert.equal(projAfterDel.exports.some(e => e.id === readyShort1.exportId), false);
+    assert.equal(projAfterDel.media.some(m => m.id === readyShort1.mediaId), false);
+  });
 });

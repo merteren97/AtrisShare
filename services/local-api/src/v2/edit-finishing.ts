@@ -4,8 +4,10 @@ import { mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises
 import { cpus } from "node:os";
 import { dirname, extname, isAbsolute, join } from "node:path";
 
+import type { VerticalFramingMode, ZoomStyle } from "./visual-edit.js";
+
 export type FinishingCaptions = "off" | "important" | "all";
-export type FinishingSfx = "off" | "subtle";
+export type FinishingSfx = "off" | "subtle" | "punchy";
 
 export interface FinishingSegment {
   startSec: number;
@@ -30,6 +32,7 @@ export interface FinishEditInput {
   customSoundId?: string;
   customSoundPath?: string;
   customSoundGain?: number;
+  zoomOffsetsSec?: number[];
   segments: FinishingSegment[];
   signal: AbortSignal;
 }
@@ -42,6 +45,10 @@ export interface FinishingOptions {
   sfx: FinishingSfx;
   customSoundId?: string;
   customSoundGain?: number;
+  framingMode?: VerticalFramingMode;
+  zoomStyle?: ZoomStyle;
+  zoomStrength?: number;
+  shortsCount?: number;
 }
 
 export interface TimedWord {
@@ -69,15 +76,20 @@ interface TimelineSpan {
   hookScore: number;
 }
 
-interface CutPoint {
+export interface CutPoint {
   timeSec: number;
   score: number;
+  kind?: "whoosh" | "impact";
 }
 
 const CAPTIONS_RE = /^\s*\[Captions\]\s*(.+)$/i;
 const ANIMATED_CAPTIONS_RE = /^\s*\[Animated Captions\]\s*(.+)$/i;
 const SFX_RE = /^\s*\[SFX\]\s*(.+)$/i;
 const CUSTOM_SFX_RE = /^\s*\[Custom SFX\]\s*(.+)$/i;
+const FRAMING_RE = /^\s*\[Framing\]\s*(.+)$/i;
+const ZOOM_STYLE_RE = /^\s*\[Zoom Style\]\s*(.+)$/i;
+const ZOOM_STRENGTH_RE = /^\s*\[Zoom Strength\]\s*(.+)$/i;
+const SHORTS_COUNT_RE = /^\s*\[Shorts Count\]\s*(.+)$/i;
 const CUSTOM_SOUND_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
 const ALLOWED_AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".ogg", ".m4a", ".aac", ".flac"]);
@@ -91,8 +103,10 @@ const WHISPER_TIMEOUT_MS = 10 * 60 * 1000;
 const RENDER_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_STDERR_CHARS = 16 * 1024;
 const MAX_SRT_CUES = 4000;
-const MAX_SFX_CUTS = 2;
-const MIN_SFX_SPACING_SEC = 2.5;
+const MAX_SFX_CUTS_SUBTLE = 4;
+const MAX_SFX_CUTS_PUNCHY = 7;
+const MIN_SFX_SPACING_SUBTLE_SEC = 2.2;
+const MIN_SFX_SPACING_PUNCHY_SEC = 1.5;
 const IMPORTANT_OVERLAP_TOLERANCE_SEC = 0.15;
 
 export function isValidCustomSoundId(value: string): boolean {
@@ -146,9 +160,20 @@ function matchToggle(body: string): boolean | null {
 }
 
 function matchSfx(body: string): FinishingSfx | null {
-  if (/^\s*off\b/i.test(body)) return "off";
-  if (/^\s*subtle\b/i.test(body)) return "subtle";
+  if (/^\s*off(?=$|[\s,.;:—–-])/i.test(body)) return "off";
+  if (/^\s*(punchy|strong|güçlü|guclu)(?=$|[\s,.;:—–-])/i.test(body)) return "punchy";
+  if (/^\s*(subtle|hafif)(?=$|[\s,.;:—–-])/i.test(body)) return "subtle";
   return null;
+}
+
+function matchFramingMode(body: string): VerticalFramingMode | null {
+  const m = /^\s*(smart_follow|blur_bg|center_crop|full_fit|split_zoom)\b/i.exec(body);
+  return m ? (m[1]!.toLowerCase() as VerticalFramingMode) : null;
+}
+
+function matchZoomStyle(body: string): ZoomStyle | null {
+  const m = /^\s*(off|punch|dramatic|smooth_hold|crash)\b/i.exec(body);
+  return m ? (m[1]!.toLowerCase() as ZoomStyle) : null;
 }
 
 function parseCustomSfxLine(body: string): { id?: string; gain?: number } {
@@ -207,6 +232,34 @@ export function parseFinishing(rulesText: string): FinishingOptions {
         if (parsed.gain !== undefined) {
           result.customSoundGain = parsed.gain;
         }
+      }
+      continue;
+    }
+    const framingMatch = FRAMING_RE.exec(line);
+    if (framingMatch) {
+      const value = matchFramingMode(framingMatch[1] ?? "");
+      if (value) result.framingMode = value;
+      continue;
+    }
+    const zoomStyleMatch = ZOOM_STYLE_RE.exec(line);
+    if (zoomStyleMatch) {
+      const value = matchZoomStyle(zoomStyleMatch[1] ?? "");
+      if (value) result.zoomStyle = value;
+      continue;
+    }
+    const zoomStrengthMatch = ZOOM_STRENGTH_RE.exec(line);
+    if (zoomStrengthMatch) {
+      const raw = Number((zoomStrengthMatch[1] ?? "").trim().match(/^\d+(?:\.\d+)?/)?.[0]);
+      if (Number.isFinite(raw)) {
+        result.zoomStrength = Math.round(Math.min(1.65, Math.max(1.10, raw)) * 100) / 100;
+      }
+      continue;
+    }
+    const shortsCountMatch = SHORTS_COUNT_RE.exec(line);
+    if (shortsCountMatch) {
+      const raw = Number((shortsCountMatch[1] ?? "").trim().match(/^\d+/)?.[0]);
+      if (Number.isFinite(raw) && raw >= 1) {
+        result.shortsCount = Math.min(20, Math.round(raw));
       }
     }
   }
@@ -673,20 +726,70 @@ function filterImportantCues(cues: SrtCue[], importantSpans: TimelineSpan[]): Sr
   );
 }
 
-function selectSfxCuts(spans: TimelineSpan[], totalDuration: number): CutPoint[] {
-  if (spans.length < 2 || totalDuration <= 0.6) return [];
+export interface SelectSfxCutsOptions {
+  sfxLevel?: "subtle" | "punchy";
+  zoomOffsetsSec?: number[];
+  totalDurationSec?: number;
+}
+
+export function selectSfxCuts(
+  spans: TimelineSpan[],
+  totalDurationOrOptions?: number | SelectSfxCutsOptions,
+  extraOptions?: SelectSfxCutsOptions
+): CutPoint[] {
+  const opts: SelectSfxCutsOptions =
+    typeof totalDurationOrOptions === "object" && totalDurationOrOptions !== null
+      ? totalDurationOrOptions
+      : extraOptions ?? {};
+  const totalDuration =
+    typeof totalDurationOrOptions === "number"
+      ? totalDurationOrOptions
+      : opts.totalDurationSec ?? (spans.length > 0 ? spans[spans.length - 1]!.tlEnd : 0);
+
+  if (spans.length === 0 || totalDuration <= 0.6) return [];
+
+  const level = opts.sfxLevel ?? "subtle";
+  const maxCues = level === "punchy" ? MAX_SFX_CUTS_PUNCHY : MAX_SFX_CUTS_SUBTLE;
+  const minSpacing = level === "punchy" ? MIN_SFX_SPACING_PUNCHY_SEC : MIN_SFX_SPACING_SUBTLE_SEC;
 
   const candidates: CutPoint[] = [];
-  for (let i = 1; i < spans.length; i += 1) {
-    const prev = spans[i - 1];
-    const curr = spans[i];
-    if (!prev || !curr) continue;
-    const timeSec = curr.tlStart;
-    if (timeSec < 0.25 || timeSec > totalDuration - 0.35) continue;
+  if (spans.length === 1) {
+    const only = spans[0]!;
+    if (totalDuration >= 4) {
+      candidates.push({
+        timeSec: 0.18,
+        score: Math.max(100, only.hookScore + 10),
+        kind: "whoosh"
+      });
+    }
+    for (const z of opts.zoomOffsetsSec ?? []) {
+      if (!Number.isFinite(z) || z < 0.35 || z > totalDuration - 0.35) continue;
+      candidates.push({
+        timeSec: z,
+        score: Math.max(95, only.hookScore + 5),
+        kind: "impact"
+      });
+    }
+  } else {
+    for (let i = 1; i < spans.length; i += 1) {
+      const prev = spans[i - 1];
+      const curr = spans[i];
+      if (!prev || !curr) continue;
+      const timeSec = curr.tlStart;
+      if (timeSec < 0.25 || timeSec > totalDuration - 0.35) continue;
 
-    const jumpBonus = Math.max(0, curr.hookScore - prev.hookScore) * 0.25;
-    const score = Math.max(prev.hookScore, curr.hookScore) + jumpBonus;
-    candidates.push({ timeSec, score });
+      const jumpBonus = Math.max(0, curr.hookScore - prev.hookScore) * 0.25;
+      const score = Math.max(prev.hookScore, curr.hookScore) + jumpBonus;
+      candidates.push({ timeSec, score, kind: i === 1 ? "whoosh" : "impact" });
+    }
+    for (const z of opts.zoomOffsetsSec ?? []) {
+      if (!Number.isFinite(z) || z < 0.35 || z > totalDuration - 0.35) continue;
+      candidates.push({
+        timeSec: z,
+        score: Math.max(90, ...spans.map((s) => s.hookScore)),
+        kind: "impact"
+      });
+    }
   }
 
   if (candidates.length === 0) return [];
@@ -694,11 +797,11 @@ function selectSfxCuts(spans: TimelineSpan[], totalDuration: number): CutPoint[]
   candidates.sort((a, b) => b.score - a.score || a.timeSec - b.timeSec);
   const picked: CutPoint[] = [];
   for (const cand of candidates) {
-    if (picked.some((existing) => Math.abs(existing.timeSec - cand.timeSec) < MIN_SFX_SPACING_SEC)) {
+    if (picked.some((existing) => Math.abs(existing.timeSec - cand.timeSec) < minSpacing)) {
       continue;
     }
     picked.push(cand);
-    if (picked.length >= MAX_SFX_CUTS) break;
+    if (picked.length >= maxCues) break;
   }
 
   return picked.sort((a, b) => a.timeSec - b.timeSec);
@@ -715,18 +818,20 @@ function escapeFfmpegFilterPath(filePath: string): string {
     .replace(/,/g, "\\,");
 }
 
-function buildSynthesizedSfxSource(kind: "whoosh" | "impact"): string {
+function buildSynthesizedSfxSource(kind: "whoosh" | "impact", level: "subtle" | "punchy" = "subtle"): string {
   if (kind === "whoosh") {
-    return "anoisesrc=color=pink:amplitude=0.45:duration=0.26:sample_rate=48000,highpass=f=240,lowpass=f=1700,afade=t=in:st=0:d=0.09,afade=t=out:st=0.14:d=0.12,volume=0.08";
+    const vol = level === "punchy" ? "0.38" : "0.26";
+    return `anoisesrc=color=white:amplitude=0.7:duration=0.34:sample_rate=48000,highpass=f=350,lowpass=f=2400,afade=t=in:st=0:d=0.14,afade=t=out:st=0.16:d=0.18,volume=${vol}`;
   }
-  return "anoisesrc=color=brown:amplitude=0.55:duration=0.22:sample_rate=48000,highpass=f=45,lowpass=f=180,afade=t=in:st=0:d=0.015,afade=t=out:st=0.04:d=0.18,volume=0.12";
+  const vol = level === "punchy" ? "0.52" : "0.34";
+  return `aevalsrc='0.75*sin(2*PI*(120-80*t/0.35)*t)*exp(-7*t)':d=0.35:s=48000[boom];anoisesrc=color=white:amplitude=0.6:duration=0.08:sample_rate=48000,highpass=f=200,afade=t=out:st=0:d=0.08[hit];[boom][hit]amix=inputs=2:duration=first:normalize=0,volume=${vol}`;
 }
 
 function assertValidOptions(input: FinishEditInput): string | null {
   if (input.captions !== "off" && input.captions !== "important" && input.captions !== "all") {
     throw new Error(`Unsupported captions mode: ${String(input.captions)}`);
   }
-  if (input.sfx !== "off" && input.sfx !== "subtle") {
+  if (input.sfx !== "off" && input.sfx !== "subtle" && input.sfx !== "punchy") {
     throw new Error(`Unsupported SFX mode: ${String(input.sfx)}`);
   }
   if (!input.ffmpeg || !input.ffmpeg.trim()) {
@@ -768,7 +873,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   throwIfAborted(input.signal);
   const validatedCustomSoundPath = assertValidOptions(input);
 
-  const wantsSfx = input.sfx === "subtle" || validatedCustomSoundPath !== null;
+  const wantsSfx = input.sfx === "subtle" || input.sfx === "punchy" || validatedCustomSoundPath !== null;
   if (input.captions === "off" && !wantsSfx && !input.overlayId) {
     return;
   }
@@ -778,9 +883,18 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     throw new Error(`Rendered output file not found: ${input.outputPath}`);
   }
 
+  const sfxLevel: "subtle" | "punchy" = input.sfx === "punchy" ? "punchy" : "subtle";
   const { spans, totalDuration } = buildTimeline(input.segments);
-  const sfxCuts = wantsSfx ? selectSfxCuts(spans, totalDuration) : [];
-  const customSoundGain = clampCustomSoundGain(input.customSoundGain);
+  const sfxCuts = wantsSfx
+    ? selectSfxCuts(spans, {
+        sfxLevel,
+        totalDurationSec: totalDuration,
+        ...(input.zoomOffsetsSec ? { zoomOffsetsSec: input.zoomOffsetsSec } : {})
+      })
+    : [];
+  const rawGain = clampCustomSoundGain(input.customSoundGain);
+  const customSoundGain =
+    input.sfx === "punchy" ? Math.round(Math.min(0.9, rawGain * 1.15) * 100) / 100 : rawGain;
 
   const needsCaptions = input.captions !== "off";
   if (!needsCaptions && !input.overlayId && sfxCuts.length === 0) {
@@ -917,8 +1031,8 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
       if (validatedCustomSoundPath) {
         ffArgs.push("-protocol_whitelist", "file", "-i", validatedCustomSoundPath);
       } else {
-        const kind = i === 0 ? "whoosh" : "impact";
-        ffArgs.push("-f", "lavfi", "-i", buildSynthesizedSfxSource(kind));
+        const kind = sfxCuts[i]?.kind ?? (i === 0 ? "whoosh" : "impact");
+        ffArgs.push("-f", "lavfi", "-i", buildSynthesizedSfxSource(kind, sfxLevel));
       }
     }
 
@@ -974,7 +1088,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
       }
 
       filterParts.push(
-        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,apad,atrim=duration=${totalDuration.toFixed(4)}[aout]`
+        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95,apad,atrim=duration=${totalDuration.toFixed(4)}[aout]`
       );
 
       if (videoEffect) {

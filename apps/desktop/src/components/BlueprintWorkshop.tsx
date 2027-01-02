@@ -12,9 +12,11 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Crop,
   Film,
   FolderOpen,
   GripVertical,
+  Hash,
   Layers,
   Loader2,
   Play,
@@ -28,11 +30,15 @@ import {
   X,
   ZoomIn
 } from "lucide-react";
-import { apiRequest, createBlueprint, pickVideoFilesNative } from "../lib/api.ts";
+import { apiRequest, createBlueprint, pickVideoFilesNative, tuneBlueprintWithAi } from "../lib/api.ts";
 import {
   applyEditPreferences,
+  clampShortsCount,
+  clampZoomStrength,
   defaultEditPreferencesForKind,
   formatGlossaryInput,
+  MAX_ZOOM_STRENGTH,
+  MIN_ZOOM_STRENGTH,
   parseEditPreferences,
   parseGlossaryInput,
   stripEditPreferences,
@@ -42,6 +48,7 @@ import {
   type EditSfx,
   type EditStyle
 } from "../lib/editPreferences.ts";
+import { SfxLibrary } from "./SfxLibrary.tsx";
 import type {
   BlueprintBlock,
   BlueprintBlockType,
@@ -49,7 +56,9 @@ import type {
   BlueprintSplitMode,
   Language,
   ProjectDetail,
-  V2Blueprint
+  V2Blueprint,
+  VerticalFramingMode,
+  ZoomStyle
 } from "../lib/types.ts";
 
 export interface BlueprintWorkshopProps {
@@ -95,6 +104,24 @@ const BLOCK_TYPES: BlueprintBlockType[] = [
   "outro",
   "custom"
 ];
+
+const FRAMING_MODES: VerticalFramingMode[] = [
+  "smart_follow",
+  "blur_bg",
+  "center_crop",
+  "full_fit",
+  "split_zoom"
+];
+
+const ZOOM_STYLES: ZoomStyle[] = [
+  "off",
+  "punch",
+  "dramatic",
+  "smooth_hold",
+  "crash"
+];
+
+const SHORTS_COUNT_PRESETS = [1, 3, 5, 8, 10];
 
 const PRESETS: PresetDefinition[] = [
   {
@@ -560,6 +587,10 @@ export function BlueprintWorkshop({
   const [aiGoal, setAiGoal] = useState("");
   const [aiGenerating, setAiGenerating] = useState(false);
 
+  // AI tune state (for saved blueprints)
+  const [tuneInstruction, setTuneInstruction] = useState("");
+  const [tuning, setTuning] = useState(false);
+
   // Drag & drop reorder state
   const dragIndexRef = useRef<number | null>(null);
   const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
@@ -658,11 +689,42 @@ export function BlueprintWorkshop({
             sfxLabel: "SFX",
             sfx: {
               off: "Kapalı",
-              subtle: "Hafif"
+              subtle: "Hafif",
+              punchy: "Güçlü"
             } as Record<EditSfx, string>,
             effectsLabel: "Efektler",
             autoZoom: "Otomatik Zoom",
             autoReplay: "Otomatik Tekrar",
+            zoomStyleLabel: "Zoom Stili",
+            zoomStyles: {
+              off: "Kapalı",
+              punch: "Sert Punch",
+              dramatic: "Dramatik",
+              smooth_hold: "Yumuşak Tut",
+              crash: "Komedi Crash"
+            } as Record<ZoomStyle, string>,
+            zoomStrengthLabel: "Zoom Gücü",
+            framingLabel: "9:16 Kadraj Modu",
+            framing: {
+              smart_follow: "Akıllı Takip",
+              blur_bg: "Tam Oyun + Bulanık",
+              center_crop: "9:16 Tam Kırp",
+              full_fit: "Tam Sığdır",
+              split_zoom: "Bölünmüş Ekran"
+            } as Record<VerticalFramingMode, string>,
+            framingHints: {
+              smart_follow: "Hareketin ve aksiyonun olduğu bölgeyi dikey kadrajda otomatik takip eder.",
+              blur_bg: "Oyunun tamamını net gösterir, üst ve alt boşluğu bulanık arka planla doldurur.",
+              center_crop: "Ekranın merkezini tam 9:16 dolduracak şekilde keskin biçimde kırpar.",
+              full_fit: "Tüm 16:9 görüntüyü kırpmadan siyah zemin içinde orijinal haliyle sığdırır.",
+              split_zoom: "Üstte yakın aksiyon/tepki, altta tam oyun görünümüyle bölünmüş düzen oluşturur."
+            } as Record<VerticalFramingMode, string>,
+            shortsCountLabel: "Varsayılan Shorts Adedi",
+            aiTuneTitle: "AI ile Blueprint'i Düzenle",
+            aiTunePlaceholder: "Ör: 5 Shorts üret, tam oyun bulanık kadraj, komedi crash zoom ve güçlü SFX kullan...",
+            aiTuneButton: "AI ile Uygula",
+            aiTuning: "Uygulanıyor...",
+            aiTuned: "Blueprint AI ile güncellendi.",
             glossaryLabel: "Sözlük",
             glossaryPlaceholder: "AtrisShare, Whisper, terim...",
             audioNotesLabel: "Ses / SFX Notları",
@@ -765,11 +827,42 @@ export function BlueprintWorkshop({
             sfxLabel: "SFX",
             sfx: {
               off: "Off",
-              subtle: "Subtle"
+              subtle: "Subtle",
+              punchy: "Punchy"
             } as Record<EditSfx, string>,
             effectsLabel: "Effects",
             autoZoom: "Auto Punch Zoom",
             autoReplay: "Auto Replay",
+            zoomStyleLabel: "Zoom Style",
+            zoomStyles: {
+              off: "Off",
+              punch: "Punch",
+              dramatic: "Dramatic",
+              smooth_hold: "Smooth Hold",
+              crash: "Comedy Crash"
+            } as Record<ZoomStyle, string>,
+            zoomStrengthLabel: "Zoom Strength",
+            framingLabel: "9:16 Framing Mode",
+            framing: {
+              smart_follow: "Smart Follow",
+              blur_bg: "Full Game + Blur",
+              center_crop: "Center Crop",
+              full_fit: "Full Fit",
+              split_zoom: "Split Screen"
+            } as Record<VerticalFramingMode, string>,
+            framingHints: {
+              smart_follow: "Automatically tracks the main action area inside the vertical frame.",
+              blur_bg: "Shows the full game frame clearly over a blurred matching background.",
+              center_crop: "Crops the center of the screen tightly to fill the full 9:16 canvas.",
+              full_fit: "Fits the entire 16:9 image with no cropping over a clean dark canvas.",
+              split_zoom: "Stacks a zoomed action/reaction view above the full gameplay frame."
+            } as Record<VerticalFramingMode, string>,
+            shortsCountLabel: "Default Shorts Count",
+            aiTuneTitle: "Tune Blueprint with AI",
+            aiTunePlaceholder: "e.g. Generate 5 Shorts, full-game blur framing, comedy crash zoom, punchy SFX...",
+            aiTuneButton: "Apply with AI",
+            aiTuning: "Applying...",
+            aiTuned: "Blueprint updated with AI.",
             glossaryLabel: "Glossary",
             glossaryPlaceholder: "AtrisShare, Whisper, term...",
             audioNotesLabel: "Audio / SFX Notes",
@@ -803,6 +896,7 @@ export function BlueprintWorkshop({
     setGlossaryDraft("");
     setIsDefault(false);
     setAiGoal("");
+    setTuneInstruction("");
     setNotice(null);
   }, [isTr, kind, project.title]);
 
@@ -1078,6 +1172,44 @@ export function BlueprintWorkshop({
     setNotice({ kind: "info", text: copy.clonedNotice });
   };
 
+  const handleTuneWithAi = async () => {
+    if (!savedId || !tuneInstruction.trim() || tuning) return;
+    setTuning(true);
+    setNotice(null);
+    try {
+      const tuned = await tuneBlueprintWithAi(savedId, tuneInstruction.trim());
+      setSavedId(tuned.id);
+      setName(tuned.name);
+      setDraftKind(tuned.kind);
+      setTargetDurationSec(tuned.targetDurationSec);
+      setSplitMode(tuned.splitMode);
+      setStructure(
+        (tuned.structure ?? []).map((b, i) =>
+          normalizeDraftBlock(b as Partial<BlueprintBlock> & Record<string, unknown>, i)
+        )
+      );
+      setAudioSfxNotes(tuned.audioSfxNotes ?? "");
+      const parsedPrefs = parseEditPreferences(tuned.rulesText ?? "");
+      setEditPrefs({
+        ...parsedPrefs,
+        approval: parsedPrefs.approval ?? "review"
+      });
+      setGlossaryDraft(formatGlossaryInput(parsedPrefs.glossary));
+      setRulesText(stripEditPreferences(tuned.rulesText ?? ""));
+      setIsDefault(tuned.isDefault);
+      setTuneInstruction("");
+      onSaved(tuned);
+      setNotice({ kind: "success", text: copy.aiTuned });
+    } catch (err) {
+      setNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : isTr ? "AI düzenleme başarısız." : "AI tune failed."
+      });
+    } finally {
+      setTuning(false);
+    }
+  };
+
   const updateBlock = (index: number, patch: Partial<BlueprintBlock>) => {
     setSavedId(null);
     setStructure((prev) => prev.map((b, i) => (i === index ? { ...b, ...patch } : b)));
@@ -1219,6 +1351,42 @@ export function BlueprintWorkshop({
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              {/* AI Tune Bar (only when editing a saved Blueprint) */}
+              {savedId && (
+                <div className="flex flex-col gap-2 rounded-xl border border-[var(--accent)]/25 bg-[var(--accent-soft)]/50 p-3 sm:flex-row sm:items-center">
+                  <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-semibold text-[var(--accent)]">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>{copy.aiTuneTitle}</span>
+                  </div>
+                  <input
+                    type="text"
+                    value={tuneInstruction}
+                    onChange={(e) => setTuneInstruction(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleTuneWithAi();
+                      }
+                    }}
+                    placeholder={copy.aiTunePlaceholder}
+                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!tuneInstruction.trim() || tuning}
+                    onClick={() => void handleTuneWithAi()}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {tuning ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="h-3.5 w-3.5" />
+                    )}
+                    {tuning ? copy.aiTuning : copy.aiTuneButton}
+                  </button>
+                </div>
+              )}
 
               {/* Source Mode Tabs */}
               <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-3">
@@ -1764,7 +1932,7 @@ export function BlueprintWorkshop({
                       {copy.sfxLabel}
                     </span>
                     <div className="flex flex-wrap gap-1">
-                      {([null, "off", "subtle"] as const).map((opt) => {
+                      {([null, "off", "subtle", "punchy"] as const).map((opt) => {
                         const active = editPrefs.sfx === opt;
                         return (
                           <button
@@ -1799,7 +1967,18 @@ export function BlueprintWorkshop({
                         aria-pressed={editPrefs.autoZoom}
                         onClick={() => {
                           setSavedId(null);
-                          setEditPrefs((prev) => ({ ...prev, autoZoom: !prev.autoZoom }));
+                          setEditPrefs((prev) => {
+                            const nextAuto = !prev.autoZoom;
+                            return {
+                              ...prev,
+                              autoZoom: nextAuto,
+                              zoomStyle: nextAuto
+                                ? prev.zoomStyle === "off"
+                                  ? "punch"
+                                  : prev.zoomStyle
+                                : "off"
+                            };
+                          });
                         }}
                         className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
                           editPrefs.autoZoom
@@ -1830,7 +2009,168 @@ export function BlueprintWorkshop({
                   </div>
                 </div>
 
-                <OverlayPicker language={language} value={editPrefs.overlayId ?? null} onChange={overlayId=>setEditPrefs(prev=>({...prev,overlayId}))}/>
+                {/* Pro Zoom Style & Strength */}
+                <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-3">
+                  <div className="space-y-1">
+                    <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      <ZoomIn className="h-3 w-3 text-[var(--accent)]" />
+                      {copy.zoomStyleLabel}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {ZOOM_STYLES.map((style) => {
+                        const active = editPrefs.zoomStyle === style;
+                        return (
+                          <button
+                            key={style}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setSavedId(null);
+                              setEditPrefs((prev) => ({
+                                ...prev,
+                                zoomStyle: style,
+                                autoZoom: style !== "off"
+                              }));
+                            }}
+                            className={`rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {copy.zoomStyles[style]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {editPrefs.zoomStyle !== "off" && (
+                    <div className="flex items-center gap-3 pt-1">
+                      <span className="shrink-0 text-[11px] font-medium text-[var(--text-secondary)]">
+                        {copy.zoomStrengthLabel}
+                      </span>
+                      <input
+                        type="range"
+                        min={MIN_ZOOM_STRENGTH}
+                        max={MAX_ZOOM_STRENGTH}
+                        step={0.05}
+                        value={clampZoomStrength(editPrefs.zoomStrength)}
+                        onChange={(e) => {
+                          setSavedId(null);
+                          setEditPrefs((prev) => ({
+                            ...prev,
+                            zoomStrength: clampZoomStrength(Number(e.target.value))
+                          }));
+                        }}
+                        className="h-1.5 flex-1 cursor-pointer accent-[var(--accent)]"
+                      />
+                      <span className="w-12 shrink-0 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)]">
+                        {clampZoomStrength(editPrefs.zoomStrength).toFixed(2)}x
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {/* 9:16 Framing Mode & Default Shorts Count */}
+                <div
+                  className={`space-y-2.5 rounded-xl border p-3 ${
+                    draftKind === "short"
+                      ? "border-[var(--accent)]/35 bg-[var(--accent-soft)]/35"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55"
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      <Crop className="h-3 w-3 text-[var(--accent)]" />
+                      {copy.framingLabel}
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {FRAMING_MODES.map((mode) => {
+                        const active = editPrefs.framingMode === mode;
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => {
+                              setSavedId(null);
+                              setEditPrefs((prev) => ({ ...prev, framingMode: mode }));
+                            }}
+                            className={`rounded-lg border px-2 py-1 text-[10.5px] font-medium transition-colors ${
+                              active
+                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {copy.framing[mode]}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10.5px] text-[var(--text-muted)]">
+                      {copy.framingHints[editPrefs.framingMode]}
+                    </p>
+                  </div>
+
+                  {draftKind === "short" && (
+                    <div className="space-y-1 border-t border-[var(--border-subtle)]/70 pt-2">
+                      <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                        <Hash className="h-3 w-3 text-[var(--accent)]" />
+                        {copy.shortsCountLabel}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {SHORTS_COUNT_PRESETS.map((cnt) => {
+                          const active = clampShortsCount(editPrefs.shortsCount) === cnt;
+                          return (
+                            <button
+                              key={cnt}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                setSavedId(null);
+                                setEditPrefs((prev) => ({
+                                  ...prev,
+                                  shortsCount: clampShortsCount(cnt)
+                                }));
+                              }}
+                              className={`min-w-[34px] rounded-lg border px-2 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {cnt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <OverlayPicker
+                  language={language}
+                  value={editPrefs.overlayId ?? null}
+                  onChange={(overlayId) => {
+                    setSavedId(null);
+                    setEditPrefs((prev) => ({ ...prev, overlayId }));
+                  }}
+                />
+                <SfxLibrary
+                  isTr={isTr}
+                  selectedId={editPrefs.customSoundId}
+                  gain={editPrefs.customSoundGain}
+                  onSelect={(id) => {
+                    setSavedId(null);
+                    setEditPrefs((prev) => ({ ...prev, customSoundId: id }));
+                  }}
+                  onGainChange={(gain) => {
+                    setSavedId(null);
+                    setEditPrefs((prev) => ({ ...prev, customSoundGain: gain }));
+                  }}
+                  onNotify={(kind, text) => setNotice({ kind, text })}
+                />
                 <label className="block">
                   <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
                     <BookText className="h-3 w-3 text-[var(--accent)]" />

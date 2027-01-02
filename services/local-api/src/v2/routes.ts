@@ -8,7 +8,9 @@ import { getQueueForStore } from "./queue.js";
 import type { V2Store } from "./store.js";
 import {
   aiGenerateSchema,
+  aiTuneBlueprintSchema,
   analyzeMediaRequestSchema,
+  batchRenderShortsSchema,
   channelUploadDefaultsSchema,
   createBlueprintSchema,
   createLocalChannelSchema,
@@ -16,6 +18,7 @@ import {
   createProjectSchema,
   createRevisionSchema,
   generateBlueprintSchema,
+  generateShortsSchema,
   importPathsSchema,
   installToolSchema,
   liveVideoAiSuggestSchema,
@@ -23,6 +26,7 @@ import {
   publishRequestSchema,
   qcMediaRequestSchema,
   renderRequestSchema,
+  reviseShortDraftSchema,
   thumbnailCaptureSchema,
   thumbnailUploadSchema,
   updateBlueprintSchema,
@@ -30,6 +34,7 @@ import {
   updateProjectSchema,
   updateQueueLimitsSchema,
   updateSettingsSchema,
+  updateShortDraftSchema,
   youtubeClientPayloadSchema
 } from "./types.js";
 import { mimeTypeForPath, resolveSegmentSourcePath, streamMediaRange, type WorkspaceManager } from "./workspace.js";
@@ -298,6 +303,14 @@ export async function handleV2Route(
       return true;
     }
     throw new WorkspaceError(405, "method_not_allowed");
+  }
+  const blueprintAiTuneMatch = /^\/api\/v2\/blueprints\/([^/]+)\/ai-tune$/.exec(path);
+  if (blueprintAiTuneMatch && method === "POST") {
+    const blueprintId = decodeURIComponent(blueprintAiTuneMatch[1]!);
+    const input = aiTuneBlueprintSchema.parse(await ctx.readJson());
+    const updated = await ctx.aiEngine.tuneBlueprintWithAi(blueprintId, input.instruction);
+    ctx.sendJson(200, updated);
+    return true;
   }
   const blueprintItemMatch = /^\/api\/v2\/blueprints\/([^/]+)$/.exec(path);
   if (blueprintItemMatch) {
@@ -616,6 +629,84 @@ export async function handleV2Route(
       fileErrors
     });
     return true;
+  }
+
+  // ---- Shorts Studio 2.0 ----
+  const shortsListMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts$/.exec(path);
+  if (shortsListMatch && method === "GET") {
+    const projectId = decodeURIComponent(shortsListMatch[1]!);
+    if (!ctx.store.getProject(projectId)) throw new WorkspaceError(404, "project_not_found");
+    ctx.sendJson(200, { shorts: ctx.store.listShortDrafts(projectId) });
+    return true;
+  }
+
+  const shortsGenerateMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/generate$/.exec(path);
+  if (shortsGenerateMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortsGenerateMatch[1]!);
+    const input = generateShortsSchema.parse(await ctx.readJson());
+    const job = ctx.aiEngine.startMultiShortsGeneration(projectId, input);
+    ctx.sendJson(202, job);
+    return true;
+  }
+
+  const shortsBatchRenderMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/batch-render$/.exec(path);
+  if (shortsBatchRenderMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortsBatchRenderMatch[1]!);
+    const input = batchRenderShortsSchema.parse(await ctx.readJson());
+    const jobs = ctx.aiEngine.startBatchRenderShorts(projectId, input.shortIds);
+    ctx.sendJson(202, { jobs });
+    return true;
+  }
+
+  const shortReviseMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/([^/]+)\/revise$/.exec(path);
+  if (shortReviseMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortReviseMatch[1]!);
+    const shortId = decodeURIComponent(shortReviseMatch[2]!);
+    const input = reviseShortDraftSchema.parse(await ctx.readJson());
+    const updated = await ctx.aiEngine.reviseShortDraft(projectId, shortId, input.instruction);
+    ctx.sendJson(200, updated);
+    return true;
+  }
+
+  const shortItemMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/([^/]+)$/.exec(path);
+  if (shortItemMatch) {
+    const projectId = decodeURIComponent(shortItemMatch[1]!);
+    const shortId = decodeURIComponent(shortItemMatch[2]!);
+    if (method === "PATCH") {
+      const input = updateShortDraftSchema.parse(await ctx.readJson());
+      const existing = ctx.store.getShortDraft(projectId, shortId);
+      if (!existing) throw new WorkspaceError(404, "short_not_found");
+      const nextStart = input.startSec ?? existing.startSec;
+      const nextEnd = input.endSec ?? existing.endSec;
+      if (nextEnd <= nextStart) {
+        throw new WorkspaceError(400, "invalid_short_range");
+      }
+      const updated = ctx.store.updateShortDraft(projectId, shortId, input);
+      if (!updated) throw new WorkspaceError(404, "short_not_found");
+      ctx.sendJson(200, updated);
+      return true;
+    }
+    if (method === "DELETE") {
+      const deleted = ctx.store.deleteShortDraft(projectId, shortId);
+      if (!deleted) throw new WorkspaceError(404, "short_not_found");
+      if (deleted.exportId) {
+        const exportResult = ctx.store.deleteExportLifecycle(projectId, deleted.exportId);
+        if (exportResult) {
+          const pathsToRemove = new Set<string>();
+          if (exportResult.deletedExport.filePath) pathsToRemove.add(exportResult.deletedExport.filePath);
+          for (const removed of exportResult.deletedMedia) {
+            if (removed.filePath) pathsToRemove.add(removed.filePath);
+            pathsToRemove.add(ctx.workspace.getThumbPath(projectId, removed.id));
+          }
+          for (const targetPath of pathsToRemove) {
+            await ctx.workspace.removeMediaFile(targetPath, { projectId });
+          }
+        }
+      }
+      ctx.sendJson(200, { ok: true, deletedShortId: shortId });
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
   }
 
   // ---- Revisions ----

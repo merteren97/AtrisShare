@@ -31,6 +31,50 @@ export type BlueprintBlockType =
   | "outro"
   | "custom";
 
+export type VerticalFramingMode =
+  | "smart_follow"
+  | "blur_bg"
+  | "center_crop"
+  | "full_fit"
+  | "split_zoom";
+export type ZoomStyle = "off" | "punch" | "dramatic" | "smooth_hold" | "crash";
+export type SfxLevel = "off" | "subtle" | "punchy";
+export type CaptionsMode = "off" | "important" | "always";
+export type ShortDraftStatus = "draft" | "rendering" | "ready" | "failed";
+
+export interface ShortDraft {
+  id: string;
+  projectId: string;
+  sourceMediaId: string;
+  blueprintId: string | null;
+  title: string;
+  hookText: string;
+  reason: string;
+  kind: MomentKind;
+  score: number;
+  startSec: number;
+  endSec: number;
+  framingMode: VerticalFramingMode;
+  zoomStyle: ZoomStyle;
+  zoomStrength: number;
+  zoomHoldSec: number;
+  zoomAtSec: number | null;
+  zoomFocusX: number;
+  zoomFocusY: number;
+  captions: CaptionsMode;
+  animatedCaptions: boolean;
+  sfx: SfxLevel;
+  customSoundId: string | null;
+  overlayId: string | null;
+  autoReplay: boolean;
+  status: ShortDraftStatus;
+  exportId: string | null;
+  mediaId: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BlueprintBlock {
   id: string;
   type: BlueprintBlockType;
@@ -392,6 +436,7 @@ export interface ProjectDetail {
   segments: TimelineSegment[];
   exports: ExportItem[];
   revisions: V2Revision[];
+  shorts?: ShortDraft[];
   youtubePackage: YouTubePackage;
   createdAt: string;
   updatedAt: string;

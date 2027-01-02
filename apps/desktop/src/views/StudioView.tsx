@@ -1,7 +1,7 @@
 import { BlueprintWorkshop } from "../components/BlueprintWorkshop.tsx";
 import { ThumbsUp, ThumbsDown } from "lucide-react";
 import { apiRequest } from "../lib/api.ts";
-import { Shortlist } from "../components/Shortlist.tsx";
+import { ShortsStudioPanel } from "../components/ShortsStudioPanel.tsx";
 import { ProTimeline } from "../components/ProTimeline.tsx";
 import { RetentionPanel } from "../components/RetentionPanel.tsx";
 import { CutPreview } from "../components/CutPreview.tsx";
@@ -65,6 +65,7 @@ import {
   getMediaQc,
   getMediaStreamUrl,
   getMediaThumbUrl,
+  getProject,
   getSegmentStreamUrl,
   getSegmentThumbUrl,
   getTimelineLint,
@@ -100,6 +101,7 @@ import type {
   QualityReport,
   RevisionPreset,
   RevisionTargetType,
+  ShortDraft,
   StudioLayoutMode,
   StudioStep,
   TimelineLintResult,
@@ -283,6 +285,8 @@ export function StudioView({
   const [frameRatio, setFrameRatio] = useState<AspectRatio>(project.format === "shorts" ? "9:16" : "16:9");
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopActiveClip, setLoopActiveClip] = useState(false);
+  const [previewShortLoop, setPreviewShortLoop] = useState<ShortDraft | null>(null);
+  const [shortsWorkshopOpen, setShortsWorkshopOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.85);
@@ -293,6 +297,8 @@ export function StudioView({
   const prevStreamUrlRef = useRef<string>("");
   const prevReviseRunningRef = useRef<boolean>(false);
   const prevAnalyzeRunningRef = useRef<boolean>(false);
+  const prevShortsGenRunningRef = useRef<boolean>(false);
+  const prevRenderRunningRef = useRef<boolean>(false);
 
   // Media Analysis & Moment Swapper state
   const [analysisByMedia, setAnalysisByMedia] = useState<Record<string, MediaAnalysisResult | null>>({});
@@ -866,8 +872,44 @@ export function StudioView({
     const el = videoRef.current;
     if (!el) return;
     setCurrentTime(el.currentTime);
+    if (previewShortLoop && el.currentTime >= previewShortLoop.endSec) {
+      el.currentTime = previewShortLoop.startSec;
+      return;
+    }
     if (loopActiveClip && activeSegment && el.currentTime >= activeSegment.endSec) {
       el.currentTime = activeSegment.startSec;
+    }
+  };
+
+  const refreshProjectFromServer = async () => {
+    try {
+      const fresh = await getProject(project.id);
+      onProjectUpdated(fresh);
+    } catch {
+      // ignore transient refresh error
+    }
+  };
+
+  const handleSeekToShort = (short: ShortDraft) => {
+    setPreviewShortLoop(short);
+    setFrameRatio("9:16");
+    setSelectedSegmentId(null);
+    const hasSource = project.media.some((m) => m.id === short.sourceMediaId);
+    const targetMediaId = hasSource ? short.sourceMediaId : selectedMediaId;
+    if (targetMediaId && targetMediaId !== selectedMediaId) {
+      pendingSeekRef.current = short.startSec;
+      pendingPlayRef.current = true;
+      setSelectedMediaId(targetMediaId);
+    } else {
+      const el = videoRef.current;
+      if (el) {
+        el.currentTime = short.startSec;
+        setCurrentTime(short.startSec);
+        void el.play().catch(() => {});
+      } else {
+        pendingSeekRef.current = short.startSec;
+        pendingPlayRef.current = true;
+      }
     }
   };
 
@@ -1211,6 +1253,9 @@ export function StudioView({
   const isAiRunning = jobs.some(
     (j) => (j.type === "ai_generate" || j.type === "ai-generate") && (j.status === "queued" || j.status === "running")
   );
+  const isGeneratingShorts = jobs.some(
+    (j) => (j.type === "shorts_generate" || j.type === "shorts-generate") && (j.status === "queued" || j.status === "running")
+  );
   const isPackageAiRunning =
     Boolean(busyAction?.startsWith("package-")) ||
     jobs.some((j) => j.type === "package_ai" && (j.status === "queued" || j.status === "running"));
@@ -1222,6 +1267,17 @@ export function StudioView({
   );
   const activePublishJob =
     jobs.find((j) => j.type === "publish" && (j.status === "running" || j.status === "queued")) ?? null;
+
+  // Refresh project automatically when Shorts generation or render completes
+  useEffect(() => {
+    const wasGen = prevShortsGenRunningRef.current;
+    prevShortsGenRunningRef.current = isGeneratingShorts;
+    const wasRender = prevRenderRunningRef.current;
+    prevRenderRunningRef.current = isRenderRunning;
+    if ((wasGen && !isGeneratingShorts) || (wasRender && !isRenderRunning)) {
+      void refreshProjectFromServer();
+    }
+  }, [isGeneratingShorts, isRenderRunning, project.id]);
 
   // Auto-seek player to active segment's updated startSec after revision finishes
   useEffect(() => {
@@ -1751,7 +1807,10 @@ export function StudioView({
                     <button
                       key={ratio}
                       type="button"
-                      onClick={() => setFrameRatio(ratio)}
+                      onClick={() => {
+                        setFrameRatio(ratio);
+                        if (ratio === "16:9") setPreviewShortLoop(null);
+                      }}
                       className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
                         frameRatio === ratio ? "bg-white/20 text-white" : "text-white/60 hover:text-white"
                       }`}
@@ -1796,6 +1855,14 @@ export function StudioView({
                       onClick={() => void handleTogglePlay()}
                       className={frameRatio==="9:16"?"h-full w-full cursor-pointer object-cover":"h-full w-full cursor-pointer object-contain"}
                     />
+                    {frameRatio === "9:16" && previewShortLoop && (
+                      <div className="pointer-events-none absolute inset-x-0 top-2 flex justify-center px-2">
+                        <span className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/65 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                          {dict.shortsStudio.framing[previewShortLoop.framingMode]}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div className="flex flex-col items-center gap-2.5 text-center text-white/65">
@@ -1946,7 +2013,9 @@ export function StudioView({
                     </button>
                   </div>
 
-                  {/* Filtered Blueprint Dropdown */}
+                  {/* Filtered Blueprint Dropdown (long video only; Shorts uses ShortsStudioPanel below) */}
+                  {aiFormat !== "shorts" && (
+                  <>
                   <div>
                     <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
                       <Layers className="h-3 w-3 text-[var(--text-muted)]" />
@@ -2003,14 +2072,6 @@ export function StudioView({
                         </button>
                       ))}
                     </div>
-                    {aiFormat === "shorts" && (
-                      <label className="flex w-full items-center justify-between">
-                        {dict.studio.step2.targetClipsLabel}
-                        <select className="rounded-lg bg-[var(--bg-elevated)] px-3 py-1" value={aiTargetClips} onChange={event => setAiTargetClips(Number(event.target.value))}>
-                          {Array.from({ length: 12 }, (_, i) => <option key={i}>{i + 1}</option>)}
-                        </select>
-                      </label>
-                    )}
                   </div>
 
                   {/* Optional Short Note Input */}
@@ -2061,12 +2122,6 @@ export function StudioView({
                     </div>
                   )}
 
-                  {activeAnalysis && activeMedia && forShorts && <Shortlist key={activeMedia.id} analysis={activeAnalysis} mediaId={activeMedia.id} language={language}
-                    onPreview={cuts=>{videoRef.current?.pause();setPreview(cuts);}}
-                    onApply={cuts=>{
-                      if(segmentsDraft.length && !window.confirm(language==="tr"?"Mevcut taslak seçili Shorts kesitleriyle değiştirilsin mi?":"Replace draft cuts with the selected Shorts clips?"))return;
-                      setSegmentsDraft(cuts);setFrameRatio("9:16");setSegmentsDirty(true);setPro(true);setSelectedSegmentId(cuts[0]?.id ?? null);
-                    }}/>}
                   {activeAnalysis && activeAnalysis.moments.length > 0 && (
                     <details className="group text-[11px] text-[var(--text-secondary)]">
                       <summary className="flex cursor-pointer list-none items-center gap-1.5">
@@ -2128,15 +2183,34 @@ export function StudioView({
                       )}
                       {isAiRunning
                         ? dict.studio.step2.generating
-                        : aiFormat === "shorts"
-                          ? dict.studio.step2.rawCtaShorts
-                          : dict.studio.step2.rawCtaLong}
+                        : dict.studio.step2.rawCtaLong}
                     </button>
                     <p className="text-center text-[11px] leading-snug text-[var(--text-muted)]">
                       {dict.studio.step2.rawCtaHint}
                     </p>
                   </div>
+                  </>
+                  )}
                 </div>
+              )}
+
+              {/* ── RAW RECORDING + SHORTS TAB: Shorts Studio 2.0 ── */}
+              {isRawSelected && aiFormat === "shorts" && activeMedia && (
+                <ShortsStudioPanel
+                  project={project}
+                  sourceMediaId={activeMedia.id}
+                  blueprints={blueprints}
+                  selectedBlueprintId={shortsBlueprintId}
+                  onSelectBlueprintId={setShortsBlueprintId}
+                  onOpenNewBlueprint={() => setShortsWorkshopOpen(true)}
+                  currentTimeSec={currentTime}
+                  language={language}
+                  dict={dict}
+                  isGeneratingShorts={isGeneratingShorts}
+                  onSeekToShort={handleSeekToShort}
+                  onProjectRefresh={refreshProjectFromServer}
+                  onNotify={onNotify}
+                />
               )}
 
               {/* ── Onay & İşlemler (TOP for Produced/Short; BELOW for Raw only once segments exist) ── */}
@@ -2189,55 +2263,56 @@ export function StudioView({
                 </div>
               )}
 
-              {/* ── PRODUCED VIDEO: Bu Videodan Shorts Üret (9:16) ── */}
+              {/* ── PRODUCED VIDEO: Shorts Studio 2.0 ── */}
               {isProducedSelected && activeMedia && (
-                <div className="studio-island shrink-0 space-y-3 p-4">
-                  <div className="flex items-center gap-2">
-                    <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                      <Link2 className="h-3.5 w-3.5" />
+                <ShortsStudioPanel
+                  project={project}
+                  sourceMediaId={activeMedia.id}
+                  blueprints={blueprints}
+                  selectedBlueprintId={shortsBlueprintId}
+                  onSelectBlueprintId={setShortsBlueprintId}
+                  onOpenNewBlueprint={() => setShortsWorkshopOpen(true)}
+                  currentTimeSec={currentTime}
+                  language={language}
+                  dict={dict}
+                  isGeneratingShorts={isGeneratingShorts}
+                  onSeekToShort={handleSeekToShort}
+                  onProjectRefresh={refreshProjectFromServer}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {shortsWorkshopOpen && project.channelId && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+                  <div className="relative max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-2xl">
+                    <div className="mb-3 flex items-center justify-between">
+                      <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        {language === "tr" ? "Yeni Shorts Blueprint" : "New Shorts Blueprint"}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setShortsWorkshopOpen(false)}
+                        className="flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
                     </div>
-                    <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
-                      {dict.studio.step2.producedShortsTitle}
-                    </h3>
+                    <BlueprintWorkshop
+                      key="shorts-studio-workshop"
+                      language={language}
+                      channelId={project.channelId}
+                      kind="short"
+                      project={project}
+                      onUse={(bp) => {
+                        usePlan(bp, true);
+                        setShortsWorkshopOpen(false);
+                      }}
+                      onSaved={(bp) => {
+                        usePlan(bp, false);
+                        setShortsWorkshopOpen(false);
+                      }}
+                    />
                   </div>
-
-                  <div>
-                    <span className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      <Layers className="h-3 w-3 text-[var(--text-muted)]" />
-                      {dict.studio.step2.blueprintLabel}
-                    </span>
-                    <select
-                      value={shortsBlueprintId}
-                      onChange={(e) => setShortsBlueprintId(e.target.value)}
-                      className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    >
-                      <option value="">{dict.studio.step2.producedShortsEmptyBp}</option>
-                      {shortBlueprints.map((bp) => (
-                        <option key={bp.id} value={bp.id}>
-                          {bp.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {controls}
-                  <button
-                    type="button"
-                    disabled={busyAction === "ai" || isAiRunning || segmentsDirty || pkgDirty}
-                    onClick={() => {
-                      generate(activeMedia.id);
-                    }}
-                    className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
-                  >
-                    {isAiRunning ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                    {isAiRunning
-                      ? dict.studio.step2.generating
-                      : dict.studio.step2.producedShortsCta}
-                  </button>
                 </div>
               )}
 

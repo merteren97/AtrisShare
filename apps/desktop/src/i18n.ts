@@ -774,6 +774,72 @@ export interface Dictionary {
     updatePopoverLater: string;
     saved: string;
   };
+  shortsStudio: {
+    title: string;
+    countLabel: string;
+    generateButton: string;
+    generating: string;
+    replaceExisting: string;
+    goalPlaceholder: string;
+    framingLabel: string;
+    framing: {
+      smart_follow: string;
+      blur_bg: string;
+      center_crop: string;
+      full_fit: string;
+      split_zoom: string;
+    };
+    framingHints: {
+      smart_follow: string;
+      blur_bg: string;
+      center_crop: string;
+      full_fit: string;
+      split_zoom: string;
+    };
+    zoomStyleLabel: string;
+    zoomStyles: {
+      off: string;
+      punch: string;
+      dramatic: string;
+      smooth_hold: string;
+      crash: string;
+    };
+    zoomStrengthLabel: string;
+    zoomHoldLabel: string;
+    zoomAtLabel: string;
+    zoomFocusLabel: string;
+    setCurrentTime: string;
+    clearZoomPoint: string;
+    sfxLabel: string;
+    sfxLevels: {
+      off: string;
+      subtle: string;
+      punchy: string;
+    };
+    captionsLabel: string;
+    animatedCaptions: string;
+    autoReplay: string;
+    editorTitle: string;
+    saveShort: string;
+    renderOne: string;
+    batchRender: string;
+    selectAll: string;
+    previewShort: string;
+    deleteShort: string;
+    aiReviseTitle: string;
+    aiRevisePlaceholder: string;
+    aiReviseButton: string;
+    aiTuneBlueprintTitle: string;
+    aiTuneBlueprintPlaceholder: string;
+    aiTuneBlueprintButton: string;
+    emptyDrafts: string;
+    status: {
+      draft: string;
+      rendering: string;
+      ready: string;
+      failed: string;
+    };
+  };
   errors: {
     bootstrapFailed: string;
     retry: string;
@@ -1555,6 +1621,72 @@ const tr: Dictionary = {
     updatePopoverLater: "Daha Sonra",
     saved: "Ayarlar kaydedildi."
   },
+  shortsStudio: {
+    title: "Shorts Stüdyosu (Çoklu Üretim & Efekt)",
+    countLabel: "Kaç Shorts Üretilsin?",
+    generateButton: "Shorts Üret",
+    generating: "Shorts adayları üretiliyor...",
+    replaceExisting: "Önceki taslakları temizle",
+    goalPlaceholder: "Opsiyonel yönlendirme (ör. komik panik anları, arkadaş atışmaları...)",
+    framingLabel: "9:16 Kadraj Modu",
+    framing: {
+      smart_follow: "Akıllı Takip",
+      blur_bg: "Tam Oyun + Bulanık",
+      center_crop: "9:16 Tam Kırp",
+      full_fit: "Tam Sığdır",
+      split_zoom: "Bölünmüş Ekran"
+    },
+    framingHints: {
+      smart_follow: "Hareketin ve aksiyonun olduğu bölgeyi dikey kadrajda otomatik takip eder.",
+      blur_bg: "Oyunun tamamını net gösterir, üst ve alt boşluğu bulanık arka planla doldurur.",
+      center_crop: "Ekranın merkezini tam 9:16 dolduracak şekilde keskin biçimde kırpar.",
+      full_fit: "Tüm 16:9 görüntüyü kırpmadan siyah zemin içinde orijinal haliyle sığdırır.",
+      split_zoom: "Üstte yakın aksiyon/tepki, altta tam oyun görünümüyle bölünmüş düzen oluşturur."
+    },
+    zoomStyleLabel: "Zoom Stili",
+    zoomStyles: {
+      off: "Kapalı",
+      punch: "Sert Punch",
+      dramatic: "Dramatik",
+      smooth_hold: "Yumuşak Tut",
+      crash: "Komedi Crash"
+    },
+    zoomStrengthLabel: "Zoom Gücü",
+    zoomHoldLabel: "Tutma Süresi",
+    zoomAtLabel: "Zoom Anı",
+    zoomFocusLabel: "Odak Noktası (X / Y)",
+    setCurrentTime: "Şu An",
+    clearZoomPoint: "Otomatik",
+    sfxLabel: "Ses Efektleri (SFX)",
+    sfxLevels: {
+      off: "Kapalı",
+      subtle: "Hafif",
+      punchy: "Güçlü"
+    },
+    captionsLabel: "Altyazı",
+    animatedCaptions: "Karaoke Kelime Vurgusu",
+    autoReplay: "Kritik An Tekrarı",
+    editorTitle: "Seçili Short & Efekt Düzenleyici",
+    saveShort: "Değişiklikleri Kaydet",
+    renderOne: "Bu Short'u Render Al",
+    batchRender: "Seçilileri Toplu Render Al",
+    selectAll: "Tümünü Seç",
+    previewShort: "Önizle",
+    deleteShort: "Sil",
+    aiReviseTitle: "AI ile Short & Efekt Düzelt",
+    aiRevisePlaceholder: "Ör: 2 sn erken başlat, bulanık arka plan yap, zoom'u sertleştir, güçlü SFX ekle...",
+    aiReviseButton: "AI ile Düzelt",
+    aiTuneBlueprintTitle: "AI ile Blueprint'i Düzenle",
+    aiTuneBlueprintPlaceholder: "Ör: 5 Shorts üret, tam oyun bulanık kadraj, komedi crash zoom ve güçlü SFX kullan...",
+    aiTuneBlueprintButton: "AI ile Uygula",
+    emptyDrafts: "Henüz çoklu Shorts taslağı yok. Yukarıdan adet seçip üret!",
+    status: {
+      draft: "Taslak",
+      rendering: "Render Ediliyor",
+      ready: "Hazır",
+      failed: "Hata"
+    }
+  },
   errors: {
     bootstrapFailed: "Yerel API bağlantısı başlatılamadı.",
     retry: "Tekrar Dene",
@@ -2335,6 +2467,72 @@ const en: Dictionary = {
     updatePopoverInstallNow: "Install Now & Restart",
     updatePopoverLater: "Later",
     saved: "Settings saved."
+  },
+  shortsStudio: {
+    title: "Shorts Studio (Batch & Effects)",
+    countLabel: "How many Shorts?",
+    generateButton: "Generate Shorts",
+    generating: "Generating Shorts...",
+    replaceExisting: "Replace existing drafts",
+    goalPlaceholder: "Optional guidance (e.g. funny panic moments, banter...)",
+    framingLabel: "9:16 Framing Mode",
+    framing: {
+      smart_follow: "Smart Follow",
+      blur_bg: "Full Game + Blur",
+      center_crop: "Center Crop",
+      full_fit: "Full Fit",
+      split_zoom: "Split Screen"
+    },
+    framingHints: {
+      smart_follow: "Automatically tracks the main action area inside the vertical frame.",
+      blur_bg: "Shows the full game frame clearly over a blurred matching background.",
+      center_crop: "Crops the center of the screen tightly to fill the full 9:16 canvas.",
+      full_fit: "Fits the entire 16:9 image with no cropping over a clean dark canvas.",
+      split_zoom: "Stacks a zoomed action/reaction view above the full gameplay frame."
+    },
+    zoomStyleLabel: "Zoom Style",
+    zoomStyles: {
+      off: "Off",
+      punch: "Punch",
+      dramatic: "Dramatic",
+      smooth_hold: "Smooth Hold",
+      crash: "Comedy Crash"
+    },
+    zoomStrengthLabel: "Zoom Strength",
+    zoomHoldLabel: "Hold Duration",
+    zoomAtLabel: "Zoom Moment",
+    zoomFocusLabel: "Focus Point (X / Y)",
+    setCurrentTime: "Now",
+    clearZoomPoint: "Auto",
+    sfxLabel: "Sound Effects (SFX)",
+    sfxLevels: {
+      off: "Off",
+      subtle: "Subtle",
+      punchy: "Punchy"
+    },
+    captionsLabel: "Captions",
+    animatedCaptions: "Karaoke Word Highlight",
+    autoReplay: "Auto Replay",
+    editorTitle: "Selected Short & FX Editor",
+    saveShort: "Save Changes",
+    renderOne: "Render This Short",
+    batchRender: "Batch Render Selected",
+    selectAll: "Select All",
+    previewShort: "Preview",
+    deleteShort: "Delete",
+    aiReviseTitle: "Revise Short & FX with AI",
+    aiRevisePlaceholder: "e.g. Start 2s earlier, use blurred background, stronger zoom, punchy SFX...",
+    aiReviseButton: "Revise with AI",
+    aiTuneBlueprintTitle: "Tune Blueprint with AI",
+    aiTuneBlueprintPlaceholder: "e.g. Generate 5 Shorts, full-game blur framing, comedy crash zoom, punchy SFX...",
+    aiTuneBlueprintButton: "Apply with AI",
+    emptyDrafts: "No Short drafts yet. Pick a count above and generate!",
+    status: {
+      draft: "Draft",
+      rendering: "Rendering",
+      ready: "Ready",
+      failed: "Failed"
+    }
   },
   errors: {
     bootstrapFailed: "Failed to connect to local API runtime.",
