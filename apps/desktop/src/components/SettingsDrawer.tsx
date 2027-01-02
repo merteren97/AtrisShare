@@ -56,6 +56,8 @@ interface SettingsDrawerProps {
   onChangeWorkspace: () => void;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   onOpenOAuthModal: () => void;
+  checkingTools: boolean;
+  onRefreshTools: () => void;
   onInstallTool: (tool: "ffmpeg" | "whisper" | "all", whisperModel?: WhisperModelId) => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
@@ -75,6 +77,8 @@ export function SettingsDrawer({
   onChangeWorkspace,
   onUpdateSettings,
   onOpenOAuthModal,
+  checkingTools,
+  onRefreshTools,
   onInstallTool,
   onCheckUpdates,
   onInstallUpdate,
@@ -387,6 +391,13 @@ export function SettingsDrawer({
               {/* Media Engine Status */}
               <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-4">
                 {(() => {
+                  if (!tools) return (
+                    <button type="button" onClick={onRefreshTools} disabled={checkingTools}
+                      className="flex items-center gap-2 text-xs">
+                      <RefreshCw className={checkingTools ? "size-4 animate-spin" : "size-4"} />
+                      {dict.settings.mediaEngineSection} · {dict.aiSelector.refresh}
+                    </button>
+                  );
                   const hasMissingTool =
                     !tools?.ffmpegAvailable ||
                     !tools?.ffprobeAvailable ||
@@ -425,6 +436,11 @@ export function SettingsDrawer({
                           <h3 className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                             {dict.settings.mediaEngineSection}
                           </h3>
+                          <button type="button" title={dict.aiSelector.refresh} aria-label={dict.aiSelector.refresh}
+                            disabled={checkingTools || installingTool} onClick={onRefreshTools}
+                            className="grid size-7 shrink-0 place-items-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--accent)]">
+                            <RefreshCw className={checkingTools ? "size-3.5 animate-spin" : "size-3.5"} />
+                          </button>
                         </div>
                         {installingTool ? (
                           <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--accent)]">
@@ -435,7 +451,7 @@ export function SettingsDrawer({
                           hasMissingTool && (
                             <button
                               type="button"
-                              onClick={() => onInstallTool("all")}
+                              onClick={() => onInstallTool("all", settings?.whisperModel)}
                               className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-[var(--accent-hover)]"
                             >
                               <Download className="h-3 w-3" />
@@ -480,7 +496,7 @@ export function SettingsDrawer({
                                   <button
                                     type="button"
                                     disabled={installingTool}
-                                    onClick={() => onInstallTool(row.installTarget)}
+                                    onClick={() => onInstallTool(row.installTarget, row.installTarget === "whisper" ? settings?.whisperModel : undefined)}
                                     className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-50"
                                   >
                                     {installingTool ? (

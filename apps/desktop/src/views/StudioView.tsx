@@ -1,3 +1,6 @@
+import { RetentionPanel } from "../components/RetentionPanel.tsx";
+import { CutPreview } from "../components/CutPreview.tsx";
+import { EditControls, EditReview, type Advice } from "../components/EditControls.tsx";
 ﻿import { useEffect, useRef, useState, type DragEvent } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
 import {
@@ -165,6 +168,10 @@ interface StudioViewProps {
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    visualReview?: boolean;
+    reviewFirst?: boolean;
+    approvedChannelId?: string;
+    shortTargetSec?: number;
   }) => Promise<void>;
   onGeneratePackagePart: (payload: { target: PackageAiTarget; brief?: string }) => Promise<void>;
   onRender: (payload: { segmentIds: string[]; aspectRatio: AspectRatio; label: string }) => Promise<void>;
@@ -217,9 +224,13 @@ export function StudioView({
   const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
   const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
   const [aiNote, setAiNote] = useState<string>("");
-  const [autoRender, setAutoRender] = useState<boolean>(true);
+  const [autoRender, setAutoRender] = useState(false);
+  const [advice, setAdvice] = useState<Advice | null>(null);
+  const [visualReview,setVisualReview]=useState(false);
+  const [previewStart,setPreviewStart]=useState(0);
+  const [preview, setPreview] = useState<TimelineSegment[] | null>(null);
   const [blueprints, setBlueprints] = useState<V2Blueprint[]>([]);
-  const [selectedBlueprintId, setSelectedBlueprintId] = useState<string>("");
+  const [videoBlueprintId, setVideoBlueprintId] = useState<string>("");
   const [shortsBlueprintId, setShortsBlueprintId] = useState<string>("");
 
   // Player & Timeline state
@@ -286,6 +297,15 @@ export function StudioView({
   const [revisionTimestamp, setRevisionTimestamp] = useState<number | null>(null);
 
   useEffect(() => {
+    setAdvice(null);
+    setAutoRender(false);
+    setPreview(null);
+    setAiNote("");
+    setAiFormat(project.format);
+    setAiTargetClips(clamp(project.targetClips || 3, 1, 12));
+    setAiPace(project.pace || "fast");
+    setVideoBlueprintId("");
+    setShortsBlueprintId("");
     const initialMedia = project.media[0] ?? null;
     const initialRole: MediaRole = initialMedia?.role ?? (project.format === "shorts" ? "short" : "raw");
     setFrameRatio(initialRole === "short" ? "9:16" : "16:9");
@@ -296,9 +316,7 @@ export function StudioView({
   }, [project.id]);
 
   useEffect(() => {
-    setAiFormat(project.format);
-    setAiTargetClips(project.targetClips || 3);
-    setAiPace(project.pace || "fast");
+
     setSegmentsDraft([...project.segments].sort((a, b) => a.orderIndex - b.orderIndex));
     setSegmentsDirty(false);
     setPkgDraft(project.youtubePackage);
@@ -327,11 +345,11 @@ export function StudioView({
   useEffect(() => {
     if (step !== 2) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || document.querySelector('[role="dialog"]')) return;
       const active = document.activeElement;
       if (
         active instanceof HTMLElement &&
-        (active.tagName === "INPUT" ||
+        (active.tagName === "BUTTON" || active.tagName === "SUMMARY" || active.tagName === "INPUT" ||
           active.tagName === "TEXTAREA" ||
           active.tagName === "SELECT" ||
           active.isContentEditable)
@@ -393,7 +411,8 @@ export function StudioView({
   useEffect(() => {
     if (!effectiveChannelId) {
       setBlueprints([]);
-      setSelectedBlueprintId("");
+      setVideoBlueprintId("");
+      setShortsBlueprintId("");
       return;
     }
     let cancelled = false;
@@ -468,12 +487,38 @@ export function StudioView({
   const shortBlueprints = blueprints.filter((bp) => bp.kind === "short");
   const filteredRawBlueprints = aiFormat === "shorts" ? shortBlueprints : videoBlueprints;
 
-  useEffect(() => {
-    if (!selectedBlueprintId) return;
-    if (!filteredRawBlueprints.some((bp) => bp.id === selectedBlueprintId)) {
-      setSelectedBlueprintId("");
-    }
-  }, [aiFormat, filteredRawBlueprints, selectedBlueprintId]);
+  const selectedBlueprint = filteredRawBlueprints.find(bp =>
+    bp.id === (aiFormat === "shorts" ? shortsBlueprintId : videoBlueprintId)
+  );
+  const selectedBlueprintId = selectedBlueprint?.id ?? "";
+  const setSelectedBlueprintId = aiFormat === "shorts" ? setShortsBlueprintId : setVideoBlueprintId;
+
+  const forShorts = isProducedSelected || aiFormat === "shorts";
+  const targetBlueprint = isProducedSelected ? shortsBlueprintId : selectedBlueprintId;
+  const scope = JSON.stringify([project.id, project.channelId, activeMedia?.id, forShorts, targetBlueprint]);
+  useEffect(() => {setAdvice(null); setVisualReview(false);}, [scope,settings?.aiProvider]);
+  const approvedAdvice = advice?.key === scope ? advice : null;
+  const controls = <EditControls key={scope} language={language} channelId={project.channelId ?? null}
+    shorts={forShorts} blueprint={!!targetBlueprint} scope={scope} auto={autoRender}
+    provider={settings?.aiProvider ?? "local"} visual={visualReview} setVisual={setVisualReview}
+    setAuto={setAutoRender} advice={approvedAdvice} onAdvice={setAdvice} />;
+  const generate = (mediaId: string | null) => {
+    setVisualReview(false);
+    void onGenerateAi({
+      visualReview,
+      format: forShorts ? "shorts" : "long",
+      targetClips: aiTargetClips,
+      pace: approvedAdvice?.pace ?? aiPace,
+      blueprintId: targetBlueprint || null,
+      sourceMediaId: mediaId,
+      note: aiNote.trim() || null,
+      autoRender,
+      reviewFirst: !autoRender,
+      ...(approvedAdvice && !approvedAdvice.historyOnly && project.channelId ? { approvedChannelId: project.channelId } : {}),
+      ...(approvedAdvice?.seconds ? {shortTargetSec: approvedAdvice.seconds} : {})
+    });
+    setAdvice(null);
+  };
 
   const streamUrl = activeSegment?.assetPath
     ? getSegmentStreamUrl(project.id, activeSegment.id)
@@ -483,6 +528,10 @@ export function StudioView({
 
   const activeAnalysis: MediaAnalysisResult | null = activeMedia
     ? (analysisByMedia[activeMedia.id] ?? null)
+    : null;
+  useEffect(() => setMomentFilter("all"), [activeMedia?.id]);
+  const analyzedModel = activeAnalysis?.stats.whisperUsed
+    ? activeAnalysis.stats.whisperModelPath?.split(/[\\/]/).pop()?.replace(/^ggml-|\.bin$/gi, "")
     : null;
   const activeQcReport: QualityReport | null = activeMedia
     ? (qcByMedia[activeMedia.id] ?? null)
@@ -1074,6 +1123,7 @@ export function StudioView({
 
   return (
     <div className="studio-shell flex flex-1 min-h-0 flex-col overflow-hidden p-3">
+      {preview && <CutPreview projectId={project.id} segments={preview} language={language} initialTimeSec={previewStart} onClose={() => {setPreview(null);setPreviewStart(0);}} />}
       <AnimatePresence mode="wait" initial={false}>
         {/* ─────────────────────── STEP 1: MEDYA ─────────────────────── */}
         {step === 1 && (
@@ -1686,9 +1736,12 @@ export function StudioView({
 
             {/* RIGHT RAIL: CONTEXT-AWARE FLOATING ISLANDS */}
             <aside className="wb-tools flex flex-col gap-3 overflow-y-auto pr-0.5">
+              <EditReview onPreview={cuts => { videoRef.current?.pause(); setPreview(cuts); }} jobs={jobs} project={project} language={language} dirty={segmentsDirty || pkgDirty} onApply={onProjectUpdated} />
+              {project.channelId && segmentsDraft.some(s=>s.included) && <RetentionPanel key={project.channelId} channelId={project.channelId} language={language} segments={segmentsDraft.filter(s=>s.included)}
+                onSeek={seconds=>{videoRef.current?.pause();setPreviewStart(seconds);setPreview(segmentsDraft);}}/>}
               {/* ── RAW RECORDING: Ham Kayıttan Üret FIRST, NO Revision card ── */}
               {isRawSelected && (
-                <div className="studio-island shrink-0 space-y-3.5 p-4">
+                <div className="studio-island shrink-0 space-y-2.5 p-4">
                   <div className="flex items-center gap-2">
                     <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
                       <Sparkles className="h-3.5 w-3.5" />
@@ -1737,6 +1790,8 @@ export function StudioView({
                       {dict.studio.step2.blueprintLabel}
                     </span>
                     <select
+                      aria-label={dict.studio.step2.blueprintLabel}
+                      title={selectedBlueprint?.name}
                       value={selectedBlueprintId}
                       onChange={(e) => setSelectedBlueprintId(e.target.value)}
                       className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -1755,6 +1810,46 @@ export function StudioView({
                     )}
                   </div>
 
+                  {selectedBlueprint && (
+                    <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 text-[11px] text-[var(--text-secondary)]">
+                      <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2">
+                        <Clock className="size-3.5 text-[var(--accent)]" />
+                        <strong className="tabular-nums text-[var(--text-primary)]">{formatDuration(selectedBlueprint.targetDurationSec)}</strong>
+                        <span>{selectedBlueprint.structure.length} {language === "tr" ? "blok" : "blocks"}</span>
+                        <ChevronDown className="ml-auto size-4 group-open:rotate-180" />
+                      </summary>
+                      <div className="space-y-1.5 px-3 pb-3">
+                        {selectedBlueprint.structure.map(block => (
+                          <div key={block.id} className="flex justify-between gap-2">
+                            <span className="break-words">{block.label}</span>
+                            <span className="shrink-0 tabular-nums">{block.durationSec ? formatDuration(block.durationSec) : "—"}</span>
+                          </div>
+                        ))}
+                        <p className="max-h-20 overflow-y-auto whitespace-pre-wrap break-words border-t border-[var(--border-subtle)] pt-2">{selectedBlueprint.rulesText}</p>
+                      </div>
+                    </details>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--text-secondary)]">
+                    <span className="inline-flex items-center gap-1"><SlidersHorizontal className="size-3.5" />{dict.studio.step2.paceLabel}</span>
+                    <div className="flex flex-1 rounded-lg bg-[var(--bg-elevated)] p-1">
+                      {(["fast", "balanced", "story"] as const).map(pace => (
+                        <button key={pace} type="button" aria-pressed={(approvedAdvice?.pace ?? aiPace) === pace} onClick={() => { setAdvice(null); setAiPace(pace); }}
+                          className="flex-1 rounded-md px-2 py-1 font-medium hover:text-[var(--text-primary)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]">
+                          {dict.pace[pace]}
+                        </button>
+                      ))}
+                    </div>
+                    {aiFormat === "shorts" && (
+                      <label className="flex w-full items-center justify-between">
+                        {dict.studio.step2.targetClipsLabel}
+                        <select className="rounded-lg bg-[var(--bg-elevated)] px-3 py-1" value={aiTargetClips} onChange={event => setAiTargetClips(Number(event.target.value))}>
+                          {Array.from({ length: 12 }, (_, i) => <option key={i}>{i + 1}</option>)}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+
                   {/* Optional Short Note Input */}
                   <div>
                     <input
@@ -1766,16 +1861,7 @@ export function StudioView({
                     />
                   </div>
 
-                  {/* Auto-Render Toggle */}
-                  <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[11.5px] font-medium text-[var(--text-primary)]">
-                    <input
-                      type="checkbox"
-                      checked={autoRender}
-                      onChange={(e) => setAutoRender(e.target.checked)}
-                      className="accent-check h-3.5 w-3.5 rounded"
-                    />
-                    <span className="truncate">{dict.studio.step2.autoRenderLabel}</span>
-                  </label>
+                  {controls}
 
                   {project.media.length === 0 && (
                     <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-600 dark:text-amber-400">
@@ -1807,26 +1893,52 @@ export function StudioView({
                         ) : (
                           <RefreshCw className="h-3 w-3" />
                         )}
-                        {activeAnalysis ? dict.studio.step2.reanalyzeBtn : "Analiz"}
+                        {activeAnalysis ? dict.studio.step2.reanalyzeBtn : dict.studio.step2.analyzeVideoBtn}
                       </button>
                     </div>
+                  )}
+
+                  {activeAnalysis && activeAnalysis.moments.length > 0 && (
+                    <details className="group text-[11px] text-[var(--text-secondary)]">
+                      <summary className="flex cursor-pointer list-none items-center gap-1.5">
+                        <ListVideo className="size-4 text-[var(--accent)]" />
+                        {language === "tr" ? "Sahneleri incele" : "Explore scenes"}
+                        <span className="ml-auto truncate text-[10px]">{analyzedModel}</span>
+                        <ChevronDown className="size-3.5 group-open:rotate-180" />
+                      </summary>
+                      <div className="my-2 flex flex-wrap gap-1">
+                        {(["all", "comedy", "action", "reaction", "story"] as const).map(kind => {
+                          const count = activeAnalysis.moments.filter(m => kind === "all" || m.kind === kind).length;
+                          return (
+                            <button type="button" key={kind} disabled={!count} aria-pressed={momentFilter === kind}
+                              onClick={() => setMomentFilter(kind)}
+                              className="rounded-md bg-[var(--bg-elevated)] px-2 py-1 disabled:opacity-50 aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]">
+                              {dict.studio.step2.momentKinds[kind]} {count}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div key={momentFilter} className="max-h-40 overflow-y-auto">
+                        {activeAnalysis.moments.filter(m => momentFilter === "all" || m.kind === momentFilter).map(m => (
+                          <button type="button" key={m.id} onClick={() => handleSeekAndPlay(m.startSec)}
+                            className="flex w-full items-center gap-2 border-t border-[var(--border-subtle)] py-2 text-left hover:text-[var(--accent)]">
+                            <Play className="size-3 shrink-0" />
+                            <span className="tabular-nums">{formatDuration(m.startSec)}</span>
+                            {m.turns?.length ? <span className="block max-h-28 overflow-auto">{m.turns.map((turn,i)=><span key={i} className="block break-words py-0.5 text-[var(--text-primary)]"><strong className={turn.role==="mic"?"text-[var(--accent)]":"text-[var(--text-secondary)]"}>{turn.speakerLabel}{turn.uncertain ? " (?)" : ""}</strong> {turn.text}</span>)}</span> : <span className="line-clamp-2">{m.transcript || dict.studio.step2.momentKinds[m.kind]}</span>}
+                            <span className="ml-auto tabular-nums">{m.score}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </details>
                   )}
 
                   {/* Dominant Crimson CTA + 1-line hint */}
                   <div className="space-y-1.5">
                     <button
                       type="button"
-                      disabled={busyAction === "ai" || isAiRunning || project.media.length === 0}
+                      disabled={busyAction === "ai" || isAiRunning || segmentsDirty || pkgDirty || isAnalyzingActive || project.media.length === 0}
                       onClick={() => {
-                        void onGenerateAi({
-                          format: aiFormat === "shorts" ? "shorts" : "long",
-                          targetClips: aiTargetClips,
-                          pace: aiPace,
-                          blueprintId: selectedBlueprintId || null,
-                          sourceMediaId: activeMedia?.id ?? null,
-                          note: aiNote.trim() || null,
-                          autoRender
-                        });
+                        generate(activeMedia?.id ?? null);
                       }}
                       className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
                     >
@@ -1929,18 +2041,12 @@ export function StudioView({
                     </select>
                   </div>
 
+                  {controls}
                   <button
                     type="button"
-                    disabled={busyAction === "ai" || isAiRunning}
+                    disabled={busyAction === "ai" || isAiRunning || segmentsDirty || pkgDirty}
                     onClick={() => {
-                      void onGenerateAi({
-                        format: "shorts",
-                        targetClips: aiTargetClips,
-                        pace: aiPace,
-                        blueprintId: shortsBlueprintId || null,
-                        sourceMediaId: activeMedia.id,
-                        note: aiNote.trim() || null
-                      });
+                      generate(activeMedia.id);
                     }}
                     className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-3 py-2.5 text-[12px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
                   >
@@ -2167,8 +2273,7 @@ export function StudioView({
 
                         {(() => {
                           const filteredMoments = activeAnalysis.moments
-                            .filter((m) => momentFilter === "all" || m.kind === momentFilter)
-                            .slice(0, 12);
+                            .filter((m) => momentFilter === "all" || m.kind === momentFilter);
                           if (filteredMoments.length === 0) {
                             return (
                               <p className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2.5 py-2 text-center text-[11px] text-[var(--text-muted)]">
@@ -2672,6 +2777,22 @@ export function StudioView({
                   <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                     {timelineSegments.length}
                   </span>
+                  {segmentsDraft.some(seg => seg.included) && (
+                    <button type="button" title={language === "tr" ? "Kurguyu izle" : "Preview edit"}
+                      aria-label={language === "tr" ? "Kurguyu izle" : "Preview edit"}
+                      onClick={() => { videoRef.current?.pause(); setPreview(segmentsDraft); }}
+                      className="flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2 py-1 text-[11px] font-semibold text-[var(--accent)]">
+                      <Play className="size-3.5"/><span className="hidden lg:inline">{language === "tr" ? "Önizle" : "Preview"}</span>
+                    </button>
+                  )}
+                  {timelineSegments.length > 0 && (
+                    <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-medium tabular-nums text-[var(--text-secondary)]">
+                      <Clock className="size-3 text-[var(--accent)]" />
+                      {language === "tr" ? "Kurgu" : "Edit"} {formatDuration(timelineSegments.reduce(
+                        (total, segment) => total + (segment.included ? Math.max(0, segment.endSec - segment.startSec) : 0), 0
+                      ))}
+                    </span>
+                  )}
                 </div>
                 <div className="hidden flex-1 items-center justify-between px-6 font-mono text-[10px] tabular-nums text-[var(--text-muted)] md:flex">
                   <span>00:00</span>

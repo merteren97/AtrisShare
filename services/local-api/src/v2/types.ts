@@ -411,6 +411,7 @@ export interface V2Segment {
   projectId: string;
   mediaId: string;
   parentMediaId: string | null;
+  zoomAtSec?: number | null;
   assetPath?: string | null;
   label: string;
   startSec: number;
@@ -425,6 +426,7 @@ export const segmentInputSchema = z.object({
   id: z.string().min(1).max(100).optional(),
   mediaId: z.string().min(1).max(100),
   parentMediaId: z.string().trim().min(1).max(120).nullable().optional(),
+  zoomAtSec: z.number().finite().nonnegative().nullable().optional(),
   assetPath: z.string().trim().min(1).max(1000).nullable().optional(),
   label: z.string().trim().min(1).max(200),
   startSec: z.number().finite().min(0),
@@ -591,11 +593,15 @@ export const aiGenerateSchema = z.object({
   blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
   sourceMediaId: z.string().trim().min(1).max(120).nullable().optional(),
   note: z.string().trim().max(1000).optional(),
+  visualReview: z.boolean().optional(),
+  reviewFirst: z.boolean().optional(),
+  approvedChannelId: z.string().trim().min(1).max(200).optional(),
+  shortTargetSec: z.number().int().min(10).max(60).optional(),
   autoRender: z.boolean().optional()
 }).strict();
 
 export const renderRequestSchema = z.object({
-  segmentIds: z.array(z.string().min(1).max(100)).min(1).max(64).optional(),
+  segmentIds: z.array(z.string().min(1).max(100)).min(1).max(100).optional(),
   aspectRatio: aspectRatioSchema.optional(),
   label: z.string().trim().min(1).max(120).optional()
 }).strict();

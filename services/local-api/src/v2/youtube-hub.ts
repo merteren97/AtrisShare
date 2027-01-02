@@ -2,6 +2,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { CredentialVault } from "../../../../packages/storage/src/vault.js";
 import { getQueueForStore, type SmartJobQueue } from "./queue.js";
+import {
+  buildRetentionReportUrl,
+  parseRetentionReport,
+  resolveRetentionDateRange,
+  type RawYouTubeAnalyticsReport,
+  type YouTubeRetentionCurve
+} from "./retention.js";
 import type { V2Store } from "./store.js";
 import type {
   ChannelAnalyticsResponse,
@@ -982,6 +989,54 @@ export class YouTubeHubService {
     if (!channel) throw new WorkspaceError(404, "channel_not_found");
     const videos = this.store.listChannelVideos(channelId);
     return buildChannelAnalyticsResponse(videos);
+  }
+
+  async getRetention(channelId: string, videoId: string): Promise<YouTubeRetentionCurve> {
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+
+    const cleanVideoId = typeof videoId === "string" ? videoId.trim() : "";
+    if (!cleanVideoId) throw new WorkspaceError(404, "video_not_found");
+
+    const ownedVideo = this.store
+      .listChannelVideos(channelId)
+      .find(v => v.youtubeVideoId === cleanVideoId);
+    if (!ownedVideo) {
+      throw new WorkspaceError(404, "video_not_found");
+    }
+
+    const tokens = await this.resolveValidTokens(channel);
+    const permissions = permissionsFromScopes(tokens.scopes);
+    if (!permissions.analytics) {
+      throw new WorkspaceError(403, "missing_analytics_permission");
+    }
+
+    const { startDate, endDate } = resolveRetentionDateRange(ownedVideo.publishedAt);
+    const url = buildRetentionReportUrl(ownedVideo.youtubeVideoId, startDate, endDate);
+    const res = await this.transport(url, {
+      headers: { Authorization: `Bearer ${tokens.accessToken}` }
+    });
+
+    if (res.status === 401) {
+      throw new WorkspaceError(401, "oauth_token_expired");
+    }
+    if (res.status === 403) {
+      throw new WorkspaceError(403, "missing_analytics_permission");
+    }
+    if (res.status === 404) {
+      throw new WorkspaceError(404, "retention_unavailable");
+    }
+    if (!res.ok) {
+      throw new WorkspaceError(502, "youtube_retention_fetch_failed");
+    }
+
+    const report = await res.json() as RawYouTubeAnalyticsReport;
+    return parseRetentionReport(report, {
+      channelId,
+      video: ownedVideo,
+      startDate,
+      endDate
+    });
   }
 
   async listChannelPlaylists(channelId: string): Promise<V2ChannelPlaylist[]> {

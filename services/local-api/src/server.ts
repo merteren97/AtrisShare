@@ -191,7 +191,7 @@ export async function startApi(options: ApiOptions = {}) {
 </body>
 </html>`); return;
       }
-      const isV2MediaStream = request.method === "GET" && /^\/api\/v2\/projects\/[^/]+\/(media|segments)\/[^/]+\/(stream|thumb)$/.test(url.pathname);
+      const isV2MediaStream = request.method === "GET" && (/^\/api\/v2\/sounds\/[a-f0-9-]{36}\/stream$/.test(url.pathname) || /^\/api\/v2\/projects\/[^/]+\/(media|segments)\/[^/]+\/(stream|thumb)$/.test(url.pathname));
       if ([...url.searchParams.keys()].some(key => /token|secret|authorization/i.test(key) &&
         !(key === "pageToken" && url.pathname === "/api/youtube/catalog") &&
         !(key === "token" && isV2MediaStream))) throw new WorkspaceError(400, "credentials_in_url");

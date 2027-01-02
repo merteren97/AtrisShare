@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  AudioLines,
+  BookText,
+  Captions,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -13,10 +16,12 @@ import {
   Loader2,
   Paperclip,
   Plus,
+  Repeat2,
   Sparkles,
   Trash2,
   Wand2,
-  X
+  X,
+  ZoomIn
 } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
 import {
@@ -27,6 +32,20 @@ import {
   pickVideoFilesNative,
   updateBlueprint
 } from "../lib/api.ts";
+import {
+  applyEditPreferences,
+  defaultEditPreferencesForKind,
+  EMPTY_EDIT_PREFERENCES,
+  formatGlossaryInput,
+  parseEditPreferences,
+  parseGlossaryInput,
+  stripEditPreferences,
+  type EditCaptions,
+  type EditPreferences,
+  type EditSfx,
+  type EditStyle
+} from "../lib/editPreferences.ts";
+import { SfxLibrary } from "./SfxLibrary.tsx";
 import type {
   BlueprintBlock,
   BlueprintBlockType,
@@ -98,8 +117,72 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
   const [structure, setStructure] = useState<BlueprintBlock[]>([]);
   const [audioSfxNotes, setAudioSfxNotes] = useState("");
   const [rulesText, setRulesText] = useState("");
+  const [editPrefs, setEditPrefs] = useState<EditPreferences>(EMPTY_EDIT_PREFERENCES);
+  const [glossaryDraft, setGlossaryDraft] = useState("");
+  const [captionsTouched, setCaptionsTouched] = useState(false);
   const [isDefault, setIsDefault] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const isTr = dict.blueprints.editor.cancel === "İptal";
+  const prefCopy = isTr
+    ? {
+        title: "Kurgu tercihleri",
+        hint: "Altyazı için yerel Whisper gerekir. Hafif efekt seçeneği uygun geçişlerde en fazla iki ses ekler.",
+        unset: "Varsayılan",
+        styleLabel: "Kurgu Stili",
+        styles: {
+          balanced: "Dengeli",
+          gaming: "Oyun",
+          dynamic: "Dinamik",
+          natural: "Doğal"
+        } as Record<EditStyle, string>,
+        captionsLabel: "Altyazı",
+        captions: {
+          off: "Kapalı",
+          important: "Önemli",
+          all: "Tümü"
+        } as Record<EditCaptions, string>,
+        sfxLabel: "Ses efektleri",
+        sfx: {
+          off: "Kapalı",
+          subtle: "Hafif"
+        } as Record<EditSfx, string>,
+        effectsLabel: "Video efektleri",
+        autoZoom: "Otomatik Zoom",
+        autoReplay: "Otomatik Tekrar",
+        glossaryLabel: "Sözlük",
+        glossaryPlaceholder: "AtrisShare, Whisper, özel terim (virgülle ayırın)",
+        glossaryHint: "İsteğe bağlı: özel isimler veya teknik terimler."
+      }
+    : {
+        title: "Edit preferences",
+        hint: "Captions require local Whisper. Subtle effects add up to two sounds at suitable cuts.",
+        unset: "Not set",
+        styleLabel: "Edit Style",
+        styles: {
+          balanced: "Balanced",
+          gaming: "Gaming",
+          dynamic: "Dynamic",
+          natural: "Natural"
+        } as Record<EditStyle, string>,
+        captionsLabel: "Captions",
+        captions: {
+          off: "Off",
+          important: "Important",
+          all: "All"
+        } as Record<EditCaptions, string>,
+        sfxLabel: "Sound effects",
+        sfx: {
+          off: "Off",
+          subtle: "Subtle"
+        } as Record<EditSfx, string>,
+        effectsLabel: "Video effects",
+        autoZoom: "Auto Punch Zoom",
+        autoReplay: "Auto Replay",
+        glossaryLabel: "Glossary",
+        glossaryPlaceholder: "AtrisShare, Whisper, custom term (comma-separated)",
+        glossaryHint: "Optional: proper nouns or domain terms."
+      };
 
   const loadBlueprints = useCallback(async () => {
     if (!channel?.id) {
@@ -124,10 +207,14 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
   const openCreateEditor = () => {
     setEditingId(null);
     setName("");
-    setKind("video");
-    setTargetDurationSec(1500);
-    setSplitMode("chapters");
-    setStructure([
+    const short = filter === "short";
+    setKind(short ? "short" : "video");
+    setTargetDurationSec(short ? 30 : 1500);
+    setSplitMode(short ? "single" : "chapters");
+    setStructure(short ? [
+      { ...makeEmptyBlock("cold_open", dict.blueprints.blockTypes.cold_open), durationSec: 3 },
+      { ...makeEmptyBlock("chapter", dict.blueprints.blockTypes.chapter), durationSec: 27 }
+    ] : [
       makeEmptyBlock("cold_open", dict.blueprints.blockTypes.cold_open),
       makeEmptyBlock("intro", dict.blueprints.blockTypes.intro),
       makeEmptyBlock("chapter", dict.blueprints.blockTypes.chapter),
@@ -135,6 +222,9 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     ]);
     setAudioSfxNotes("");
     setRulesText("");
+    setEditPrefs(defaultEditPreferencesForKind(short ? "short" : "video"));
+    setGlossaryDraft("");
+    setCaptionsTouched(false);
     setIsDefault(false);
     setEditorOpen(true);
   };
@@ -153,7 +243,11 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
       }))
     );
     setAudioSfxNotes(bp.audioSfxNotes);
-    setRulesText(bp.rulesText);
+    const parsedPrefs = parseEditPreferences(bp.rulesText);
+    setEditPrefs(parsedPrefs);
+    setGlossaryDraft(formatGlossaryInput(parsedPrefs.glossary));
+    setRulesText(stripEditPreferences(bp.rulesText));
+    setCaptionsTouched(true);
     setIsDefault(bp.isDefault);
     setEditorOpen(true);
   };
@@ -182,6 +276,10 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
           assetPath: b.assetPath?.trim() ? b.assetPath.trim() : null
         };
       });
+      const nextPrefs: EditPreferences = {
+        ...editPrefs,
+        glossary: parseGlossaryInput(glossaryDraft)
+      };
       const payload = {
         name: trimmed,
         kind,
@@ -189,7 +287,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
         splitMode,
         structure: normalizedStructure,
         audioSfxNotes,
-        rulesText,
+        rulesText: applyEditPreferences(rulesText, nextPrefs),
         isDefault
       };
       if (editingId) {
@@ -541,7 +639,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                     {bp.rulesText && (
                       <p className="line-clamp-2 rounded-lg bg-[var(--bg-elevated)]/50 px-2.5 py-1.5">
                         <span className="font-semibold text-[var(--text-primary)]">AI: </span>
-                        {bp.rulesText}
+                        {stripEditPreferences(bp.rulesText)}
                       </p>
                     )}
                   </div>
@@ -612,6 +710,12 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         setKind(next);
                         if (!editingId) {
                           setTargetDurationSec(next === "short" ? 30 : 1500);
+                          if (!captionsTouched) {
+                            setEditPrefs((prev) => ({
+                              ...prev,
+                              captions: defaultEditPreferencesForKind(next).captions
+                            }));
+                          }
                         }
                       }}
                       className="mt-1 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
@@ -795,6 +899,169 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         )}
                       </div>
                     ))}
+                  </div>
+                </div>
+
+                {/* Optional AI Edit Preferences */}
+                <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+                  <div className="space-y-0.5">
+                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {prefCopy.title}
+                    </span>
+                    <p className="text-[11px] text-[var(--text-muted)]">{prefCopy.hint}</p>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <Film className="size-3.5 text-[var(--accent)]"/> {prefCopy.styleLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        {([null, "balanced", "gaming", "dynamic", "natural"] as const).map((opt) => {
+                          const active = editPrefs.style === opt;
+                          return (
+                            <button
+                              key={opt ?? "unset"}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setEditPrefs((prev) => ({ ...prev, style: opt }))}
+                              className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {opt ? prefCopy.styles[opt] : prefCopy.unset}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                          <Captions className="size-3.5 text-[var(--accent)]"/> {prefCopy.captionsLabel}
+                        </span>
+
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {([null, "off", "important", "all"] as const).map((opt) => {
+                          const active = editPrefs.captions === opt;
+                          return (
+                            <button
+                              key={opt ?? "unset"}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                setCaptionsTouched(true);
+                                setEditPrefs((prev) => ({ ...prev, captions: opt }));
+                              }}
+                              className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {opt ? prefCopy.captions[opt] : prefCopy.unset}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <AudioLines className="size-3.5 text-[var(--accent)]"/> {prefCopy.sfxLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1">
+                        {([null, "off", "subtle"] as const).map((opt) => {
+                          const active = editPrefs.sfx === opt;
+                          return (
+                            <button
+                              key={opt ?? "unset"}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setEditPrefs((prev) => ({ ...prev, sfx: opt }))}
+                              className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {opt ? prefCopy.sfx[opt] : prefCopy.unset}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <ZoomIn className="size-3.5 text-[var(--accent)]"/> {prefCopy.effectsLabel}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={editPrefs.autoZoom}
+                          onClick={() =>
+                            setEditPrefs((prev) => ({ ...prev, autoZoom: !prev.autoZoom }))
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            editPrefs.autoZoom
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <ZoomIn className="h-3 w-3" />
+                          {prefCopy.autoZoom}
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={editPrefs.autoReplay}
+                          onClick={() =>
+                            setEditPrefs((prev) => ({ ...prev, autoReplay: !prev.autoReplay }))
+                          }
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                            editPrefs.autoReplay
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <Repeat2 className="h-3 w-3" />
+                          {prefCopy.autoReplay}
+                        </button>
+                      </div>
+                    </div>
+
+                    <SfxLibrary
+                      isTr={isTr}
+                      selectedId={editPrefs.customSoundId}
+                      gain={editPrefs.customSoundGain}
+                      onSelect={(id) =>
+                        setEditPrefs((prev) => ({ ...prev, customSoundId: id }))
+                      }
+                      onGainChange={(gain) =>
+                        setEditPrefs((prev) => ({ ...prev, customSoundGain: gain }))
+                      }
+                      onNotify={onNotify}
+                    />
+
+                    <label className="grid items-start gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 pt-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <BookText className="size-3.5 text-[var(--accent)]"/> {prefCopy.glossaryLabel}
+                      </span>
+                      <div className="space-y-1">
+                        <input
+                          type="text"
+                          value={glossaryDraft}
+                          onChange={(e) => setGlossaryDraft(e.target.value)}
+                          placeholder={prefCopy.glossaryPlaceholder}
+                          className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                        />
+                        <p className="text-[10.5px] text-[var(--text-muted)]">{prefCopy.glossaryHint}</p>
+                      </div>
+                    </label>
                   </div>
                 </div>
 

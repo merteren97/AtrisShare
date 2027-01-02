@@ -119,6 +119,7 @@ export class V2Store {
 
   private migrate(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS v2_sounds (id TEXT PRIMARY KEY, name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS v2_settings (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         workspace_root TEXT NOT NULL,
@@ -341,6 +342,7 @@ export class V2Store {
     this.ensureColumn("v2_media", "parent_media_id", "TEXT");
     this.ensureColumn("v2_media", "blueprint_id", "TEXT");
     this.ensureColumn("v2_segments", "parent_media_id", "TEXT");
+    this.ensureColumn("v2_segments", "zoom_at_sec", "REAL");
     this.ensureColumn("v2_segments", "asset_path", "TEXT");
     this.ensureColumn("v2_revisions", "segment_label", "TEXT");
 
@@ -755,6 +757,33 @@ export class V2Store {
     };
   }
 
+  listSounds() {
+    return this.db.prepare("SELECT id, name FROM v2_sounds ORDER BY rowid DESC").all() as Array<{id:string; name:string}>;
+  }
+
+  addSound(id: string, name: string) {
+    this.db.prepare("INSERT INTO v2_sounds (id,name) VALUES (?,?)").run(id,name);
+  }
+
+  removeSound(id: string) {
+    this.db.prepare("DELETE FROM v2_sounds WHERE id = ?").run(id);
+  }
+
+  editHistory(channelId: string) {
+    // Only explicit decisions count. Automatic renders are not user feedback.
+    const rows = this.db.prepare(`
+      SELECT json_extract(j.result_json, '$.format') AS format,
+             json_extract(j.payload_json, '$.pacing') AS pace,
+             json_extract(j.result_json, '$.decision') AS decision
+      FROM v2_jobs j JOIN v2_projects p ON p.id = j.project_id AND p.channel_id = j.channel_id
+      WHERE j.channel_id = ? AND j.kind = 'ai_generate' AND j.status = 'completed'
+        AND json_valid(j.result_json) AND json_valid(j.payload_json)
+        AND json_extract(j.result_json, '$.decision') IN ('accepted', 'dismissed')
+      ORDER BY j.updated_at DESC, j.rowid DESC LIMIT 40
+    `).all(channelId);
+    return rows.map(row => ({format:row.format, pace:row.pace, decision:row.decision}));
+  }
+
   listChannelVideos(channelId: string): V2ChannelVideo[] {
     const rows = this.db.prepare(
       "SELECT * FROM v2_channel_videos WHERE channel_id = ? ORDER BY views DESC, published_at DESC, rowid DESC"
@@ -1114,6 +1143,7 @@ export class V2Store {
       projectId: String(r.project_id),
       mediaId: String(r.media_id),
       parentMediaId: r.parent_media_id ? String(r.parent_media_id) : null,
+      zoomAtSec: r.zoom_at_sec == null ? null : Number(r.zoom_at_sec),
       assetPath: r.asset_path ? String(r.asset_path) : null,
       label: String(r.label),
       startSec: Number(r.start_sec),
@@ -1152,10 +1182,43 @@ export class V2Store {
     return this.getSegment(projectId, segmentId);
   }
 
+  decideEdit(projectId: string, jobId: string, accept: boolean): V2ProjectDetail | null {
+    this.db.exec("BEGIN IMMEDIATE");
+    let committed = false;
+    try {
+      const project = this.getProject(projectId);
+      const job = this.getJob(jobId);
+      if (!project || job?.projectId !== projectId || job.kind !== "ai_generate" ||
+          job.status !== "completed" || !job.resultJson) return null;
+      const result = JSON.parse(job.resultJson);
+      const plan = result.proposal;
+      if (!plan) return null;
+      if (accept) {
+        if (project.updatedAt !== plan.baseUpdatedAt || project.channelId !== job.channelId ||
+            !plan.segments.length || plan.segments.some((seg: V2Segment) =>
+              !project.media.some(media => media.id === seg.mediaId))) return null;
+        result.editSegmentIds = this.replaceSegments(projectId, plan.segments).map(segment => segment.id);
+        this.updateProject(projectId, {
+          format: result.format, aspectRatio: result.aspectRatio, youtubePackage: plan.youtubePackage
+        });
+      }
+      delete result.proposal;
+      result.decision = accept ? "accepted" : "dismissed";
+      this.db.prepare("UPDATE v2_jobs SET result_json = ?, updated_at = ? WHERE id = ?")
+        .run(JSON.stringify(result), now(), jobId);
+      this.db.exec("COMMIT");
+      committed = true;
+      return this.getProject(projectId);
+    } finally {
+      if (!committed) this.db.exec("ROLLBACK");
+    }
+  }
+
   replaceSegments(projectId: string, segments: Array<{
     id?: string | undefined;
     mediaId: string;
     parentMediaId?: string | null | undefined;
+    zoomAtSec?: number | null | undefined;
     assetPath?: string | null | undefined;
     label: string;
     startSec: number;
@@ -1167,14 +1230,14 @@ export class V2Store {
   }>): V2Segment[] {
     this.db.prepare("DELETE FROM v2_segments WHERE project_id = ?").run(projectId);
     const insert = this.db.prepare(`
-      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, asset_path, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, asset_path, zoom_at_sec, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!;
       const id = seg.id ?? randomUUID();
       insert.run(
-        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.assetPath ?? null, seg.label, seg.startSec, seg.endSec,
+        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.assetPath ?? null, seg.zoomAtSec ?? null, seg.label, seg.startSec, seg.endSec,
         seg.aspectRatio, seg.hookScore, seg.included ? 1 : 0, i
       );
     }

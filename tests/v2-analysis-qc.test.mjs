@@ -5,13 +5,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  ANALYSIS_VERSION,
   analyzeMedia,
+  applyTranscriptScoring,
+  buildWhisperPrompt,
+  classifyMomentStage,
   cleanWhisperTranscript,
   computeBaseScore,
+  diarizeMixedTrackSegments,
+  formatTurnsForPrompt,
   listInstalledWhisperModels,
   loadCachedAnalysis,
+  mergeAndOrderTurns,
+  normalizeTurkishText,
+  normalizeVocabulary,
+  parseWhisperTimestampedOutput,
   pickPrimaryKind,
-  resolveWhisperModelPath
+  resolveSpeakerTracks,
+  resolveWhisperModelPath,
+  selectLongFormHighlights
 } from "../dist/services/local-api/src/v2/media-analyzer.js";
 import {
   inspectRenderedMedia,
@@ -365,6 +377,321 @@ describe("v2 media-analyzer", () => {
     assert.equal(comedyActive.score - comedyLow.score, 8);
   });
 
+  it("applyTranscriptScoring handles Turkish case-folding, Unicode boundaries, graded hits, and soft filler guard", () => {
+    assert.equal(normalizeTurkishText("İSTANBUL IŞIK ŞAKA ÖLDÜ"), "istanbul ışık şaka öldü");
+
+    // Turkish non-ASCII boundary words (şaka, öldü, koş, kaç, çünkü, önce)
+    const comedyScored = applyTranscriptScoring(
+      { comedy: 30, action: 20, reaction: 25, story: 20 },
+      ["dialogue_turn"],
+      "ŞAKA MI BU? İnanılmaz komik, patladım haha!",
+      true
+    );
+    assert.equal(comedyScored.kind, "comedy");
+    assert.ok(comedyScored.reasons.includes("whisper_laughter"));
+    assert.ok(comedyScored.reasons.includes("speech_funny"));
+    assert.ok(comedyScored.scores.comedy >= 90);
+
+    // Multiple action cues score higher than a single cue
+    const singleAction = applyTranscriptScoring(
+      { comedy: 10, action: 30, reaction: 20, story: 10 },
+      [],
+      "Kaç!",
+      false
+    );
+    const multiAction = applyTranscriptScoring(
+      { comedy: 10, action: 30, reaction: 20, story: 10 },
+      [],
+      "KOŞ, KAÇ! ÖLDÜK, PATLIYOR, YARDIM!",
+      false
+    );
+    assert.ok(singleAction.reasons.includes("speech_action"));
+    assert.ok(multiAction.reasons.includes("speech_action"));
+    assert.ok(multiAction.scores.action > singleAction.scores.action);
+
+    // Soft filler alone without comedy context does NOT trigger speech_funny
+    const fillerOnly = applyTranscriptScoring(
+      { comedy: 20, action: 20, reaction: 20, story: 20 },
+      [],
+      "lan abi bana göre tamam",
+      false
+    );
+    assert.ok(!fillerOnly.reasons.includes("speech_funny"));
+    assert.equal(fillerOnly.scores.comedy, 20);
+
+    // Story Turkish boundary words (önce, çünkü, başardık)
+    const storyScored = applyTranscriptScoring(
+      { comedy: 10, action: 10, reaction: 10, story: 20 },
+      [],
+      "Önce plan yaptık çünkü görev zordu, sonunda başardık!",
+      false
+    );
+    assert.ok(storyScored.reasons.includes("speech_story"));
+    assert.ok(storyScored.scores.story >= 50);
+  });
+
+  it("classifyMomentStage and selectLongFormHighlights handle 3h -> 25-30m edits with 8-act coverage, story links, and repeat suppression", () => {
+    assert.equal(classifyMomentStage({ kind: "story", transcript: "Sonunda başardık!", reasons: [] }), "outcome");
+    assert.equal(classifyMomentStage({ kind: "story", transcript: "Bir daha deneyelim", reasons: [] }), "retry");
+    assert.equal(classifyMomentStage({ kind: "story", transcript: "Önce hedef belirleyip plan yapalım", reasons: [] }), "setup");
+    assert.equal(classifyMomentStage({ kind: "comedy", transcript: "Ne yaptın ya", reasons: [] }), "reaction");
+    assert.equal(classifyMomentStage({ kind: "action", transcript: "Kapı açıldı", reasons: [] }), "event");
+
+    const makeMoment = (id, startSec, endSec, score, kind, transcript, overrides = {}) => ({
+      id,
+      startSec,
+      endSec,
+      peakSec: (startSec + endSec) / 2,
+      kind,
+      score,
+      scores: {
+        comedy: kind === "comedy" ? score : 25,
+        action: kind === "action" ? score : 25,
+        reaction: kind === "reaction" ? score : 25,
+        story: kind === "story" ? score : 25,
+        ...(overrides.scores ?? {})
+      },
+      lowMotion: overrides.lowMotion ?? false,
+      transcript,
+      reasons: overrides.reasons ?? []
+    });
+
+    const threeHours = 10800;
+    const moments = [];
+    // Populate 8 acts across 3h with 15 moments each (120 total, ~24s each)
+    for (let act = 0; act < 8; act += 1) {
+      const base = act * 1350 + 60;
+      for (let j = 0; j < 15; j += 1) {
+        const start = base + j * 80;
+        const kind = j % 3 === 0 ? "comedy" : j % 3 === 1 ? "action" : "story";
+        // Put high scores in act 0 so a naive top-N selector would starve later acts
+        const score = act === 0 ? 85 - j : 72 - (j % 10);
+        moments.push(
+          makeMoment(`m-${act}-${j}`, start, start + 24, score, kind, `Benzersiz sahne içerik act ${act} kesit ${j}`)
+        );
+      }
+    }
+
+    // Add a setup -> outcome pair in act 5 (setup just before outcome, lower raw score)
+    moments.push(
+      makeMoment("setup-pair", 7000, 7022, 40, "story", "Önce plan yapalım hedef kapıyı açmak")
+    );
+    moments.push(
+      makeMoment("outcome-pair", 7045, 7069, 92, "story", "Sonunda başardık görevi tamamladık!")
+    );
+
+    // Add repeated hallucination/catchphrase lines with high score
+    const repeatedText = "Bu aynı tekrarlanan uzun altyazı cümlesi test için burada";
+    moments.push(makeMoment("rep-1", 4000, 4024, 91, "comedy", repeatedText));
+    moments.push(makeMoment("rep-2", 4060, 4084, 90, "comedy", repeatedText));
+    moments.push(makeMoment("rep-3", 4120, 4144, 89, "comedy", repeatedText));
+
+    const targetSeconds = 1650; // 27.5 minutes (inside 25-30m range)
+    const selected = selectLongFormHighlights(moments, {
+      durationSec: threeHours,
+      targetSeconds,
+      intent: "comedy",
+      preferActiveMotion: true,
+      minGapSec: 2
+    });
+
+    const totalSec = selected.reduce((sum, m) => sum + (m.endSec - m.startSec), 0);
+    assert.ok(totalSec <= targetSeconds, `totalSec ${totalSec} exceeded targetSeconds ${targetSeconds}`);
+    assert.ok(totalSec >= 1500, `expected >= 25m edit, got ${totalSec}s`);
+
+    // Strictly chronological & non-overlapping
+    for (let i = 1; i < selected.length; i += 1) {
+      assert.ok(selected[i].startSec >= selected[i - 1].endSec + 2);
+    }
+
+    // All 8 acts represented
+    const coveredActs = new Set(selected.map((m) => Math.floor(m.peakSec / 1350)));
+    assert.equal(coveredActs.size, 8, `expected all 8 acts covered, got ${[...coveredActs].join(",")}`);
+
+    // Story link attached setup-pair before outcome-pair
+    assert.ok(selected.some((m) => m.id === "outcome-pair"));
+    assert.ok(selected.some((m) => m.id === "setup-pair"));
+
+    // Repeat suppression: rep-2 and rep-3 should not crowd out unique moments when budget is tight
+    const tightSelected = selectLongFormHighlights(moments, {
+      durationSec: threeHours,
+      targetSeconds: 480, // 8 minutes
+      intent: "comedy"
+    });
+    const repCount = tightSelected.filter((m) => m.transcript === repeatedText).length;
+    assert.ok(repCount <= 1, `expected repeat suppression to keep at most 1 repeated line, got ${repCount}`);
+  });
+
+  it("selectLongFormHighlights merges tightly related overlapping Turkish setup/reply pairs within budget without duplicating dialogue", () => {
+    const makeMoment = (id, startSec, endSec, score, kind, transcript, overrides = {}) => ({
+      id,
+      startSec,
+      endSec,
+      peakSec: overrides.peakSec ?? (startSec + endSec) / 2,
+      kind,
+      score,
+      scores: {
+        comedy: kind === "comedy" ? score : 25,
+        action: kind === "action" ? score : 25,
+        reaction: kind === "reaction" ? score : 25,
+        story: kind === "story" ? score : 25,
+        ...(overrides.scores ?? {})
+      },
+      lowMotion: false,
+      transcript,
+      reasons: overrides.reasons ?? []
+    });
+
+    // Backward merge: punchline/reaction seeds first, setup 20s earlier (22s windows overlap 2s)
+    const setupReply = [
+      makeMoment(
+        "setup-1",
+        100,
+        122,
+        72,
+        "story",
+        "Önce kapıyı yavaşça açmayı deneyelim",
+        { peakSec: 110 }
+      ),
+      makeMoment(
+        "reply-1",
+        120,
+        142,
+        92,
+        "comedy",
+        "açmayı deneyelim dedik kapı patladı haha!",
+        { peakSec: 130, reasons: ["whisper_laughter"] }
+      )
+    ];
+    const setupOrig = { ...setupReply[0] };
+    const replyOrig = { ...setupReply[1] };
+
+    const merged = selectLongFormHighlights(setupReply, {
+      durationSec: 600,
+      targetSeconds: 60,
+      intent: "comedy",
+      minGapSec: 2
+    });
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].id, "reply-1");
+    assert.equal(merged[0].startSec, 100);
+    assert.equal(merged[0].endSec, 142);
+    assert.ok(merged[0].reasons.includes("context_merged"));
+    assert.equal(
+      merged[0].transcript,
+      "Önce kapıyı yavaşça açmayı deneyelim dedik kapı patladı haha!"
+    );
+    // Input moments must not be mutated
+    assert.deepEqual(setupReply[0], setupOrig);
+    assert.deepEqual(setupReply[1], replyOrig);
+
+    // Forward merge: setup seeds first, reaction punchline 20s later (2s overlap)
+    const forwardPair = [
+      makeMoment("setup-f", 100, 122, 92, "story", "Önce plan yaptık şimdi düğmeye basalım", {
+        peakSec: 110
+      }),
+      makeMoment("reply-f", 120, 142, 70, "comedy", "düğmeye basalım dedik ve her şey uçtu haha!", {
+        peakSec: 130,
+        reasons: ["whisper_laughter"]
+      })
+    ];
+    const forwardMerged = selectLongFormHighlights(forwardPair, {
+      durationSec: 600,
+      targetSeconds: 60,
+      intent: "story",
+      minGapSec: 2
+    });
+    assert.equal(forwardMerged.length, 1);
+    assert.equal(forwardMerged[0].startSec, 100);
+    assert.equal(forwardMerged[0].endSec, 142);
+    assert.equal(
+      forwardMerged[0].transcript,
+      "Önce plan yaptık şimdi düğmeye basalım dedik ve her şey uçtu haha!"
+    );
+
+    // Plain Turkish dialogue event + reaction merge when both have transcripts
+    const eventReaction = [
+      makeMoment("ev-1", 200, 222, 65, "action", "Kanka bu köprü kesin sağlam duruyor", {
+        peakSec: 210
+      }),
+      makeMoment("re-1", 220, 242, 90, "comedy", "sağlam duruyor dediği an çöktü şaka mı bu", {
+        peakSec: 230
+      })
+    ];
+    const evMerged = selectLongFormHighlights(eventReaction, {
+      durationSec: 600,
+      targetSeconds: 60,
+      minGapSec: 2
+    });
+    assert.equal(evMerged.length, 1);
+    assert.equal(evMerged[0].startSec, 200);
+    assert.equal(evMerged[0].endSec, 242);
+    assert.equal(
+      evMerged[0].transcript,
+      "Kanka bu köprü kesin sağlam duruyor dediği an çöktü şaka mı bu"
+    );
+
+    // Budget guard: do not merge if expanded duration exceeds targetSeconds
+    const tightBudget = selectLongFormHighlights(setupReply, {
+      durationSec: 600,
+      targetSeconds: 30,
+      intent: "comedy",
+      minGapSec: 2
+    });
+    assert.equal(tightBudget.length, 1);
+    assert.equal(tightBudget[0].startSec, 120);
+    assert.equal(tightBudget[0].endSec, 142);
+
+    // Overlap guard: > 8s overlap must not merge
+    const heavyOverlap = selectLongFormHighlights(
+      [
+        makeMoment("h-1", 100, 122, 70, "story", "Önce şu planı bir konuşalım"),
+        makeMoment("h-2", 110, 132, 90, "comedy", "Şaka mı bu ne oldu haha!")
+      ],
+      { durationSec: 600, targetSeconds: 80, minGapSec: 2 }
+    );
+    assert.equal(heavyOverlap.length, 1);
+    assert.equal(heavyOverlap[0].id, "h-2");
+
+    // Span guard: merged span > 60s must not merge
+    const tooLong = selectLongFormHighlights(
+      [
+        makeMoment("l-1", 100, 135, 70, "story", "Önce uzun bir hazırlık planı yaptık"),
+        makeMoment("l-2", 133, 168, 90, "comedy", "Sonunda patladık gülmekten haha!")
+      ],
+      { durationSec: 600, targetSeconds: 120, minGapSec: 2 }
+    );
+    assert.equal(tooLong.length, 1);
+    assert.equal(tooLong[0].id, "l-2");
+
+    // Duplicate transcript guard: identical long dialogue must not merge
+    const dupLine = "Aynı tekrarlanan uzun türkçe cümle burada duruyor";
+    const dupResult = selectLongFormHighlights(
+      [
+        makeMoment("d-1", 100, 122, 70, "story", dupLine),
+        makeMoment("d-2", 120, 142, 90, "comedy", dupLine)
+      ],
+      { durationSec: 600, targetSeconds: 80, minGapSec: 2 }
+    );
+    assert.equal(dupResult.length, 1);
+    assert.equal(dupResult[0].id, "d-2");
+
+    // Neighbor minGapSec guard: expanded start must not collide with another selected clip
+    const neighborConflict = selectLongFormHighlights(
+      [
+        makeMoment("n-prev", 80, 101, 95, "action", "Koş kaç geliyor buradan!"),
+        makeMoment("n-setup", 100, 122, 68, "story", "Önce plan yapalım kapıya girelim"),
+        makeMoment("n-reply", 120, 142, 90, "comedy", "Kapıya girelim dedik patladı haha!")
+      ],
+      { durationSec: 600, targetSeconds: 120, minGapSec: 2 }
+    );
+    assert.ok(neighborConflict.every((m, idx, arr) => idx === 0 || m.startSec >= arr[idx - 1].endSec + 2));
+    assert.ok(neighborConflict.some((m) => m.id === "n-prev"));
+    assert.ok(neighborConflict.some((m) => m.id === "n-reply"));
+    const keptReply = neighborConflict.find((m) => m.id === "n-reply");
+    assert.equal(keptReply.startSec, 120);
+  });
+
   it("analyzeMedia + inspectRenderedMedia work on real synthetic FFmpeg video and hit cache", async (t) => {
     if (!FFMPEG_BIN || !FFPROBE_BIN) {
       t.skip("ffmpeg/ffprobe not available in PATH");
@@ -478,5 +805,237 @@ describe("v2 media-analyzer", () => {
 
     const qcCacheStat = await stat(join(projectDir, "metadata", "qc-synth-1.json"));
     assert.ok(qcCacheStat.size > 0);
+  });
+
+  it("speaker separation helpers handle OBS tracks, dynamic vocabulary prompt, timestamp parsing, and cache invalidation", async () => {
+    const trTracks = resolveSpeakerTracks([3, 2], "obs_game_discord_mic", "tr");
+    assert.deepEqual(trTracks, [
+      { trackIndex: 3, role: "mic", speakerId: "mic", label: "Sen" },
+      { trackIndex: 2, role: "discord", speakerId: "discord", label: "Discord" }
+    ]);
+    const enTracks = resolveSpeakerTracks([3, 1], "obs_discord_game_mic", "en");
+    assert.deepEqual(enTracks, [
+      { trackIndex: 3, role: "mic", speakerId: "mic", label: "You" },
+      { trackIndex: 1, role: "discord", speakerId: "discord", label: "Discord" }
+    ]);
+    const mixedTracks = resolveSpeakerTracks([0], "single", "tr");
+    assert.deepEqual(mixedTracks, [
+      { trackIndex: 0, role: "mixed", speakerId: "unknown", label: "Bilinmiyor" }
+    ]);
+
+    // Dynamic vocabulary sanitization, dedupe, and cache key stability
+    const v1 = normalizeVocabulary("Lethal Company, jester, JESTER, \n Bracken; <coil-head>");
+    const v2 = normalizeVocabulary("bracken, Lethal Company, coil-head, jester");
+    assert.equal(v1.terms.length, 4);
+    assert.equal(v1.key, v2.key);
+    assert.ok(v1.key.length > 0);
+    const promptTr = buildWhisperPrompt("tr", "Lethal Company, Bracken");
+    assert.ok(promptTr.includes("Terimler: Lethal Company, Bracken."));
+    const promptEn = buildWhisperPrompt("en", "Valorant, Spike");
+    assert.ok(promptEn.includes("Terms: Valorant, Spike."));
+    assert.equal(normalizeVocabulary("  ").key, "");
+
+    // Whisper timestamped output parsing & fallback
+    const parsed = parseWhisperTimestampedOutput(
+      [
+        "[00:00:01.200 --> 00:00:03.500]  (Gülüşmeler) Koş kanka!",
+        "[00:00:04.000 --> 00:00:06.100]  Altyazı M.K.",
+        "[00:00:07.000 --> 00:00:19.000]  Kapıyı kapat"
+      ].join("\n"),
+      10,
+      20,
+      cleanWhisperTranscript
+    );
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].startSec, 11.2);
+    assert.equal(parsed[0].endSec, 13.5);
+    assert.equal(parsed[0].hasLaughter, true);
+    assert.equal(parsed[0].text, "Koş kanka!");
+    assert.equal(parsed[1].startSec, 17);
+    assert.equal(parsed[1].endSec, 20); // clamped to windowEndSec
+
+    const fallback = parseWhisperTimestampedOutput("Sade metin çıktı", 5, 12, cleanWhisperTranscript);
+    assert.equal(fallback.length, 1);
+    assert.equal(fallback[0].startSec, 5);
+    assert.equal(fallback[0].endSec, 12);
+
+    // Ordering & prompt formatting
+    const ordered = mergeAndOrderTurns([
+      {
+        startSec: 12.2,
+        endSec: 14.0,
+        speakerId: "discord",
+        speakerLabel: "Discord",
+        role: "discord",
+        trackIndex: 2,
+        text: "Patladı!",
+        hasLaughter: true,
+        confidence: 0.92,
+        uncertain: false,
+        source: "separate_tracks"
+      },
+      {
+        startSec: 10.5,
+        endSec: 12.1,
+        speakerId: "mic",
+        speakerLabel: "Sen",
+        role: "mic",
+        trackIndex: 3,
+        text: "Sakın basma",
+        confidence: 0.92,
+        uncertain: false,
+        source: "separate_tracks"
+      }
+    ]);
+    const formatted = formatTurnsForPrompt(ordered, 900, "tr");
+    assert.ok(formatted.startsWith("[10.5-12.1] Sen: Sakın basma\n[12.2-14.0] Discord: Patladı! (gülüşme)"));
+
+    // Cache invalidation: legacy missing analysisVersion, vocabulary mismatch, diarizeMixedTrack mismatch
+    const workDir = await mkdtemp(join(tmpdir(), "atris-cache-compat-"));
+    cleanups.push(() => rm(workDir, { recursive: true, force: true }));
+    const mediaPath = join(workDir, "video.mp4");
+    await writeFile(mediaPath, "dummy-media");
+    const mediaStat = await stat(mediaPath);
+    const metaDir = join(workDir, "metadata");
+    await mkdir(metaDir, { recursive: true });
+    const cacheFile = join(metaDir, "analysis-m1.json");
+
+    const baseCache = {
+      schemaVersion: 2,
+      mediaId: "m1",
+      fileSize: mediaStat.size,
+      mtimeMs: mediaStat.mtimeMs,
+      audioProfile: "obs_game_discord_mic",
+      language: "tr",
+      whisperModel: "base",
+      waveform: [10],
+      moments: [],
+      stats: {
+        durationSec: 10,
+        tracksAnalyzed: [3, 2],
+        motionScanned: true,
+        whisperUsed: false,
+        whisperModelPath: null,
+        lowMotionFilteredCount: 0,
+        candidateCount: 0
+      },
+      analyzedAt: new Date().toISOString()
+    };
+
+    // Legacy cache (no analysisVersion) must be invalidated
+    await writeFile(cacheFile, JSON.stringify(baseCache));
+    assert.equal(
+      await loadCachedAnalysis(workDir, { id: "m1", filePath: mediaPath }, "obs_game_discord_mic", "tr", "base"),
+      null
+    );
+
+    // Current cache hits only when analysisVersion, vocabularyKey, and diarizeMixedTrack match
+    await writeFile(
+      cacheFile,
+      JSON.stringify({
+        ...baseCache,
+        analysisVersion: ANALYSIS_VERSION,
+        vocabularyKey: v1.key,
+        diarizeMixedTrack: true
+      })
+    );
+    assert.ok(
+      await loadCachedAnalysis(
+        workDir,
+        { id: "m1", filePath: mediaPath },
+        "obs_game_discord_mic",
+        "tr",
+        "base",
+        { vocabulary: "bracken, Lethal Company, coil-head, jester", diarizeMixedTrack: true }
+      )
+    );
+    assert.equal(
+      await loadCachedAnalysis(
+        workDir,
+        { id: "m1", filePath: mediaPath },
+        "obs_game_discord_mic",
+        "tr",
+        "base",
+        { vocabulary: "different game", diarizeMixedTrack: true }
+      ),
+      null
+    );
+    assert.equal(
+      await loadCachedAnalysis(
+        workDir,
+        { id: "m1", filePath: mediaPath },
+        "obs_game_discord_mic",
+        "tr",
+        "base",
+        { vocabulary: "Lethal Company, jester, bracken, coil-head", diarizeMixedTrack: false }
+      ),
+      null
+    );
+  });
+
+  it("diarizeMixedTrackSegments produces anonymous uncertain clusters on distinct tones and refuses uncertain homogeneous audio", () => {
+    function makePcm16Wav(sampleRate, segmentSpecs) {
+      const totalSamples = segmentSpecs.reduce((s, seg) => s + Math.floor(seg.durSec * sampleRate), 0);
+      const dataSize = totalSamples * 2;
+      const buf = Buffer.alloc(44 + dataSize);
+      buf.write("RIFF", 0, "ascii");
+      buf.writeUInt32LE(36 + dataSize, 4);
+      buf.write("WAVE", 8, "ascii");
+      buf.write("fmt ", 12, "ascii");
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20); // PCM
+      buf.writeUInt16LE(1, 22); // mono
+      buf.writeUInt32LE(sampleRate, 24);
+      buf.writeUInt32LE(sampleRate * 2, 28);
+      buf.writeUInt16LE(2, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write("data", 36, "ascii");
+      buf.writeUInt32LE(dataSize, 40);
+
+      let offset = 0;
+      for (const seg of segmentSpecs) {
+        const count = Math.floor(seg.durSec * sampleRate);
+        for (let i = 0; i < count; i += 1) {
+          const t = i / sampleRate;
+          const wave = Math.sin(2 * Math.PI * seg.freq * t) * seg.amp;
+          const sample = Math.max(-1, Math.min(1, wave));
+          buf.writeInt16LE(Math.round(sample * 32767), 44 + (offset + i) * 2);
+        }
+        offset += count;
+      }
+      return buf;
+    }
+
+    const distinctWav = makePcm16Wav(16000, [
+      { durSec: 1.0, freq: 120, amp: 0.45 },
+      { durSec: 1.0, freq: 260, amp: 0.35 },
+      { durSec: 1.0, freq: 122, amp: 0.44 },
+      { durSec: 1.0, freq: 258, amp: 0.36 }
+    ]);
+    const segs = [
+      { startSec: 10, endSec: 11, text: "Birinci", hasLaughter: false },
+      { startSec: 11, endSec: 12, text: "İkinci", hasLaughter: false },
+      { startSec: 12, endSec: 13, text: "Üçüncü", hasLaughter: false },
+      { startSec: 13, endSec: 14, text: "Dördüncü", hasLaughter: false }
+    ];
+    const distinct = diarizeMixedTrackSegments(segs, distinctWav, 10, "tr");
+    assert.equal(distinct.method, "mixed_audio_features");
+    assert.equal(distinct.speakerCount, 2);
+    assert.equal(distinct.uncertain, true);
+    assert.equal(distinct.turns[0].speakerId, "speaker_1");
+    assert.equal(distinct.turns[1].speakerId, "speaker_2");
+    assert.equal(distinct.turns[2].speakerId, "speaker_1");
+    assert.equal(distinct.turns[3].speakerId, "speaker_2");
+    assert.ok(distinct.turns.every((t) => t.uncertain === true && t.role === "anonymous"));
+    assert.ok(formatTurnsForPrompt(distinct.turns, 900, "tr").includes("Konuşmacı 1?: Birinci"));
+
+    const sameWav = makePcm16Wav(16000, [
+      { durSec: 1.0, freq: 160, amp: 0.4 },
+      { durSec: 1.0, freq: 160, amp: 0.4 }
+    ]);
+    const sameRes = diarizeMixedTrackSegments(segs.slice(0, 2), sameWav, 10, "en");
+    assert.equal(sameRes.method, "none");
+    assert.equal(sameRes.uncertain, true);
+    assert.ok(sameRes.turns.every((t) => t.speakerId === "unknown" && t.uncertain === true));
   });
 });

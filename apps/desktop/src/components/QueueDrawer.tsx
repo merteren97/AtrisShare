@@ -36,6 +36,7 @@ function jobTypeLabel(dict: Dictionary, type: string): string {
   if (type === "revise") return dict.queue.types.revise;
   if (type === "package_ai") return dict.queue.types.package_ai;
   if (type === "tool_install") return dict.queue.types.tool_install;
+  if (type === "analyze") return dict.studio.step2.analyzeVideoBtn;
   return type;
 }
 
@@ -306,7 +307,7 @@ export function QueueDrawer({
                   </p>
                 ) : (
                   <div className="space-y-2">
-                    {queue.recent.slice(0, 12).map((job) => renderJobCard(job, "recent"))}
+                    {queue.recent.map((job) => renderJobCard(job, "recent"))}
                   </div>
                 )}
               </section>

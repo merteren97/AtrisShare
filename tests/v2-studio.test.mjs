@@ -8,11 +8,15 @@ import { startApi } from "../dist/services/local-api/src/server.js";
 import { V2Store } from "../dist/services/local-api/src/v2/store.js";
 import { SmartJobQueue } from "../dist/services/local-api/src/v2/queue.js";
 import { YouTubeHubService, parseIsoDurationSec, buildChannelAnalyticsResponse } from "../dist/services/local-api/src/v2/youtube-hub.js";
-import { AiEngine } from "../dist/services/local-api/src/v2/ai-engine.js";
-import { WorkspaceManager } from "../dist/services/local-api/src/v2/workspace.js";
-import { parseAntigravityModels, parseOpenCodeModels } from "../dist/services/local-api/src/v2/ai-engine.js";
+import {
+  AiEngine,
+  buildSegmentsFromMedia,
+  shouldRejectLongFormCliSegments,
+  parseAntigravityModels,
+  parseOpenCodeModels
+} from "../dist/services/local-api/src/v2/ai-engine.js";
+import { WorkspaceManager, resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
 import { extractJsonObject } from "../dist/services/local-api/src/v2/ai-cli.js";
-import { resolveMediaToolBinary } from "../dist/services/local-api/src/v2/workspace.js";
 
 process.env.ATRIS_V2_DISABLE_CLI = "1";
 process.env.ATRIS_V2_DISABLE_WHISPER = "1";
@@ -70,6 +74,23 @@ describe("AtrisShare v2 backend API", () => {
     return { dir, ...api };
   }
 
+  it("imports a local effect, streams the normalized copy and removes it", {skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0}, async () => {
+    const {origin,token}=await boot();
+    const path="/api/v2/sounds";
+    const data=spawnSync("ffmpeg",["-v","error","-f","lavfi","-i","anoisesrc=d=0.25","-f","wav","pipe:1"]).stdout.toString("base64");
+    const call=(method,suffix="",body)=>request(origin,token,method,path+suffix,body);
+    assert.equal((await call("POST","",{name:"bad.wav",data:"aaaaaaaa"})).status,400);
+    const response=await call("POST","",{name:"test.wav",data});
+    assert.equal(response.status,201);
+    const item=await response.json();
+    assert.deepEqual(await (await call("GET")).json(),[item]);
+    const stream="/"+item.id+"/stream";
+    const bytes=Buffer.from(await (await call("GET",stream)).arrayBuffer());
+    assert.equal(bytes.toString("ascii",0,4),"RIFF");
+    assert.equal((await call("DELETE","/"+item.id)).status,200);
+    assert.equal((await call("GET",stream)).status,404);
+  });
+
   it("reads and updates v2 settings with isolated workspace root", async () => {
     const { dir, origin, token } = await boot();
 
@@ -81,6 +102,9 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(initial.language, "tr");
     assert.equal(initial.aiProvider, "auto");
     assert.equal(initial.workspaceRoot, join(dir, "workspace"));
+    assert.equal(typeof initial.mediaTools?.ffmpegAvailable, "boolean");
+    assert.equal(typeof initial.mediaTools?.ffprobeAvailable, "boolean");
+    assert.equal(typeof initial.mediaTools?.whisperAvailable, "boolean");
 
     const patchRes = await request(origin, token, "PATCH", "/api/v2/settings", {
       importMode: "move",
@@ -94,6 +118,7 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(updated.theme, "light");
     assert.equal(updated.language, "en");
     assert.equal(updated.aiProvider, "local");
+    assert.deepEqual(updated.mediaTools, initial.mediaTools);
   });
 
   it("supports project CRUD lifecycle and media copy/move/upload + 206 range streaming", async () => {
@@ -321,6 +346,46 @@ describe("AtrisShare v2 backend API", () => {
     assert.ok(detail.segments[0].hookScore >= 60);
     assert.ok(detail.youtubePackage.title.includes("#Shorts"));
     assert.ok(detail.youtubePackage.thumbnailDataUrl?.startsWith("data:image/svg+xml;base64,"));
+
+    // A review job must not overwrite a saved edit until explicitly accepted.
+    const root = "/api/v2/projects/" + project.id;
+    const generatePlan = async () => {
+      const response = await request(origin, token, "POST", root + "/ai/generate", {
+        format: "shorts", targetClips: 2, reviewFirst: true, autoRender: true
+      });
+      assert.equal(response.status, 202);
+      const queued = await response.json();
+      for (let i=0; i<80; i++) {
+        const { jobs } = await (await request(origin,token,"GET",root + "/jobs")).json();
+        const job = jobs.find(j => j.id === queued.id);
+        if (job?.status === "completed") {
+          const result = JSON.parse(job.resultJson);
+          assert.equal(result.proposal.segments.length, 2);
+          assert.equal(result.autoRenderJobId, null);
+          assert.equal(result.appliedStrategy, null);
+          return root + "/ai/" + queued.id;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail("review timed out");
+    };
+    const firstProposal = await generatePlan();
+    const stream = root + "/segments/" + encodeURIComponent("proposal:" + firstProposal.split("/").pop() + ":0") + "/stream";
+    const preview = await request(origin, token, "GET", stream);
+    assert.ok([200,206].includes(preview.status));
+    assert.equal(await preview.text(), "FAKE_VIDEO_DATA_FOR_AI");
+    assert.deepEqual((await (await request(origin,token,"GET",root)).json()).segments,detail.segments);
+    assert.equal((await request(origin,token,"POST",firstProposal+"/dismiss",{})).status,200);
+    assert.equal((await request(origin,token,"POST",firstProposal+"/accept",{})).status,409);
+    assert.equal((await request(origin, token, "GET", stream)).status,404);
+    const staleProposal = await generatePlan();
+    const validProposal = await generatePlan();
+    const accepted = await request(origin,token,"POST",validProposal+"/accept",{});
+    assert.equal(accepted.status,200);
+    assert.equal((await accepted.json()).segments.length,2);
+    assert.equal((await request(origin,token,"POST",validProposal+"/accept",{})).status,409);
+    assert.equal((await request(origin,token,"POST",staleProposal+"/accept",{})).status,409);
+    assert.equal((await request(origin,token,"POST",root+"/ai/generate",{approvedChannelId:"foreign"})).status,409);
 
     // Update segments via PATCH
     const updatedSegs = detail.segments.map((s, idx) => ({
@@ -1503,7 +1568,7 @@ describe("AtrisShare v2 backend API", () => {
       hasAudio: true
     });
 
-    const aiJob = ai.startAiGeneration(proj.id, { format: "shorts", targetClips: 2, pacing: "fast", language: "tr", autoRender: false });
+    const aiJob = ai.startAiGeneration(proj.id, { format: "shorts", targetClips: 2, pacing: "fast", language: "tr", autoRender: false, approvedChannelId: stratCh.id });
     for (let i = 0; i < 40; i++) {
       const cur = store.getJob(aiJob.id);
       if (cur && (cur.status === "completed" || cur.status === "failed")) break;
@@ -1527,6 +1592,14 @@ describe("AtrisShare v2 backend API", () => {
     }
     const afterPkg = store.getProject(proj.id);
     assert.ok(afterPkg.youtubePackage.tags.includes("rust"));
+    assert.deepEqual(store.editHistory(stratCh.id), []);
+    const review = ai.startAiGeneration(proj.id, {format:"shorts", targetClips:1, pacing:"balanced", reviewFirst:true});
+    for (let i=0; i<80 && store.getJob(review.id)?.status !== "completed"; i++) {
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    assert.ok(store.decideEdit(proj.id, review.id, true));
+    assert.deepEqual(store.editHistory(stratCh.id), [{format:"shorts",pace:"balanced",decision:"accepted"}]);
+    assert.deepEqual(store.editHistory("other"), []);
   });
 
   it("supports channel blueprints CRUD, auto-seeding, AI generation from analytics, and delete cleanup", async () => {
@@ -2329,7 +2402,10 @@ describe("AtrisShare v2 backend API", () => {
       whisperModel: "small"
     });
     assert.equal(patchSmall.status, 200);
-    assert.equal((await patchSmall.json()).whisperModel, "small");
+    const patchedSmall = await patchSmall.json();
+    assert.equal(patchedSmall.whisperModel, "small");
+    assert.equal(patchedSmall.mediaTools.whisperModel, "small");
+    assert.deepEqual(patchedSmall.mediaTools.installedWhisperModels, []);
 
     const afterGet = await (await request(origin, token, "GET", "/api/v2/settings")).json();
     assert.equal(afterGet.whisperModel, "small");
@@ -2339,7 +2415,9 @@ describe("AtrisShare v2 backend API", () => {
       whisperModel: "base"
     });
     assert.equal(patchBase.status, 200);
-    assert.equal((await patchBase.json()).whisperModel, "base");
+    const patchedBase = await patchBase.json();
+    assert.equal(patchedBase.whisperModel, "base");
+    assert.equal(patchedBase.mediaTools.whisperModel, "base");
 
     const invalidRes = await request(origin, token, "PATCH", "/api/v2/settings", {
       whisperModel: "nonexistent-model"
@@ -2399,5 +2477,277 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(updated.youtubePackage.thumbnailOptions[0].style, "frame");
     assert.ok(updated.youtubePackage.thumbnailOptions[0].dataUrl.startsWith("data:image/jpeg;base64,"));
     assert.ok(updated.youtubePackage.thumbnailDataUrl.startsWith("data:image/jpeg;base64,"));
+  });
+
+  it("expands single-mode long blueprint (cold_open 30s + intro 6s asset + chapter 1764s) into 25-30m multi-highlight edit and guards AI override", async () => {
+    const dir = await createTempDir();
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const introFile = join(dir, "channel-intro.mp4");
+    await writeFile(introFile, Buffer.from("INTRO_MP4_PLACEHOLDER"));
+
+    const threeHours = 10800;
+    const moments = [];
+    for (let act = 0; act < 8; act += 1) {
+      const base = act * 1350 + 60;
+      for (let j = 0; j < 15; j += 1) {
+        const startSec = base + j * 80;
+        const endSec = startSec + 24;
+        const kind = j % 3 === 0 ? "comedy" : j % 3 === 1 ? "action" : "story";
+        const score = act === 0 ? 88 - j : 75 - (j % 10);
+        moments.push({
+          id: `m-${act}-${j}`,
+          startSec,
+          endSec,
+          peakSec: (startSec + endSec) / 2,
+          kind,
+          score,
+          scores: {
+            comedy: kind === "comedy" ? score : 25,
+            action: kind === "action" ? score : 25,
+            reaction: kind === "reaction" ? score : 25,
+            story: kind === "story" ? score : 25
+          },
+          lowMotion: false,
+          transcript: `Benzersiz kesit act ${act} item ${j}`,
+          reasons: []
+        });
+      }
+    }
+
+    const analysis = {
+      schemaVersion: 2,
+      mediaId: "m-3h",
+      fileSize: 1024 * 1024,
+      mtimeMs: Date.now(),
+      audioProfile: "auto",
+      language: "tr",
+      waveform: [],
+      moments,
+      stats: {
+        durationSec: threeHours,
+        tracksAnalyzed: [0],
+        motionScanned: true,
+        whisperUsed: false,
+        whisperModelPath: null,
+        lowMotionFilteredCount: 0,
+        candidateCount: moments.length
+      },
+      analyzedAt: new Date().toISOString()
+    };
+
+    const blueprint = {
+      id: "bp-single-long",
+      channelId: "ch-1",
+      name: "30dk Single Mode Blueprint",
+      kind: "video",
+      targetDurationSec: 1800,
+      splitMode: "single",
+      structure: [
+        { id: "b-cold", type: "cold_open", label: "Cold Open", durationSec: 30, notes: "En komik an" },
+        { id: "b-intro", type: "intro", label: "Intro", durationSec: 6, notes: "Kanal intro", assetPath: introFile },
+        { id: "b-ch", type: "chapter", label: "Ana Bölüm", durationSec: 1764, notes: "25-30 dk highlight" }
+      ],
+      rulesText: "25-30 dk",
+      audioSfxNotes: "",
+      isDefault: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    const media = [{
+      id: "m-3h",
+      projectId: "p-1",
+      filename: "stream.mp4",
+      originalName: "stream.mp4",
+      filePath: join(dir, "stream.mp4"),
+      mimeType: "video/mp4",
+      bytes: 1024 * 1024,
+      durationSec: threeHours,
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      hasAudio: true,
+      hasThumbnail: false,
+      role: "raw",
+      parentMediaId: null,
+      blueprintId: null,
+      createdAt: new Date().toISOString()
+    }];
+
+    const segments = buildSegmentsFromMedia(
+      media,
+      3,
+      "long",
+      "balanced",
+      "tr",
+      null,
+      blueprint,
+      media[0].id,
+      analysis
+    );
+
+    assert.ok(segments.length >= 60, `expected many combined highlights, got ${segments.length}`);
+    assert.ok(segments.length <= 96, `expected <= 96 segments, got ${segments.length}`);
+
+    const montage = buildSegmentsFromMedia(media, 3, "long", "balanced", "tr", null,
+      { ...blueprint, rulesText: "Önizlemede 2-3 farklı sahne kullan." }, media[0].id, analysis);
+    assert.equal(montage[3].assetPath, introFile);
+    for (const shot of montage.slice(0, 3)) {
+      assert.ok(analysis.moments.some(m => m.peakSec >= shot.startSec && m.peakSec < shot.endSec));
+    }
+    assert.equal(new Set(montage.slice(0, 3).map(seg => seg.startSec)).size, 3);
+    assert.equal(montage.slice(0, 3).reduce((sum, seg) => sum + seg.endSec - seg.startSec, 0), 30);
+
+    // Exact blueprint ordering: cold_open -> intro asset -> chronological highlights
+    assert.equal(segments[0].label, "Cold Open");
+    assert.equal(segments[0].assetPath, null);
+    assert.ok(segments[0].endSec - segments[0].startSec <= 30);
+
+    assert.equal(segments[1].label, "Intro");
+    assert.equal(segments[1].assetPath, introFile);
+    assert.equal(segments[1].startSec, 0);
+    assert.equal(segments[1].endSec, 6);
+
+    const bodySegments = segments.slice(2);
+    assert.ok(bodySegments.length >= 58);
+    assert.ok(bodySegments.every(s => !s.assetPath && (s.endSec - s.startSec) <= 120));
+
+    // Strictly sequential orderIndex and chronological non-overlapping body segments
+    for (let i = 0; i < segments.length; i += 1) {
+      assert.equal(segments[i].orderIndex, i);
+    }
+    for (let i = 1; i < bodySegments.length; i += 1) {
+      assert.ok(
+        bodySegments[i].startSec >= bodySegments[i - 1].endSec,
+        `expected chronological non-overlapping highlights at index ${i}`
+      );
+    }
+
+    // All 8 acts covered in body
+    const coveredActs = new Set(bodySegments.map(s => Math.floor(((s.startSec + s.endSec) / 2) / 1350)));
+    assert.equal(coveredActs.size, 8, `expected all 8 acts covered, got ${[...coveredActs].join(",")}`);
+
+    // Total duration reaches 25-30 minutes
+    const totalSec = segments.reduce((sum, s) => sum + (s.endSec - s.startSec), 0);
+    assert.ok(totalSec >= 1500 && totalSec <= 1800, `expected 1500..1800s total, got ${totalSec}s`);
+
+    // AI override guard rejects degenerate CLI outputs and accepts valid long-form plans
+    assert.equal(
+      shouldRejectLongFormCliSegments(
+        [
+          { startSec: 100, endSec: 130, assetPath: null },
+          { startSec: 500, endSec: 2264, assetPath: null }
+        ],
+        blueprint,
+        analysis
+      ),
+      true
+    );
+    assert.equal(
+      shouldRejectLongFormCliSegments(
+        [
+          { startSec: 100, endSec: 124, assetPath: null },
+          { startSec: 500, endSec: 524, assetPath: null }
+        ],
+        blueprint,
+        analysis
+      ),
+      true
+    );
+    assert.equal(
+      shouldRejectLongFormCliSegments(
+        segments.map(s => ({ startSec: s.startSec, endSec: s.endSec, assetPath: s.assetPath ?? null })),
+        blueprint,
+        analysis
+      ),
+      false
+    );
+  });
+
+  it("renders >16 segments mixed with an external intro asset via chunked concat without temp leaks", async (t) => {
+    const hasFfmpeg = spawnSync("ffmpeg", ["-version"], { windowsHide: true }).status === 0;
+    if (!hasFfmpeg) {
+      t.skip("ffmpeg not available in PATH");
+      return;
+    }
+
+    const { dir, origin, token } = await boot();
+    const mainVideo = join(dir, "main-long.mp4");
+    const introVideo = join(dir, "intro-short.mp4");
+
+    const genMain = spawnSync("ffmpeg", [
+      "-y",
+      "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=20",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=20:sample_rate=48000",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-shortest", mainVideo
+    ], { windowsHide: true });
+    assert.equal(genMain.status, 0);
+
+    const genIntro = spawnSync("ffmpeg", [
+      "-y",
+      "-f", "lavfi", "-i", "color=c=red:s=320x180:rate=25:d=1",
+      "-f", "lavfi", "-i", "sine=frequency=660:duration=1:sample_rate=48000",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+      "-c:a", "aac", "-shortest", introVideo
+    ], { windowsHide: true });
+    assert.equal(genIntro.status, 0);
+
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Chunked Render Test",
+      format: "long"
+    })).json();
+    const imp = await (await request(origin, token, "POST", `/api/v2/projects/${project.id}/media/import-paths`, {
+      paths: [mainVideo],
+      mode: "copy"
+    })).json();
+    const mediaId = imp.media[0].id;
+
+    // Build 1 cold_open + 1 external intro + 17 main highlights = 19 segments (>16 triggers chunked path)
+    const segs = [
+      { id: "seg-cold", mediaId, label: "Cold Open", startSec: 0, endSec: 0.8, aspectRatio: "16:9", hookScore: 95, included: true, orderIndex: 0 },
+      { id: "seg-intro", mediaId, assetPath: introVideo, label: "Intro", startSec: 0, endSec: 0.8, aspectRatio: "16:9", hookScore: 88, included: true, orderIndex: 1 }
+    ];
+    for (let i = 0; i < 17; i += 1) {
+      segs.push({
+        id: `seg-h-${i}`,
+        mediaId,
+        label: `Highlight #${i + 1}`,
+        startSec: 1 + i,
+        endSec: 1.6 + i,
+        aspectRatio: "16:9",
+        hookScore: 80,
+        included: true,
+        orderIndex: i + 2
+      });
+    }
+
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, { segments: segs });
+    assert.equal(patchRes.status, 200);
+
+    const renderRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/render`, {
+      segmentIds: segs.map(s => s.id),
+      aspectRatio: "16:9",
+      label: "Chunked Long Export"
+    });
+    assert.equal(renderRes.status, 202);
+    const renderJob = await renderRes.json();
+
+    let doneRender = null;
+    for (let i = 0; i < 900; i += 1) {
+      const { jobs } = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}/jobs`)).json();
+      const found = jobs.find(j => j.id === renderJob.id);
+      if (found && (found.status === "completed" || found.status === "failed")) {
+        doneRender = found;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.equal(doneRender?.status, "completed", `chunked render failed: ${doneRender?.error ?? "timeout"}`);
+
+    const finalProj = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    const readyExport = finalProj.exports.find(e => e.status === "ready");
+    assert.ok(readyExport);
+    assert.ok(readyExport.bytes > 1000);
   });
 });

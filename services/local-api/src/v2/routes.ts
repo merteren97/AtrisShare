@@ -1,3 +1,4 @@
+import { importSound, removeSound, resolveSound } from "./sound-library.js";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
@@ -51,6 +52,30 @@ export async function handleV2Route(
 
   const method = req.method ?? "GET";
 
+  if (path === "/api/v2/sounds" && method === "GET") {
+    ctx.sendJson(200, ctx.store.listSounds());
+    return true;
+  }
+  if (path === "/api/v2/sounds" && method === "POST") {
+    ctx.sendJson(201, await importSound(ctx.store, ctx.workspace.getFfmpegBin(), await ctx.readJson(17 * 1024 * 1024)));
+    return true;
+  }
+  const sound = /^\/api\/v2\/sounds\/([a-f0-9-]{36})(\/stream)?$/.exec(path);
+  if (sound && sound[2] && method === "GET") {
+    streamMediaRange(req, res, resolveSound(ctx.store, sound[1]!), "audio/wav");
+    return true;
+  }
+  if (sound && !sound[2] && method === "DELETE") {
+    await removeSound(ctx.store, sound[1]!);
+    ctx.sendJson(200, {ok:true});
+    return true;
+  }
+  const retention = /^\/api\/v2\/youtube\/channels\/([^/]+)\/retention\/([^/]+)$/.exec(path);
+  if (retention && method === "GET") {
+    ctx.sendJson(200, await ctx.youtubeHub.getRetention(decodeURIComponent(retention[1]!), decodeURIComponent(retention[2]!)));
+    return true;
+  }
+
   // ---- Settings ----
   if (path === "/api/v2/settings") {
     if (method === "GET") {
@@ -62,7 +87,10 @@ export async function handleV2Route(
     }
     if (method === "PATCH") {
       const input = updateSettingsSchema.parse(await ctx.readJson());
-      ctx.sendJson(200, ctx.store.updateSettings(input));
+      ctx.sendJson(200, {
+        ...ctx.store.updateSettings(input),
+        mediaTools: ctx.workspace.getMediaToolsStatus()
+      });
       return true;
     }
     throw new WorkspaceError(405, "method_not_allowed");
@@ -166,8 +194,9 @@ export async function handleV2Route(
   }
   const channelAnalyticsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/analytics$/.exec(path);
   if (channelAnalyticsMatch && method === "GET") {
-    const analytics = ctx.youtubeHub.getChannelAnalytics(decodeURIComponent(channelAnalyticsMatch[1]!));
-    ctx.sendJson(200, analytics);
+    const id = decodeURIComponent(channelAnalyticsMatch[1]!);
+    const analytics = ctx.youtubeHub.getChannelAnalytics(id);
+    ctx.sendJson(200, { ...analytics, editHistory: ctx.store.editHistory(id) });
     return true;
   }
   const channelPlaylistsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/playlists$/.exec(path);
@@ -344,7 +373,16 @@ export async function handleV2Route(
     const segmentId = decodeURIComponent(segmentStreamMatch[2]!);
     const project = ctx.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
-    const segment = project.segments.find(s => s.id === segmentId);
+    let segment = project.segments.find(s => s.id === segmentId);
+    const preview = /^proposal:([^:]+):(\d+)$/.exec(segmentId);
+    if (!segment && preview) {
+      const job = ctx.store.getJob(preview[1]!);
+      if (job?.projectId === projectId && job.channelId === project.channelId &&
+          job.kind === "ai_generate" && job.status === "completed" && job.resultJson) {
+        const plan = JSON.parse(job.resultJson).proposal;
+        if (plan?.baseUpdatedAt === project.updatedAt) segment = plan.segments[Number(preview[2])];
+      }
+    }
     if (!segment) throw new WorkspaceError(404, "segment_not_found");
     const sourcePath = resolveSegmentSourcePath(project, segment);
     if (!sourcePath) throw new WorkspaceError(404, "media_not_found");
@@ -482,6 +520,14 @@ export async function handleV2Route(
   }
 
   // ---- AI Generate / Jobs / Render / Publish ----
+  const decision = /^\/api\/v2\/projects\/([^/]+)\/ai\/([^/]+)\/(accept|dismiss)$/.exec(path);
+  if (decision && method === "POST") {
+    const detail = ctx.store.decideEdit(decodeURIComponent(decision[1]!), decodeURIComponent(decision[2]!), decision[3] === "accept");
+    if (!detail) throw new WorkspaceError(409, "edit_proposal_stale");
+    ctx.sendJson(200, detail);
+    return true;
+  }
+
   const aiGenMatch = /^\/api\/v2\/projects\/([^/]+)\/ai\/generate$/.exec(path);
   if (aiGenMatch && method === "POST") {
     const projectId = decodeURIComponent(aiGenMatch[1]!);

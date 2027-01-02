@@ -174,6 +174,7 @@ export interface MediaItem {
 }
 
 export interface TimelineSegment {
+  zoomAtSec?:number|null;
   id: string;
   mediaId: string;
   label: string;
@@ -198,6 +199,7 @@ export interface MediaMomentCandidate {
   score: number;
   scores: { comedy: number; action: number; reaction: number; story: number };
   lowMotion: boolean;
+  turns?: {role:string;speakerLabel:string; text:string; uncertain:boolean; startSec:number}[];
   transcript: string;
   reasons: string[];
 }
@@ -303,6 +305,7 @@ export interface ExportItem {
 }
 
 export interface JobItem {
+  resultJson?: string | null;
   id: string;
   projectId: string;
   type: "ai_generate" | "render" | "publish" | "channel_check" | "channel_sync" | "revise" | "package_ai" | "tool_install" | string;
@@ -439,6 +442,7 @@ export interface ChannelStrategyProfile {
 }
 
 export interface ChannelAnalyticsResponse {
+  editHistory?: Array<{ format: ProjectFormat; pace: PaceMode; decision: "accepted" | "dismissed" }>;
   summary: ChannelAnalyticsSummary;
   videos: ChannelVideo[];
   strategy: ChannelStrategyProfile;

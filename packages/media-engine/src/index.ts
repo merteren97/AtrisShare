@@ -353,10 +353,14 @@ export class MediaEngine {
     }
     const rotation = Number(video.side_data_list?.find(item => item.rotation !== undefined)?.rotation ?? video.tags?.rotate ?? 0);
     const rotated = Math.abs(rotation % 180) === 90;
-    // The supported containers report their timeline end as format duration,
-    // including any initial timestamp offset. Match FFmpeg's default input clock.
-    const duration = result.format?.duration !== undefined
-      ? Number(result.format.duration) - Number(result.format.start_time ?? 0) : Number(video.duration);
+    // Depending on the demuxer/version, format duration may already exclude
+    // the timestamp origin. A shifted duration cannot be shorter than the video.
+    const containerDuration = Number(result.format?.duration ?? video.duration);
+    const origin = Number(result.format?.start_time ?? 0);
+    const shifted = containerDuration - origin;
+    const duration = result.format?.duration === undefined ||
+      (origin > 0 && (shifted <= 0 || shifted + 0.001 < Number(video.duration)))
+      ? containerDuration : shifted;
     return mediaProbeSchema.parse({ duration,
       width: rotated ? video.height : video.width, height: rotated ? video.width : video.height,
       hasAudio: result.streams.some(stream => stream.codec_type === "audio") });

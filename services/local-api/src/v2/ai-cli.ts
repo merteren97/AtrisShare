@@ -8,6 +8,7 @@ export interface InvokeAiCliOptions {
   provider: string;
   model?: string | null | undefined;
   prompt: string;
+  images?: string[];
   cwd?: string | undefined;
   timeoutMs?: number | undefined;
   signal?: AbortSignal | undefined;
@@ -202,6 +203,11 @@ export async function invokeAiCli(options: InvokeAiCliOptions): Promise<InvokeAi
 
   const model = sanitizeModelSlug(options.model);
   const args = buildProviderArgs(provider, model);
+  for (const file of options.images ?? []) {
+    if (!/^scene-\d+\.jpg$/.test(file)) throw new Error("invalid_frame");
+    if (provider === "codex") args.splice(args.length-1,0,"--image",file);
+    if (provider === "opencode") args.push("--file",file);
+  }
   const { command, commandArgs } = buildSpawnCommand(provider, args);
   const timeoutMs = typeof options.timeoutMs === "number" && options.timeoutMs > 0
     ? options.timeoutMs

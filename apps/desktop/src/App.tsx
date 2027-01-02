@@ -165,7 +165,8 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const toastSeq = useRef(0);
   const startupUpdateCheckedRef = useRef(false);
-  const prevToolInstallActiveRef = useRef(false);
+  const [pendingInstall, setPendingInstall] = useState<string | null>(null);
+  const [checkingTools, setCheckingTools] = useState(false);
   const dragCounterRef = useRef(0);
   const importClearTimerRef = useRef<number | null>(null);
   const oauthCleanupRef = useRef<(() => void) | null>(null);
@@ -521,25 +522,37 @@ export function App() {
     [queue.running, queue.queued]
   );
 
-  useEffect(() => {
-    const wasActive = prevToolInstallActiveRef.current;
-    prevToolInstallActiveRef.current = toolInstallActive;
-    if (wasActive && !toolInstallActive && bootState === "ready") {
-      void getSettings()
-        .then((updated) => {
-          setSettings(updated);
-          notify("success", dict.settings.toolInstallDone);
-        })
-        .catch(() => {
-          // ignore
-        });
+  const refreshTools = useCallback(async () => {
+    setCheckingTools(true);
+    try {
+      const { mediaTools } = await getSettings();
+      setSettings(current => current && mediaTools ? { ...current, mediaTools } : current);
+    } catch (error) {
+      notify("error", error instanceof Error ? error.message : dict.errors.generic);
+    } finally {
+      setCheckingTools(false);
     }
-  }, [toolInstallActive, bootState, dict.settings.toolInstallDone, notify]);
+  }, [dict.errors.generic, notify]);
+
+  useEffect(() => {
+    if (settingsDrawerOpen) void refreshTools();
+  }, [settingsDrawerOpen, refreshTools]);
+
+  // Cached installs can finish before the first running snapshot.
+  useEffect(() => {
+    const finished = queue.recent.find(job => job.id === pendingInstall);
+    if (!finished) return;
+    setPendingInstall(null);
+    void refreshTools();
+    if (finished.status === "completed") notify("success", dict.settings.toolInstallDone);
+    else notify("error", finished.error || dict.status[finished.status]);
+  }, [pendingInstall, queue.recent, refreshTools, notify, dict]);
 
   const handleInstallTool = useCallback(
     async (tool: "ffmpeg" | "whisper" | "all", whisperModel?: WhisperModelId) => {
       try {
-        await installMediaTool(tool, whisperModel);
+        const { job } = await installMediaTool(tool, whisperModel);
+        setPendingInstall(job.id);
         await refreshQueue();
         notify("info", dict.settings.toolInstallQueued);
       } catch (err) {
@@ -1062,6 +1075,10 @@ export function App() {
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    visualReview?: boolean;
+    reviewFirst?: boolean;
+    approvedChannelId?: string;
+    shortTargetSec?: number;
   }) => {
     if (!activeProject) return;
     setBusyAction("ai");
@@ -1672,7 +1689,9 @@ export function App() {
           hub={hub}
           updateStatus={updateStatus}
           installingUpdate={installingUpdate}
-          installingTool={toolInstallActive}
+          installingTool={toolInstallActive || !!pendingInstall}
+          checkingTools={checkingTools}
+          onRefreshTools={refreshTools}
           highlightUpdates={settingsHighlightUpdates}
           onClose={() => {
             setSettingsDrawerOpen(false);

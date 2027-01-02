@@ -87,7 +87,7 @@ export async function bootstrapRuntime(): Promise<RuntimeConfig> {
   }
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   const cfg = await bootstrapRuntime();
   const headers = new Headers(init.headers);
   headers.set("Authorization", `Bearer ${cfg.token}`);
@@ -113,6 +113,40 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as T;
   }
   return (await response.json()) as T;
+}
+
+export function listSounds() {
+  return apiRequest<Array<{id:string;name:string}>>("/api/v2/sounds");
+}
+
+export function deleteSound(id:string) {
+  return apiRequest<void>("/api/v2/sounds/" + encodeURIComponent(id), {method:"DELETE"});
+}
+
+export function soundUrl(id:string) {
+  if (!runtimeConfig) return "";
+  return runtimeConfig.origin + "/api/v2/sounds/" + encodeURIComponent(id) + "/stream?token=" + encodeURIComponent(runtimeConfig.token);
+}
+
+export async function pickSoundFile(): Promise<string | null> {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".wav,.mp3,.ogg,.m4a,.flac,.aac,.opus";
+  const audio = await new Promise<File | null>(resolve => {
+    input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.oncancel = () => resolve(null);
+    input.click();
+  });
+  if (!audio) return null;
+  if (audio.size > 12*1024*1024) throw new Error("12 MB");
+  const data = await new Promise<string>((resolve,reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(audio);
+  });
+  const entry = await apiRequest<{id:string}>("/api/v2/sounds",{method:"POST",body:JSON.stringify({name:audio.name,data})});
+  return entry.id;
 }
 
 export function getMediaStreamUrl(projectId: string, mediaId: string): string {
@@ -469,7 +503,7 @@ function normalizeProject(
     ...raw,
     channelId: raw.channelId ?? raw.channel_id ?? null,
     pace: raw.pace ?? "fast",
-    targetClips: raw.targetClips ?? Math.max(raw.segments?.length ?? 3, 1),
+    targetClips: raw.targetClips ?? (raw.format === "shorts" ? Math.max(raw.segments?.length ?? 1, 1) : 1),
     media: (raw.media ?? []).map(normalizeMedia),
     exports: (raw.exports ?? []).map(normalizeExport),
     segments: (raw.segments ?? []).map(normalizeSegment),
@@ -568,6 +602,7 @@ export async function getChannelAnalytics(channelId: string): Promise<ChannelAna
     `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/analytics`
   );
   return {
+    editHistory: res.editHistory ?? [],
     summary: {
       totalVideos: res.summary?.totalVideos ?? 0,
       shortsCount: res.summary?.shortsCount ?? 0,
@@ -711,6 +746,7 @@ export async function updateProject(
       included: s.included,
       orderIndex: s.orderIndex,
       ...(s.parentMediaId !== undefined ? { parentMediaId: s.parentMediaId } : {}),
+      zoomAtSec:s.zoomAtSec ?? null,
       ...(s.assetPath !== undefined ? { assetPath: s.assetPath } : {})
     }));
   }
@@ -793,6 +829,10 @@ export async function generateAiEdit(
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    visualReview?: boolean;
+    reviewFirst?: boolean;
+    approvedChannelId?: string;
+    shortTargetSec?: number;
   }
 ): Promise<{ job: JobItem }> {
   const res = await apiRequest<RawJob | { job: RawJob }>(
@@ -807,12 +847,23 @@ export async function generateAiEdit(
         ...(payload.blueprintId ? { blueprintId: payload.blueprintId } : {}),
         ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {}),
         ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
+        visualReview: payload.visualReview,
+        reviewFirst: payload.reviewFirst,
+        approvedChannelId: payload.approvedChannelId,
+        shortTargetSec: payload.shortTargetSec,
         ...(payload.autoRender !== undefined ? { autoRender: payload.autoRender } : {})
       })
     }
   );
   const job = "job" in res ? res.job : res;
   return { job: normalizeJob(job) };
+}
+
+export async function decideEdit(projectId: string, jobId: string, accept: boolean) {
+  return normalizeProject(await apiRequest<ProjectDetail>(
+    "/api/v2/projects/" + encodeURIComponent(projectId) + "/ai/" + encodeURIComponent(jobId) + (accept ? "/accept" : "/dismiss"),
+    { method: "POST", body: "{}" }
+  ));
 }
 
 export async function getProjectJobs(projectId: string): Promise<JobItem[]> {
