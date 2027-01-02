@@ -32,11 +32,50 @@ export type BlueprintBlockType =
   | "custom";
 
 export type VerticalFramingMode =
-  | "smart_follow"
   | "blur_bg"
+  | "roomy_crop"
+  | "action_crop"
+  | "smart_follow"
   | "center_crop"
   | "full_fit"
   | "split_zoom";
+export type ShortsStylePreset =
+  | "auto"
+  | "komedi"
+  | "komik_aksiyon"
+  | "olay_arki"
+  | "ani_hata"
+  | "tepki";
+export type TrackWaypoint = {
+  timeSec: number;
+  x: number;
+  y: number;
+};
+export type CaptionTheme = "viral_yellow" | "neon_cyber" | "cinematic_clean" | "pop_box";
+export type FreezeEffectMode = "off" | "bw_boom" | "red_flash";
+export type HudPipCorner = "top_left" | "top_right" | "bottom_left" | "bottom_right";
+export interface HudPipConfig {
+  enabled: boolean;
+  srcX: number;
+  srcY: number;
+  srcW: number;
+  srcH: number;
+  corner: HudPipCorner;
+}
+export interface ShortCaptionWord {
+  startSec: number;
+  endSec: number;
+  text: string;
+  emphasize?: boolean;
+  speaker?: "mic" | "discord" | "other";
+  muted?: boolean;
+}
+export interface ShortStoryClip {
+  startSec: number;
+  endSec: number;
+  role: "hook_preview" | "setup" | "escalation" | "payoff";
+  speed?: number;
+}
 export type ZoomStyle = "off" | "punch" | "dramatic" | "smooth_hold" | "crash";
 export type SfxLevel = "off" | "subtle" | "punchy";
 export type CaptionsMode = "off" | "important" | "always";
@@ -61,6 +100,16 @@ export interface ShortDraft {
   zoomAtSec: number | null;
   zoomFocusX: number;
   zoomFocusY: number;
+  trackingTarget?: string | null;
+  trackWaypoints?: TrackWaypoint[];
+  showHookBanner?: boolean;
+  captionY?: number;
+  hookY?: number;
+  captionTheme?: CaptionTheme;
+  freezeEffect?: FreezeEffectMode;
+  hudPip?: HudPipConfig | null;
+  captionWords?: ShortCaptionWord[];
+  storyClips?: ShortStoryClip[];
   captions: CaptionsMode;
   animatedCaptions: boolean;
   sfx: SfxLevel;

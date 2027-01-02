@@ -11,11 +11,14 @@ import type {
   BlueprintKind,
   BlueprintSplitMode,
   CaptionsMode,
+  CaptionTheme,
   ChannelAnalyticsResponse,
   ChannelPlaylist,
   ChannelUploadDefaults,
   ChannelVideo,
   ExportItem,
+  FreezeEffectMode,
+  HudPipConfig,
   ImportMode,
   JobItem,
   LiveVideoAiSuggestResponse,
@@ -39,6 +42,7 @@ import type {
   RevisionTargetType,
   SfxLevel,
   ShortDraft,
+  ShortsStylePreset,
   ThumbnailOption,
   TimelineLintResult,
   TimelineSegment,
@@ -163,6 +167,12 @@ export async function pickSoundFile(): Promise<string | null> {
   });
   const entry = await apiRequest<{id:string}>("/api/v2/sounds",{method:"POST",body:JSON.stringify({name:audio.name,data})});
   return entry.id;
+}
+
+export function resolveAuthedApiUrl(relativePathWithQuery: string): string {
+  if (!runtimeConfig) return relativePathWithQuery;
+  const sep = relativePathWithQuery.includes("?") ? "&" : "?";
+  return `${runtimeConfig.origin}${relativePathWithQuery}${sep}token=${encodeURIComponent(runtimeConfig.token)}`;
 }
 
 export function getMediaStreamUrl(projectId: string, mediaId: string): string {
@@ -1447,6 +1457,14 @@ export async function generateMultiShorts(
     overlayId?: string | null;
     autoReplay?: boolean;
     goalNote?: string;
+    shortsPreset?: ShortsStylePreset;
+    trackingTarget?: string | null;
+    showHookBanner?: boolean;
+    captionY?: number;
+    hookY?: number;
+    captionTheme?: CaptionTheme;
+    freezeEffect?: FreezeEffectMode;
+    hudPip?: HudPipConfig | null;
     replaceExisting?: boolean;
   }
 ): Promise<{ job: JobItem }> {
@@ -1478,6 +1496,16 @@ export async function updateShortDraft(
       | "zoomAtSec"
       | "zoomFocusX"
       | "zoomFocusY"
+      | "trackingTarget"
+      | "trackWaypoints"
+      | "showHookBanner"
+      | "captionY"
+      | "hookY"
+      | "captionTheme"
+      | "freezeEffect"
+      | "hudPip"
+      | "captionWords"
+      | "storyClips"
       | "captions"
       | "animatedCaptions"
       | "sfx"
@@ -1493,6 +1521,66 @@ export async function updateShortDraft(
       method: "PATCH",
       body: JSON.stringify(patch)
     }
+  );
+}
+
+export async function trackShortCharacter(
+  projectId: string,
+  shortId: string,
+  target: string
+): Promise<ShortDraft> {
+  return apiRequest<ShortDraft>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/track`,
+    {
+      method: "POST",
+      body: JSON.stringify({ target })
+    }
+  );
+}
+
+export async function previewShortDraft(
+  projectId: string,
+  shortId: string
+): Promise<{ previewUrl: string; startSec: number; endSec: number; durationSec: number }> {
+  const res = await apiRequest<{ previewUrl: string; startSec: number; endSec: number; durationSec: number }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/preview`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+  return {
+    ...res,
+    previewUrl: resolveAuthedApiUrl(res.previewUrl)
+  };
+}
+
+export async function transcribeShortDraft(
+  projectId: string,
+  shortId: string
+): Promise<ShortDraft> {
+  return apiRequest<ShortDraft>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/transcribe`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export async function createShortFromMoment(
+  projectId: string,
+  payload: {
+    sourceMediaId: string;
+    startSec: number;
+    endSec: number;
+    peakSec?: number;
+    title?: string;
+    hookText?: string;
+    kind?: string;
+    score?: number;
+    framingMode?: VerticalFramingMode;
+    captionTheme?: CaptionTheme;
+    blueprintId?: string | null;
+  }
+): Promise<ShortDraft> {
+  return apiRequest<ShortDraft>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/from-moment`,
+    { method: "POST", body: JSON.stringify(payload) }
   );
 }
 

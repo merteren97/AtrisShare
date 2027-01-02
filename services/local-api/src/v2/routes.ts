@@ -17,6 +17,7 @@ import {
   createPlaylistSchema,
   createProjectSchema,
   createRevisionSchema,
+  createShortFromMomentSchema,
   generateBlueprintSchema,
   generateShortsSchema,
   importPathsSchema,
@@ -29,6 +30,7 @@ import {
   reviseShortDraftSchema,
   thumbnailCaptureSchema,
   thumbnailUploadSchema,
+  trackShortSubjectSchema,
   updateBlueprintSchema,
   updateLiveVideoSchema,
   updateProjectSchema,
@@ -665,6 +667,51 @@ export async function handleV2Route(
     const input = reviseShortDraftSchema.parse(await ctx.readJson());
     const updated = await ctx.aiEngine.reviseShortDraft(projectId, shortId, input.instruction);
     ctx.sendJson(200, updated);
+    return true;
+  }
+
+  const shortTrackMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/([^/]+)\/track$/.exec(path);
+  if (shortTrackMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortTrackMatch[1]!);
+    const shortId = decodeURIComponent(shortTrackMatch[2]!);
+    const input = trackShortSubjectSchema.parse(await ctx.readJson());
+    const updated = await ctx.aiEngine.trackShortCharacter(projectId, shortId, input.target);
+    ctx.sendJson(200, updated);
+    return true;
+  }
+
+  const shortPreviewMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/([^/]+)\/preview$/.exec(path);
+  if (shortPreviewMatch) {
+    const projectId = decodeURIComponent(shortPreviewMatch[1]!);
+    const shortId = decodeURIComponent(shortPreviewMatch[2]!);
+    if (method === "POST") {
+      const result = await ctx.aiEngine.previewShortDraft(projectId, shortId);
+      ctx.sendJson(200, result);
+      return true;
+    }
+    if (method === "GET") {
+      const previewPath = ctx.aiEngine.getShortPreviewFilePath(projectId, shortId);
+      if (!existsSync(previewPath)) throw new WorkspaceError(404, "short_preview_not_found");
+      streamMediaRange(req, res, previewPath, "video/mp4");
+      return true;
+    }
+  }
+
+  const shortTranscribeMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/([^/]+)\/transcribe$/.exec(path);
+  if (shortTranscribeMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortTranscribeMatch[1]!);
+    const shortId = decodeURIComponent(shortTranscribeMatch[2]!);
+    const updated = await ctx.aiEngine.transcribeShortDraft(projectId, shortId);
+    ctx.sendJson(200, updated);
+    return true;
+  }
+
+  const shortsFromMomentMatch = /^\/api\/v2\/projects\/([^/]+)\/shorts\/from-moment$/.exec(path);
+  if (shortsFromMomentMatch && method === "POST") {
+    const projectId = decodeURIComponent(shortsFromMomentMatch[1]!);
+    const input = createShortFromMomentSchema.parse(await ctx.readJson());
+    const created = ctx.aiEngine.createShortFromMoment(projectId, input);
+    ctx.sendJson(201, created);
     return true;
   }
 

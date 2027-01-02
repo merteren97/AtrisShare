@@ -87,8 +87,10 @@ const BLOCK_TYPES: BlueprintBlockType[] = [
 ];
 
 const FRAMING_MODES: VerticalFramingMode[] = [
-  "smart_follow",
+  "roomy_crop",
   "blur_bg",
+  "action_crop",
+  "smart_follow",
   "center_crop",
   "full_fit",
   "split_zoom"
@@ -918,10 +920,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         if (!editingId) {
                           setTargetDurationSec(next === "short" ? 30 : 1500);
                           if (!captionsTouched) {
-                            setEditPrefs((prev) => ({
-                              ...prev,
-                              captions: defaultEditPreferencesForKind(next).captions
-                            }));
+                            setEditPrefs(defaultEditPreferencesForKind(next));
                           }
                         }
                       }}
@@ -1371,7 +1370,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                         <Crop className="size-3.5 text-[var(--accent)]"/> {dict.shortsStudio.framingLabel}
                       </span>
                       <div className="space-y-1.5">
-                        <div className="flex flex-wrap gap-1">
+                        <div className="flex flex-wrap gap-1.5">
                           {FRAMING_MODES.map((mode) => {
                             const active = editPrefs.framingMode === mode;
                             return (

@@ -30,8 +30,55 @@ export const revisionTargetTypeSchema = z.enum(["video", "short"]);
 export const mediaRoleSchema = z.enum(["raw", "produced", "short"]);
 export type MediaRole = z.infer<typeof mediaRoleSchema>;
 
-export const verticalFramingModeSchema = z.enum(["smart_follow", "blur_bg", "center_crop", "full_fit", "split_zoom"]);
+export const verticalFramingModeSchema = z.enum(["blur_bg", "roomy_crop", "action_crop", "smart_follow", "center_crop", "full_fit", "split_zoom"]);
 export type VerticalFramingMode = z.infer<typeof verticalFramingModeSchema>;
+
+export const shortsStylePresetSchema = z.enum(["auto", "komedi", "komik_aksiyon", "olay_arki", "ani_hata", "tepki"]);
+export type ShortsStylePreset = z.infer<typeof shortsStylePresetSchema>;
+
+export const trackWaypointSchema = z.object({
+  timeSec: z.number().min(0),
+  x: z.number().min(0).max(1),
+  y: z.number().min(0).max(1)
+}).strict();
+export type TrackWaypoint = z.infer<typeof trackWaypointSchema>;
+
+export const captionThemeSchema = z.enum(["viral_yellow", "neon_cyber", "cinematic_clean", "pop_box"]);
+export type CaptionTheme = z.infer<typeof captionThemeSchema>;
+
+export const freezeEffectSchema = z.enum(["off", "bw_boom", "red_flash"]);
+export type FreezeEffectMode = z.infer<typeof freezeEffectSchema>;
+
+export const hudPipCornerSchema = z.enum(["top_left", "top_right", "bottom_left", "bottom_right"]);
+export type HudPipCorner = z.infer<typeof hudPipCornerSchema>;
+
+export const hudPipConfigSchema = z.object({
+  enabled: z.boolean(),
+  srcX: z.number().min(0).max(0.95),
+  srcY: z.number().min(0).max(0.95),
+  srcW: z.number().min(0.05).max(0.6),
+  srcH: z.number().min(0.05).max(0.6),
+  corner: hudPipCornerSchema.default("top_right")
+}).strict();
+export type HudPipConfig = z.infer<typeof hudPipConfigSchema>;
+
+export const shortCaptionWordSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  text: z.string().trim().min(1).max(80),
+  emphasize: z.boolean().optional(),
+  speaker: z.enum(["mic", "discord", "other"]).optional(),
+  muted: z.boolean().optional()
+}).strict();
+export type ShortCaptionWord = z.infer<typeof shortCaptionWordSchema>;
+
+export const shortStoryClipSchema = z.object({
+  startSec: z.number().min(0),
+  endSec: z.number().min(0.2),
+  role: z.enum(["hook_preview", "setup", "escalation", "payoff"]),
+  speed: z.number().min(0.5).max(4).optional()
+}).strict();
+export type ShortStoryClip = z.infer<typeof shortStoryClipSchema>;
 
 export const zoomStyleSchema = z.enum(["off", "punch", "dramatic", "smooth_hold", "crash"]);
 export type ZoomStyle = z.infer<typeof zoomStyleSchema>;
@@ -64,6 +111,16 @@ export interface V2ShortDraft {
   zoomAtSec: number | null;
   zoomFocusX: number;
   zoomFocusY: number;
+  trackingTarget?: string | null;
+  trackWaypoints?: TrackWaypoint[];
+  showHookBanner?: boolean;
+  captionY?: number;
+  hookY?: number;
+  captionTheme?: CaptionTheme;
+  freezeEffect?: FreezeEffectMode;
+  hudPip?: HudPipConfig | null;
+  captionWords?: ShortCaptionWord[];
+  storyClips?: ShortStoryClip[];
   captions: CaptionsMode;
   animatedCaptions: boolean;
   sfx: SfxLevel;
@@ -82,6 +139,14 @@ export const generateShortsSchema = z.object({
   count: z.number().int().min(1).max(15).default(5),
   sourceMediaId: z.string().trim().min(1).max(120).optional(),
   blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
+  shortsPreset: shortsStylePresetSchema.optional(),
+  trackingTarget: z.string().trim().max(200).nullable().optional(),
+  showHookBanner: z.boolean().optional(),
+  captionY: z.number().min(0.4).max(0.88).optional(),
+  hookY: z.number().min(0.08).max(0.4).optional(),
+  captionTheme: captionThemeSchema.optional(),
+  freezeEffect: freezeEffectSchema.optional(),
+  hudPip: hudPipConfigSchema.nullable().optional(),
   framingMode: verticalFramingModeSchema.optional(),
   zoomStyle: zoomStyleSchema.optional(),
   zoomStrength: z.number().min(1.1).max(1.65).optional(),
@@ -107,12 +172,40 @@ export const updateShortDraftSchema = z.object({
   zoomAtSec: z.number().min(0).nullable().optional(),
   zoomFocusX: z.number().min(0).max(1).optional(),
   zoomFocusY: z.number().min(0).max(1).optional(),
+  trackingTarget: z.string().trim().max(200).nullable().optional(),
+  trackWaypoints: z.array(trackWaypointSchema).max(24).optional(),
+  showHookBanner: z.boolean().optional(),
+  captionY: z.number().min(0.4).max(0.88).optional(),
+  hookY: z.number().min(0.08).max(0.4).optional(),
+  captionTheme: captionThemeSchema.optional(),
+  freezeEffect: freezeEffectSchema.optional(),
+  hudPip: hudPipConfigSchema.nullable().optional(),
+  captionWords: z.array(shortCaptionWordSchema).max(400).optional(),
+  storyClips: z.array(shortStoryClipSchema).max(12).optional(),
   captions: captionsModeSchema.optional(),
   animatedCaptions: z.boolean().optional(),
   sfx: sfxLevelSchema.optional(),
   customSoundId: z.string().trim().min(1).max(120).nullable().optional(),
   overlayId: z.string().trim().min(1).max(120).nullable().optional(),
   autoReplay: z.boolean().optional()
+}).strict();
+
+export const trackShortSubjectSchema = z.object({
+  target: z.string().trim().min(1).max(200)
+}).strict();
+
+export const createShortFromMomentSchema = z.object({
+  sourceMediaId: z.string().trim().min(1).max(120),
+  startSec: z.number().min(0),
+  endSec: z.number().min(0.5),
+  peakSec: z.number().min(0).optional(),
+  title: z.string().trim().max(120).optional(),
+  hookText: z.string().trim().max(240).optional(),
+  kind: z.string().trim().max(40).optional(),
+  score: z.number().min(0).max(100).optional(),
+  framingMode: verticalFramingModeSchema.optional(),
+  captionTheme: captionThemeSchema.optional(),
+  blueprintId: z.string().trim().min(1).max(120).nullable().optional()
 }).strict();
 
 export const reviseShortDraftSchema = z.object({

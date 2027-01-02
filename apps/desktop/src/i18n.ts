@@ -776,6 +776,24 @@ export interface Dictionary {
   };
   shortsStudio: {
     title: string;
+    tabGenerate: string;
+    tabManage: string;
+    presetLabel: string;
+    presets: {
+      auto: string;
+      komedi: string;
+      komik_aksiyon: string;
+      olay_arki: string;
+      ani_hata: string;
+      tepki: string;
+    };
+    trackingTargetLabel: string;
+    trackingTargetPlaceholder: string;
+    trackNowButton: string;
+    trackingActive: string;
+    clickStageHint: string;
+    safeZoneToggle: string;
+    manualControlsToggle: string;
     countLabel: string;
     generateButton: string;
     generating: string;
@@ -783,15 +801,19 @@ export interface Dictionary {
     goalPlaceholder: string;
     framingLabel: string;
     framing: {
-      smart_follow: string;
       blur_bg: string;
+      roomy_crop: string;
+      action_crop: string;
+      smart_follow: string;
       center_crop: string;
       full_fit: string;
       split_zoom: string;
     };
     framingHints: {
-      smart_follow: string;
       blur_bg: string;
+      roomy_crop: string;
+      action_crop: string;
+      smart_follow: string;
       center_crop: string;
       full_fit: string;
       split_zoom: string;
@@ -1623,6 +1645,24 @@ const tr: Dictionary = {
   },
   shortsStudio: {
     title: "Shorts Stüdyosu (Çoklu Üretim & Efekt)",
+    tabGenerate: "Shorts Üret",
+    tabManage: "Taslaklar & Düzenle",
+    presetLabel: "Shorts Tarzı",
+    presets: {
+      auto: "Otomatik",
+      komedi: "Komedi & Mizah",
+      komik_aksiyon: "Komik Aksiyon",
+      olay_arki: "Mini Hikâye",
+      ani_hata: "Ani Hata / Fail",
+      tepki: "Büyük Tepkiler"
+    },
+    trackingTargetLabel: "Karakter / Nesne Takibi (AI)",
+    trackingTargetPlaceholder: "Ör: kırmızı şapkalı aşçı, pembe karakter, sağdaki oyuncu...",
+    trackNowButton: "AI ile Takip Et",
+    trackingActive: "Takip noktaları hazır",
+    clickStageHint: "İpucu: Önizleme ekranında karakterin üstüne tıklayarak odak noktasını doğrudan seçebilirsin.",
+    safeZoneToggle: "YouTube Güvenli Alan",
+    manualControlsToggle: "Manuel İnce Ayar (Zamanlama, Kadraj, Efektler)",
     countLabel: "Kaç Shorts Üretilsin?",
     generateButton: "Shorts Üret",
     generating: "Shorts adayları üretiliyor...",
@@ -1630,15 +1670,19 @@ const tr: Dictionary = {
     goalPlaceholder: "Opsiyonel yönlendirme (ör. komik panik anları, arkadaş atışmaları...)",
     framingLabel: "9:16 Kadraj Modu",
     framing: {
-      smart_follow: "Akıllı Takip",
       blur_bg: "Tam Oyun + Bulanık",
+      roomy_crop: "Yan Kırp + Bulanık (4:3)",
+      action_crop: "Dikey Kutu + Bulanık",
+      smart_follow: "Akıllı Takip",
       center_crop: "9:16 Tam Kırp",
       full_fit: "Tam Sığdır",
       split_zoom: "Bölünmüş Ekran"
     },
     framingHints: {
-      smart_follow: "Hareketin ve aksiyonun olduğu bölgeyi dikey kadrajda otomatik takip eder.",
       blur_bg: "Oyunun tamamını net gösterir, üst ve alt boşluğu bulanık arka planla doldurur.",
+      roomy_crop: "Yanlardan dengeli kırpar, tam ekranı kaplamaz; üstte kanca ve altta karaoke altyazı için temiz alan bırakır.",
+      action_crop: "Aksiyonu 9:10 dikey kutuda öne çıkarır, üst ve altta bulanık arka plan korur.",
+      smart_follow: "Hareketin ve aksiyonun olduğu bölgeyi dikey kadrajda otomatik takip eder.",
       center_crop: "Ekranın merkezini tam 9:16 dolduracak şekilde keskin biçimde kırpar.",
       full_fit: "Tüm 16:9 görüntüyü kırpmadan siyah zemin içinde orijinal haliyle sığdırır.",
       split_zoom: "Üstte yakın aksiyon/tepki, altta tam oyun görünümüyle bölünmüş düzen oluşturur."
@@ -2470,6 +2514,24 @@ const en: Dictionary = {
   },
   shortsStudio: {
     title: "Shorts Studio (Batch & Effects)",
+    tabGenerate: "Generate",
+    tabManage: "Drafts & Edit",
+    presetLabel: "Shorts Style",
+    presets: {
+      auto: "Auto",
+      komedi: "Comedy",
+      komik_aksiyon: "Funny Action",
+      olay_arki: "Story Arc",
+      ani_hata: "Instant Fail",
+      tepki: "Big Reactions"
+    },
+    trackingTargetLabel: "Character / Subject Tracking (AI)",
+    trackingTargetPlaceholder: "e.g. red chef, pink character, player on right...",
+    trackNowButton: "Track with AI",
+    trackingActive: "Tracking waypoints ready",
+    clickStageHint: "Tip: Click directly on the character in the preview to pin the focus point.",
+    safeZoneToggle: "YouTube Safe Zone",
+    manualControlsToggle: "Manual Fine-Tuning (Trim, Framing, FX)",
     countLabel: "How many Shorts?",
     generateButton: "Generate Shorts",
     generating: "Generating Shorts...",
@@ -2477,15 +2539,19 @@ const en: Dictionary = {
     goalPlaceholder: "Optional guidance (e.g. funny panic moments, banter...)",
     framingLabel: "9:16 Framing Mode",
     framing: {
-      smart_follow: "Smart Follow",
       blur_bg: "Full Game + Blur",
+      roomy_crop: "Side Crop + Blur (4:3)",
+      action_crop: "Action Box + Blur",
+      smart_follow: "Smart Follow",
       center_crop: "Center Crop",
       full_fit: "Full Fit",
       split_zoom: "Split Screen"
     },
     framingHints: {
-      smart_follow: "Automatically tracks the main action area inside the vertical frame.",
       blur_bg: "Shows the full game frame clearly over a blurred matching background.",
+      roomy_crop: "Moderately crops sides without filling full screen; leaves clean space for hooks and karaoke.",
+      action_crop: "Highlights action in a 9:10 vertical box over blurred background.",
+      smart_follow: "Automatically tracks the main action area inside the vertical frame.",
       center_crop: "Crops the center of the screen tightly to fill the full 9:16 canvas.",
       full_fit: "Fits the entire 16:9 image with no cropping over a clean dark canvas.",
       split_zoom: "Stacks a zoomed action/reaction view above the full gameplay frame."

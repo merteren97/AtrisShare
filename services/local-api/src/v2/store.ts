@@ -12,9 +12,12 @@ import {
   type BlueprintKind,
   type BlueprintSplitMode,
   type CaptionsMode,
+  type CaptionTheme,
   type ChannelPlaylistPrivacy,
   type ChannelStatus,
   type ChannelUploadDefaults,
+  type FreezeEffectMode,
+  type HudPipConfig,
   type ImportMode,
   type JobKind,
   type JobStatus,
@@ -28,8 +31,11 @@ import {
   type RevisionPreset,
   type RevisionTargetType,
   type SfxLevel,
+  type ShortCaptionWord,
   type ShortDraftStatus,
+  type ShortStoryClip,
   type ThemeMode,
+  type TrackWaypoint,
   type UpdateMode,
   type V2Blueprint,
   type V2ChannelPlaylist,
@@ -329,6 +335,16 @@ export class V2Store {
         zoom_at_sec REAL,
         zoom_focus_x REAL NOT NULL DEFAULT 0.5,
         zoom_focus_y REAL NOT NULL DEFAULT 0.5,
+        tracking_target TEXT,
+        track_waypoints_json TEXT,
+        show_hook_banner INTEGER NOT NULL DEFAULT 1,
+        caption_y REAL NOT NULL DEFAULT 0.76,
+        hook_y REAL NOT NULL DEFAULT 0.20,
+        caption_theme TEXT NOT NULL DEFAULT 'viral_yellow',
+        freeze_effect TEXT NOT NULL DEFAULT 'off',
+        hud_pip_json TEXT,
+        caption_words_json TEXT,
+        story_clips_json TEXT,
         captions TEXT NOT NULL DEFAULT 'important',
         animated_captions INTEGER NOT NULL DEFAULT 1,
         sfx TEXT NOT NULL DEFAULT 'subtle',
@@ -412,6 +428,16 @@ export class V2Store {
     this.ensureColumn("v2_segments", "zoom_at_sec", "REAL");
     this.ensureColumn("v2_segments", "asset_path", "TEXT");
     this.ensureColumn("v2_revisions", "segment_label", "TEXT");
+    this.ensureColumn("v2_shorts", "tracking_target", "TEXT");
+    this.ensureColumn("v2_shorts", "track_waypoints_json", "TEXT");
+    this.ensureColumn("v2_shorts", "show_hook_banner", "INTEGER NOT NULL DEFAULT 1");
+    this.ensureColumn("v2_shorts", "caption_y", "REAL NOT NULL DEFAULT 0.76");
+    this.ensureColumn("v2_shorts", "hook_y", "REAL NOT NULL DEFAULT 0.20");
+    this.ensureColumn("v2_shorts", "caption_theme", "TEXT NOT NULL DEFAULT 'viral_yellow'");
+    this.ensureColumn("v2_shorts", "freeze_effect", "TEXT NOT NULL DEFAULT 'off'");
+    this.ensureColumn("v2_shorts", "hud_pip_json", "TEXT");
+    this.ensureColumn("v2_shorts", "caption_words_json", "TEXT");
+    this.ensureColumn("v2_shorts", "story_clips_json", "TEXT");
 
     const jobCols = this.tableColumns("v2_jobs");
     const projectIdCol = jobCols.find(c => c.name === "project_id");
@@ -1547,6 +1573,36 @@ export class V2Store {
   }
 
   // ---- Short Drafts ----
+  private parseTrackWaypoints(raw: unknown): TrackWaypoint[] {
+    if (typeof raw !== "string" || !raw.trim()) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((wp): wp is TrackWaypoint => (
+        Boolean(wp) &&
+        typeof wp === "object" &&
+        typeof (wp as TrackWaypoint).timeSec === "number" &&
+        Number.isFinite((wp as TrackWaypoint).timeSec) &&
+        typeof (wp as TrackWaypoint).x === "number" &&
+        Number.isFinite((wp as TrackWaypoint).x) &&
+        typeof (wp as TrackWaypoint).y === "number" &&
+        Number.isFinite((wp as TrackWaypoint).y)
+      ));
+    } catch {
+      return [];
+    }
+  }
+
+  private parseJsonField<T>(raw: unknown, fallback: T): T {
+    if (typeof raw !== "string" || !raw.trim()) return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      return (parsed === undefined || parsed === null) ? fallback : (parsed as T);
+    } catch {
+      return fallback;
+    }
+  }
+
   private shortDraftFromRow(r: Row): V2ShortDraft {
     return {
       id: String(r.id),
@@ -1567,6 +1623,16 @@ export class V2Store {
       zoomAtSec: r.zoom_at_sec !== null && r.zoom_at_sec !== undefined ? Number(r.zoom_at_sec) : null,
       zoomFocusX: Number(r.zoom_focus_x ?? 0.5),
       zoomFocusY: Number(r.zoom_focus_y ?? 0.5),
+      trackingTarget: r.tracking_target ? String(r.tracking_target) : null,
+      trackWaypoints: this.parseTrackWaypoints(r.track_waypoints_json),
+      showHookBanner: r.show_hook_banner === null || r.show_hook_banner === undefined ? true : Boolean(r.show_hook_banner),
+      captionY: r.caption_y !== null && r.caption_y !== undefined && Number.isFinite(Number(r.caption_y)) ? Number(r.caption_y) : 0.76,
+      hookY: r.hook_y !== null && r.hook_y !== undefined && Number.isFinite(Number(r.hook_y)) ? Number(r.hook_y) : 0.20,
+      captionTheme: (r.caption_theme ? String(r.caption_theme) : "viral_yellow") as CaptionTheme,
+      freezeEffect: (r.freeze_effect ? String(r.freeze_effect) : "off") as FreezeEffectMode,
+      hudPip: this.parseJsonField<HudPipConfig | null>(r.hud_pip_json, null),
+      captionWords: this.parseJsonField<ShortCaptionWord[]>(r.caption_words_json, []),
+      storyClips: this.parseJsonField<ShortStoryClip[]>(r.story_clips_json, []),
       captions: String(r.captions ?? "important") as CaptionsMode,
       animatedCaptions: Boolean(r.animated_captions),
       sfx: String(r.sfx ?? "subtle") as SfxLevel,
@@ -1603,9 +1669,11 @@ export class V2Store {
       INSERT INTO v2_shorts (
         id, project_id, source_media_id, blueprint_id, title, hook_text, reason, kind, score,
         start_sec, end_sec, framing_mode, zoom_style, zoom_strength, zoom_hold_sec, zoom_at_sec,
-        zoom_focus_x, zoom_focus_y, captions, animated_captions, sfx, custom_sound_id, overlay_id,
+        zoom_focus_x, zoom_focus_y, tracking_target, track_waypoints_json, show_hook_banner,
+        caption_y, hook_y, caption_theme, freeze_effect, hud_pip_json, caption_words_json, story_clips_json,
+        captions, animated_captions, sfx, custom_sound_id, overlay_id,
         auto_replay, status, export_id, media_id, error, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.projectId,
@@ -1618,13 +1686,23 @@ export class V2Store {
       Number(input.score ?? 0),
       Number(input.startSec),
       Number(input.endSec),
-      input.framingMode ?? "smart_follow",
+      input.framingMode ?? "roomy_crop",
       input.zoomStyle ?? "punch",
       Number(input.zoomStrength ?? 1.3),
       Number(input.zoomHoldSec ?? 1.0),
       input.zoomAtSec ?? null,
       Number(input.zoomFocusX ?? 0.5),
       Number(input.zoomFocusY ?? 0.5),
+      input.trackingTarget ?? null,
+      JSON.stringify(input.trackWaypoints ?? []),
+      input.showHookBanner === false ? 0 : 1,
+      Number.isFinite(input.captionY) ? Number(input.captionY) : 0.76,
+      Number.isFinite(input.hookY) ? Number(input.hookY) : 0.20,
+      input.captionTheme ?? "viral_yellow",
+      input.freezeEffect ?? "off",
+      input.hudPip ? JSON.stringify(input.hudPip) : null,
+      JSON.stringify(input.captionWords ?? []),
+      JSON.stringify(input.storyClips ?? []),
       input.captions ?? "important",
       input.animatedCaptions ? 1 : 0,
       input.sfx ?? "subtle",
@@ -1667,6 +1745,16 @@ export class V2Store {
       zoomAtSec: patch.zoomAtSec !== undefined ? patch.zoomAtSec : existing.zoomAtSec,
       zoomFocusX: patch.zoomFocusX !== undefined ? patch.zoomFocusX : existing.zoomFocusX,
       zoomFocusY: patch.zoomFocusY !== undefined ? patch.zoomFocusY : existing.zoomFocusY,
+      trackingTarget: patch.trackingTarget !== undefined ? patch.trackingTarget : (existing.trackingTarget ?? null),
+      trackWaypoints: patch.trackWaypoints !== undefined ? patch.trackWaypoints : (existing.trackWaypoints ?? []),
+      showHookBanner: patch.showHookBanner !== undefined ? patch.showHookBanner : (existing.showHookBanner ?? true),
+      captionY: patch.captionY !== undefined ? patch.captionY : (existing.captionY ?? 0.76),
+      hookY: patch.hookY !== undefined ? patch.hookY : (existing.hookY ?? 0.20),
+      captionTheme: patch.captionTheme !== undefined ? patch.captionTheme : (existing.captionTheme ?? "viral_yellow"),
+      freezeEffect: patch.freezeEffect !== undefined ? patch.freezeEffect : (existing.freezeEffect ?? "off"),
+      hudPip: patch.hudPip !== undefined ? patch.hudPip : (existing.hudPip ?? null),
+      captionWords: patch.captionWords !== undefined ? patch.captionWords : (existing.captionWords ?? []),
+      storyClips: patch.storyClips !== undefined ? patch.storyClips : (existing.storyClips ?? []),
       captions: patch.captions !== undefined ? patch.captions : existing.captions,
       animatedCaptions: patch.animatedCaptions !== undefined ? patch.animatedCaptions : existing.animatedCaptions,
       sfx: patch.sfx !== undefined ? patch.sfx : existing.sfx,
@@ -1683,7 +1771,10 @@ export class V2Store {
       UPDATE v2_shorts SET
         source_media_id = ?, blueprint_id = ?, title = ?, hook_text = ?, reason = ?, kind = ?, score = ?,
         start_sec = ?, end_sec = ?, framing_mode = ?, zoom_style = ?, zoom_strength = ?, zoom_hold_sec = ?,
-        zoom_at_sec = ?, zoom_focus_x = ?, zoom_focus_y = ?, captions = ?, animated_captions = ?,
+        zoom_at_sec = ?, zoom_focus_x = ?, zoom_focus_y = ?, tracking_target = ?, track_waypoints_json = ?,
+        show_hook_banner = ?, caption_y = ?, hook_y = ?, caption_theme = ?, freeze_effect = ?,
+        hud_pip_json = ?, caption_words_json = ?, story_clips_json = ?,
+        captions = ?, animated_captions = ?,
         sfx = ?, custom_sound_id = ?, overlay_id = ?, auto_replay = ?, status = ?, export_id = ?,
         media_id = ?, error = ?, updated_at = ?
       WHERE project_id = ? AND id = ?
@@ -1704,6 +1795,16 @@ export class V2Store {
       next.zoomAtSec,
       next.zoomFocusX,
       next.zoomFocusY,
+      next.trackingTarget ?? null,
+      JSON.stringify(next.trackWaypoints ?? []),
+      next.showHookBanner === false ? 0 : 1,
+      Number.isFinite(next.captionY) ? Number(next.captionY) : 0.76,
+      Number.isFinite(next.hookY) ? Number(next.hookY) : 0.20,
+      next.captionTheme ?? "viral_yellow",
+      next.freezeEffect ?? "off",
+      next.hudPip ? JSON.stringify(next.hudPip) : null,
+      JSON.stringify(next.captionWords ?? []),
+      JSON.stringify(next.storyClips ?? []),
       next.captions,
       next.animatedCaptions ? 1 : 0,
       next.sfx,

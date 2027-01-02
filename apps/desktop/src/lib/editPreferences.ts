@@ -44,7 +44,7 @@ export const EMPTY_EDIT_PREFERENCES: EditPreferences = {
   customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
   autoZoom: false,
   autoReplay: false,
-  framingMode: "smart_follow",
+  framingMode: "roomy_crop",
   zoomStyle: "off",
   zoomStrength: DEFAULT_ZOOM_STRENGTH,
   shortsCount: DEFAULT_SHORTS_COUNT,
@@ -164,8 +164,10 @@ function matchSfx(body: string): EditSfx | null {
 function matchFramingMode(body: string): VerticalFramingMode | null {
   const token = body.trim().split(/\s+/)[0]?.toLowerCase();
   if (
-    token === "smart_follow" ||
     token === "blur_bg" ||
+    token === "roomy_crop" ||
+    token === "action_crop" ||
+    token === "smart_follow" ||
     token === "center_crop" ||
     token === "full_fit" ||
     token === "split_zoom"
@@ -298,16 +300,34 @@ function parseLine(line: string): ParsedLine | null {
 }
 
 export function defaultEditPreferencesForKind(kind: "video" | "short"): EditPreferences {
+  if (kind === "short") {
+    return {
+      style: null,
+      captions: "important",
+      animatedCaptions: true,
+      sfx: "punchy",
+      customSoundId: null,
+      customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
+      autoZoom: true,
+      autoReplay: false,
+      framingMode: "roomy_crop",
+      zoomStyle: "punch",
+      zoomStrength: 1.32,
+      shortsCount: 5,
+      glossary: [],
+      approval: null
+    };
+  }
   return {
     style: null,
-    captions: kind === "short" ? "important" : null,
+    captions: null,
     animatedCaptions: false,
     sfx: null,
     customSoundId: null,
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
-    framingMode: "smart_follow",
+    framingMode: "roomy_crop",
     zoomStyle: "off",
     zoomStrength: DEFAULT_ZOOM_STRENGTH,
     shortsCount: DEFAULT_SHORTS_COUNT,
@@ -326,7 +346,7 @@ export function hasEditPreferences(prefs: EditPreferences): boolean {
     prefs.autoZoom ||
     !!prefs.overlayId ||
     prefs.autoReplay ||
-    prefs.framingMode !== "smart_follow" ||
+    prefs.framingMode !== "roomy_crop" ||
     prefs.zoomStyle !== "off" ||
     Math.abs(prefs.zoomStrength - DEFAULT_ZOOM_STRENGTH) > 0.001 ||
     prefs.shortsCount !== DEFAULT_SHORTS_COUNT ||
@@ -349,7 +369,7 @@ export function parseEditPreferences(rulesText: string): EditPreferences {
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
-    framingMode: "smart_follow",
+    framingMode: "roomy_crop",
     zoomStyle: "off",
     zoomStrength: DEFAULT_ZOOM_STRENGTH,
     shortsCount: DEFAULT_SHORTS_COUNT,

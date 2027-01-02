@@ -5,6 +5,7 @@ import { cpus } from "node:os";
 import { dirname, extname, isAbsolute, join } from "node:path";
 
 import type { VerticalFramingMode, ZoomStyle } from "./visual-edit.js";
+import type { CaptionTheme, FreezeEffectMode, ShortCaptionWord } from "./types.js";
 
 export type FinishingCaptions = "off" | "important" | "all";
 export type FinishingSfx = "off" | "subtle" | "punchy";
@@ -16,11 +17,27 @@ export interface FinishingSegment {
   assetPath?: string | null | undefined;
 }
 
+export interface SpeakerColorSpan {
+  startSec: number;
+  endSec: number;
+  role: "mic" | "discord" | "other";
+}
+
 export interface FinishEditInput {
   portrait?:boolean;
   overlayId?:string;
   overlayFile?:string;
   vocabulary?:string;
+  hookText?: string;
+  hookDurationSec?: number;
+  hookY?: number;
+  captionY?: number;
+  captionTheme?: CaptionTheme;
+  customWords?: ShortCaptionWord[];
+  freezeEffect?: FreezeEffectMode;
+  freezeAtSec?: number;
+  speakerSpans?: SpeakerColorSpan[];
+  highlightWords?: string[];
   outputPath: string;
   ffmpeg: string;
   whisper: string | null;
@@ -40,6 +57,11 @@ export interface FinishEditInput {
 export interface FinishingOptions {
   overlayId?:string;
   vocabulary?:string;
+  showHookBanner?: boolean;
+  captionY?: number;
+  hookY?: number;
+  captionTheme?: CaptionTheme;
+  freezeEffect?: FreezeEffectMode;
   captions: FinishingCaptions;
   animatedCaptions?: boolean;
   sfx: FinishingSfx;
@@ -55,6 +77,8 @@ export interface TimedWord {
   startSec: number;
   endSec: number;
   text: string;
+  emphasize?: boolean;
+  speaker?: "mic" | "discord" | "other";
 }
 
 export interface AnimatedCue {
@@ -90,6 +114,7 @@ const FRAMING_RE = /^\s*\[Framing\]\s*(.+)$/i;
 const ZOOM_STYLE_RE = /^\s*\[Zoom Style\]\s*(.+)$/i;
 const ZOOM_STRENGTH_RE = /^\s*\[Zoom Strength\]\s*(.+)$/i;
 const SHORTS_COUNT_RE = /^\s*\[Shorts Count\]\s*(.+)$/i;
+const HOOK_BANNER_RE = /^\s*\[Hook Banner\]\s*(.+)$/i;
 const CUSTOM_SOUND_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
 const ALLOWED_AUDIO_EXTENSIONS = new Set([".wav", ".mp3", ".ogg", ".m4a", ".aac", ".flac"]);
@@ -167,7 +192,7 @@ function matchSfx(body: string): FinishingSfx | null {
 }
 
 function matchFramingMode(body: string): VerticalFramingMode | null {
-  const m = /^\s*(smart_follow|blur_bg|center_crop|full_fit|split_zoom)\b/i.exec(body);
+  const m = /^\s*(smart_follow|blur_bg|roomy_crop|action_crop|center_crop|full_fit|split_zoom)\b/i.exec(body);
   return m ? (m[1]!.toLowerCase() as VerticalFramingMode) : null;
 }
 
@@ -261,6 +286,12 @@ export function parseFinishing(rulesText: string): FinishingOptions {
       if (Number.isFinite(raw) && raw >= 1) {
         result.shortsCount = Math.min(20, Math.round(raw));
       }
+      continue;
+    }
+    const hookBannerMatch = HOOK_BANNER_RE.exec(line);
+    if (hookBannerMatch) {
+      const value = matchToggle(hookBannerMatch[1] ?? "");
+      if (value !== null) result.showHookBanner = value;
     }
   }
   return result;
@@ -288,7 +319,8 @@ function runCommand(
   args: string[],
   timeoutMs: number,
   signal: AbortSignal,
-  label: string
+  label: string,
+  options?: { cwd?: string; env?: NodeJS.ProcessEnv }
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
@@ -298,7 +330,9 @@ function runCommand(
 
     const child = spawn(bin, args, {
       stdio: ["ignore", "ignore", "pipe"],
-      windowsHide: true
+      windowsHide: true,
+      ...(options?.cwd ? { cwd: options.cwd } : {}),
+      ...(options?.env ? { env: options.env } : {})
     });
 
     let stderr = "";
@@ -421,10 +455,119 @@ function formatSrt(cues: SrtCue[]): string {
     .join("\n");
 }
 
-const MAX_ANIMATED_WORDS_PER_CUE = 6;
-const MAX_ANIMATED_CHARS_PER_CUE = 40;
-const ANIMATED_PHRASE_GAP_SEC = 0.65;
+const MAX_ANIMATED_WORDS_PER_CUE = 3;
+const MAX_ANIMATED_CHARS_PER_CUE = 22;
+const ANIMATED_PHRASE_GAP_SEC = 0.35;
 const WHISPER_SPECIAL_TOKEN_RE = /^\[.*\]$/;
+const APOSTROPHE_SUFFIX_RE = /^['’`]/;
+const PUNCTUATION_ONLY_RE = /^[,.;:!?…%)]+$/;
+
+export function toTurkishUpper(text: string): string {
+  return text.replace(/i/g, "İ").replace(/ı/g, "I").toUpperCase();
+}
+
+export function customWordsToAnimatedCues(words: ShortCaptionWord[]): AnimatedCue[] {
+  const timed: TimedWord[] = [];
+  for (const w of words) {
+    if (w.muted) continue;
+    const text = escapeAssText(w.text);
+    if (!text) continue;
+    const startSec = Math.max(0, Number.isFinite(w.startSec) ? w.startSec : 0);
+    const endSec = Math.max(startSec + 0.08, Number.isFinite(w.endSec) ? w.endSec : startSec + 0.3);
+    timed.push({
+      startSec,
+      endSec,
+      text,
+      ...(w.emphasize ? { emphasize: true } : {}),
+      ...(w.speaker ? { speaker: w.speaker } : {})
+    });
+  }
+  return groupWordsIntoCues(timed);
+}
+
+function distributeWordsWeighted(words: TimedWord[], startSec: number, endSec: number): TimedWord[] {
+  const safeStart = Math.max(0, Number.isFinite(startSec) ? startSec : 0);
+  const minDur = Math.max(0.08, words.length * 0.04);
+  const safeEnd = Math.max(safeStart + minDur, Number.isFinite(endSec) ? endSec : safeStart + minDur);
+  const duration = safeEnd - safeStart;
+  const totalWeight = words.reduce((acc, w) => acc + Math.max(1, w.text.length), 0);
+  let cursor = safeStart;
+  return words.map((word, idx) => {
+    const share = (Math.max(1, word.text.length) / totalWeight) * duration;
+    const wStart = cursor;
+    const wEnd = idx === words.length - 1 ? safeEnd : Math.min(safeEnd, cursor + share);
+    cursor = wEnd;
+    return {
+      startSec: wStart,
+      endSec: Math.max(wStart + 0.01, wEnd),
+      text: word.text,
+      ...(word.emphasize ? { emphasize: true } : {}),
+      ...(word.speaker ? { speaker: word.speaker } : {})
+    };
+  });
+}
+
+/**
+ * Ensures word timings are strictly monotonic, non-zero-width, and non-overlapping
+ * inside `[cueStartSec, cueEndSec]`. When Whisper `-ojf` emits missing, collapsed,
+ * or overlapping token offsets, gracefully redistributes windows by character length.
+ */
+export function normalizeTimedWords(
+  words: TimedWord[],
+  cueStartSec: number,
+  cueEndSec: number
+): TimedWord[] {
+  if (words.length === 0) return [];
+  const cleaned = words
+    .map((w) => ({
+      startSec: Number.isFinite(w.startSec) ? Math.max(0, w.startSec) : Number.NaN,
+      endSec: Number.isFinite(w.endSec) ? Math.max(0, w.endSec) : Number.NaN,
+      text: escapeAssText(w.text),
+      ...(w.emphasize ? { emphasize: true } : {}),
+      ...(w.speaker ? { speaker: w.speaker } : {})
+    }))
+    .filter((w) => w.text.length > 0);
+  if (cleaned.length === 0) return [];
+
+  const firstStart = Number.isFinite(cleaned[0]!.startSec) ? cleaned[0]!.startSec : 0;
+  const lastEnd = Number.isFinite(cleaned[cleaned.length - 1]!.endSec) ? cleaned[cleaned.length - 1]!.endSec : firstStart + 0.2;
+  const rangeStart = Number.isFinite(cueStartSec) ? Math.max(0, cueStartSec) : firstStart;
+  const rangeEnd = Number.isFinite(cueEndSec) && cueEndSec > rangeStart ? cueEndSec : Math.max(rangeStart + 0.08, lastEnd);
+
+  let valid = true;
+  let prevEnd = -1;
+  for (const w of cleaned) {
+    if (!Number.isFinite(w.startSec) || !Number.isFinite(w.endSec)) {
+      valid = false;
+      break;
+    }
+    if (w.endSec <= w.startSec + 0.005) {
+      valid = false;
+      break;
+    }
+    if (prevEnd >= 0 && w.startSec < prevEnd - 0.005) {
+      valid = false;
+      break;
+    }
+    prevEnd = w.endSec;
+  }
+
+  if (!valid) {
+    return distributeWordsWeighted(cleaned, rangeStart, rangeEnd);
+  }
+
+  return cleaned.map((w, idx) => {
+    const startSec = idx === 0 ? w.startSec : Math.max(w.startSec, cleaned[idx - 1]!.endSec);
+    const endSec = Math.max(startSec + 0.01, w.endSec);
+    return {
+      startSec,
+      endSec,
+      text: w.text,
+      ...(w.emphasize ? { emphasize: true } : {}),
+      ...(w.speaker ? { speaker: w.speaker } : {})
+    };
+  });
+}
 
 export function escapeAssText(text: string): string {
   return text
@@ -474,7 +617,9 @@ function groupWordsIntoCues(words: TimedWord[]): AnimatedCue[] {
     const safeWord: TimedWord = {
       startSec: Math.max(0, word.startSec),
       endSec: Math.max(word.startSec, word.endSec),
-      text: cleaned
+      text: cleaned,
+      ...(word.emphasize ? { emphasize: true } : {}),
+      ...(word.speaker ? { speaker: word.speaker } : {})
     };
 
     const prev = bucket[bucket.length - 1];
@@ -545,9 +690,11 @@ export function parseWhisperJsonCues(rawJson: string): AnimatedCue[] {
 
       const startSec = Math.max(0, fromMs / 1000);
       const endSec = Math.max(startSec, toMs / 1000);
-      const startsNewWord = /^\s/.test(rawText) || segWords.length === 0;
+      const attachesToPrev =
+        segWords.length > 0 &&
+        (!/^\s/.test(rawText) || APOSTROPHE_SUFFIX_RE.test(trimmed) || PUNCTUATION_ONLY_RE.test(trimmed));
 
-      if (startsNewWord) {
+      if (!attachesToPrev) {
         segWords.push({ startSec, endSec, text: trimmed });
       } else {
         const last = segWords[segWords.length - 1]!;
@@ -557,7 +704,13 @@ export function parseWhisperJsonCues(rawJson: string): AnimatedCue[] {
     }
 
     if (segWords.length > 0) {
-      allWords.push(...segWords);
+      const segStart = typeof segObj.offsets?.from === "number" && Number.isFinite(segObj.offsets.from)
+        ? Math.max(0, segObj.offsets.from / 1000)
+        : segWords[0]!.startSec;
+      const segEnd = typeof segObj.offsets?.to === "number" && Number.isFinite(segObj.offsets.to)
+        ? Math.max(segStart + 0.08, segObj.offsets.to / 1000)
+        : segWords[segWords.length - 1]!.endSec;
+      allWords.push(...normalizeTimedWords(segWords, segStart, segEnd));
     } else if (
       typeof segObj.text === "string" &&
       typeof segObj.offsets?.from === "number" &&
@@ -609,50 +762,214 @@ export function srtCuesToAnimatedCues(cues: SrtCue[]): AnimatedCue[] {
   return result;
 }
 
+const DEFAULT_DANGER_HIGHLIGHT_WORDS = new Set([
+  "öldüm", "ölüyorum", "öldü", "öleceğim", "vuruldum", "vurdum", "vurdu",
+  "bomba", "patladı", "patlayacak", "kaç", "kaçın", "dikkat", "tehlike",
+  "bitti", "kaybettik", "yandık", "yandı", "imdat", "düştüm", "düştü",
+  "eyvah", "hayır", "sakın", "dead", "boom", "run", "panic", "fail", "watch", "stop"
+]);
+
+function normalizeMatchToken(word: string): string {
+  return word
+    .replace(/İ/g, "i")
+    .replace(/I/g, "ı")
+    .toLowerCase()
+    .replace(/[^a-z0-9çğıöşü]+/g, "");
+}
+
+function resolveWordSpeakerRole(
+  startSec: number,
+  endSec: number,
+  speakerSpans?: SpeakerColorSpan[]
+): "mic" | "discord" | "other" {
+  if (!speakerSpans || speakerSpans.length === 0) return "mic";
+  const mid = (startSec + endSec) / 2;
+  let bestRole: "mic" | "discord" | "other" = "mic";
+  let bestOverlap = 0;
+  for (const span of speakerSpans) {
+    const overlap = Math.min(endSec, span.endSec) - Math.max(startSec, span.startSec);
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap;
+      bestRole = span.role;
+    } else if (bestOverlap === 0 && mid >= span.startSec - 0.15 && mid <= span.endSec + 0.15) {
+      bestRole = span.role;
+    }
+  }
+  return bestRole;
+}
+
+export interface AnimatedAssOptions {
+  hookText?: string;
+  hookDurationSec?: number;
+  hookY?: number;
+  captionY?: number;
+  captionTheme?: CaptionTheme;
+  speakerSpans?: SpeakerColorSpan[];
+  highlightWords?: string[];
+}
+
+interface ThemePalette {
+  inactiveColor: string;
+  micColor: string;
+  discordColor: string;
+  dangerColor: string;
+  hookColor: string;
+  borderStyle: 1 | 3;
+  outline: number;
+  shadow: number;
+  backColor: string;
+  popScale: number;
+}
+
+const CAPTION_THEME_PALETTES: Record<CaptionTheme, ThemePalette> = {
+  viral_yellow: {
+    inactiveColor: "&H00FFFFFF&",
+    micColor: "&H0000FFFF&",
+    discordColor: "&H00FFFF00&",
+    dangerColor: "&H000000FF&",
+    hookColor: "&H0000FFFF",
+    borderStyle: 1,
+    outline: 4,
+    shadow: 2,
+    backColor: "&H80000000",
+    popScale: 125
+  },
+  neon_cyber: {
+    inactiveColor: "&H00FFFFFF&",
+    micColor: "&H00FFFF00&",
+    discordColor: "&H00FF66FF&",
+    dangerColor: "&H004433FF&",
+    hookColor: "&H00FFFF00",
+    borderStyle: 1,
+    outline: 4,
+    shadow: 2,
+    backColor: "&H80000000",
+    popScale: 126
+  },
+  cinematic_clean: {
+    inactiveColor: "&H00F2F2F2&",
+    micColor: "&H0066E0FF&",
+    discordColor: "&H00FFE088&",
+    dangerColor: "&H003344FF&",
+    hookColor: "&H00FFFFFF",
+    borderStyle: 1,
+    outline: 2,
+    shadow: 3,
+    backColor: "&H90000000",
+    popScale: 112
+  },
+  pop_box: {
+    inactiveColor: "&H00FFFFFF&",
+    micColor: "&H0000FFFF&",
+    discordColor: "&H00FFFF00&",
+    dangerColor: "&H003333FF&",
+    hookColor: "&H0000FFFF",
+    borderStyle: 3,
+    outline: 6,
+    shadow: 0,
+    backColor: "&HC814101C",
+    popScale: 120
+  }
+};
+
 /**
- * Builds a tasteful ASS subtitle script using smooth `\kf` karaoke word emphasis
- * (warm amber highlight sweeping across crisp white text with subtle fade-in/out).
+ * Builds a punchy per-active-word Kinetic Pop ASS subtitle script (NO `\k`/`\kf` tags).
+ * Emits one `Dialogue:` event per word with Turkish-safe uppercase, spring scale pop,
+ * customizable vertical placement (defaults to lower bokeh shelf MarginV=461 on 1920p),
+ * 4 typography themes, speaker colors (no `[Name]:` tags), semantic/manual red emphasis,
+ * and an optional top `HookHeader` banner.
  */
-export function buildAnimatedAss(cues: AnimatedCue[],portrait=false): string {
+export function buildAnimatedAss(
+  cues: AnimatedCue[],
+  portrait = false,
+  options?: AnimatedAssOptions
+): string {
+  const playResX = portrait ? 1080 : 1920;
+  const playResY = portrait ? 1920 : 1080;
+  const fontSize = portrait ? 64 : 54;
+  // Default captionY = 0.76 -> MarginV = 461px on 1920p: sits cleanly on the lower bokeh shelf
+  // right below the roomy_crop gameplay window and safely above YouTube's bottom title UI.
+  const captionY = portrait
+    ? Math.min(0.88, Math.max(0.40, Number.isFinite(options?.captionY) ? options!.captionY! : 0.76))
+    : 0.93;
+  const hookY = portrait
+    ? Math.min(0.40, Math.max(0.08, Number.isFinite(options?.hookY) ? options!.hookY! : 0.20))
+    : 0.05;
+  const marginL = portrait ? 120 : 120;
+  const marginR = portrait ? 160 : 120;
+  const marginV = portrait ? Math.round((1 - captionY) * playResY) : 75;
+  const hookFontSize = portrait ? 52 : 44;
+  const hookMarginV = portrait ? Math.round(hookY * playResY) : 54;
+  const theme: CaptionTheme = options?.captionTheme ?? "viral_yellow";
+  const pal = CAPTION_THEME_PALETTES[theme] ?? CAPTION_THEME_PALETTES.viral_yellow;
   const header = [
     "[Script Info]",
     "ScriptType: v4.00+",
-    portrait ? "PlayResX: 720" : "PlayResX: 1280",
-    portrait ? "PlayResY: 1280" : "PlayResY: 720",
+    `PlayResX: ${playResX}`,
+    `PlayResY: ${playResY}`,
     "WrapStyle: 0",
     "ScaledBorderAndShadow: yes",
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: Karaoke,Segoe UI,${portrait?40:44},&H0048D1FF,&H00FFFFFF,&H00121212,&H66000000,-1,0,0,0,100,100,0,0,1,3,1.5,2,48,48,${portrait?220:62},1`,
+    `Style: Karaoke,Arial,${fontSize},&H00FFFFFF,&H0000FFFF,&H00000000,${pal.backColor},-1,0,0,0,100,100,0,0,${pal.borderStyle},${pal.outline},${pal.shadow},2,${marginL},${marginR},${marginV},1`,
+    `Style: HookHeader,Arial,${hookFontSize},${pal.hookColor},&H000000FF,&H00000000,${pal.backColor},-1,0,0,0,100,100,1,0,${pal.borderStyle},${pal.outline},${pal.shadow},8,${marginL},${marginR},${hookMarginV},1`,
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
   ];
 
+  const highlightSet = new Set(DEFAULT_DANGER_HIGHLIGHT_WORDS);
+  for (const w of options?.highlightWords ?? []) {
+    const clean = normalizeMatchToken(w);
+    if (clean) highlightSet.add(clean);
+  }
+
   const lines: string[] = [];
+
+  const rawHook = options?.hookText ? escapeAssText(options.hookText).trim() : "";
+  if (rawHook) {
+    const conciseHook = rawHook.length > 48 ? `${rawHook.slice(0, 45).trim()}...` : rawHook;
+    const hookDur = Math.min(6.0, Math.max(1.5, Number.isFinite(options?.hookDurationSec) ? options!.hookDurationSec! : 4.0));
+    lines.push(
+      `Dialogue: 1,0:00:00.00,${formatAssTimestamp(hookDur)},HookHeader,,0,0,0,,{\\fad(150,250)}${toTurkishUpper(conciseHook)}`
+    );
+  }
 
   for (const cue of cues) {
     if (cue.words.length === 0) continue;
-    const startSec = Math.max(0, cue.startSec);
-    const endSec = Math.max(startSec + 0.08, cue.endSec);
+    const words = normalizeTimedWords(cue.words, cue.startSec, cue.endSec);
+    if (words.length === 0) continue;
 
-    const parts: string[] = ["{\\fad(80,100)}"];
-    for (let i = 0; i < cue.words.length; i += 1) {
-      const word = cue.words[i]!;
-      const text = escapeAssText(word.text);
-      if (!text) continue;
-      const next = cue.words[i + 1];
-      const slotEnd = next ? Math.max(word.endSec, next.startSec) : endSec;
-      const slotCs = Math.max(1, Math.round(Math.max(0.01, slotEnd - word.startSec) * 100));
-      const space = i < cue.words.length - 1 ? " " : "";
-      parts.push(`{\\kf${slotCs}}${text}${space}`);
+    const upperWords = words.map((w) => toTurkishUpper(escapeAssText(w.text)));
+    for (let i = 0; i < words.length; i += 1) {
+      const active = words[i]!;
+      const next = words[i + 1];
+      const eventStart = Math.max(0, active.startSec);
+      const rawEnd = next ? Math.min(next.startSec, Math.max(active.endSec, eventStart + 0.04)) : Math.max(active.endSec, eventStart + 0.04);
+      const eventEnd = next && rawEnd <= eventStart ? next.startSec : Math.max(eventStart + 0.04, rawEnd);
+      if (eventEnd <= eventStart) continue;
+
+      const rendered = upperWords
+        .map((text, idx) => {
+          const wordItem = words[idx]!;
+          const role = wordItem.speaker ?? resolveWordSpeakerRole(wordItem.startSec, wordItem.endSec, options?.speakerSpans);
+          const isDanger = Boolean(wordItem.emphasize) || highlightSet.has(normalizeMatchToken(wordItem.text));
+          const activeColor = isDanger
+            ? pal.dangerColor
+            : role === "discord"
+              ? pal.discordColor
+              : pal.micColor;
+          return idx === i
+            ? `{\\1c${activeColor}\\fscx${pal.popScale}\\fscy${pal.popScale}\\t(0,90,1,\\fscx100\\fscy100)}${text}{\\r}`
+            : `{\\1c${pal.inactiveColor}}${text}{\\r}`;
+        })
+        .join(" ");
+
+      lines.push(
+        `Dialogue: 0,${formatAssTimestamp(eventStart)},${formatAssTimestamp(eventEnd)},Karaoke,,0,0,0,,${rendered}`
+      );
     }
-
-    if (parts.length <= 1) continue;
-    lines.push(
-      `Dialogue: 0,${formatAssTimestamp(startSec)},${formatAssTimestamp(endSec)},Karaoke,,0,0,0,,${parts.join("")}`
-    );
   }
 
   return `${header.join("\n")}\n${lines.join("\n")}\n`;
@@ -807,17 +1124,6 @@ export function selectSfxCuts(
   return picked.sort((a, b) => a.timeSec - b.timeSec);
 }
 
-function escapeFfmpegFilterPath(filePath: string): string {
-  return filePath
-    .replace(/\\/g, "/")
-    .replace(/:/g, "\\:")
-    .replace(/'/g, "\\'")
-    .replace(/\[/g, "\\[")
-    .replace(/\]/g, "\\]")
-    .replace(/;/g, "\\;")
-    .replace(/,/g, "\\,");
-}
-
 function buildSynthesizedSfxSource(kind: "whoosh" | "impact", level: "subtle" | "punchy" = "subtle"): string {
   if (kind === "whoosh") {
     const vol = level === "punchy" ? "0.38" : "0.26";
@@ -852,7 +1158,8 @@ function assertValidOptions(input: FinishEditInput): string | null {
   if (input.customSoundPath !== undefined && input.customSoundPath.trim() !== "") {
     validatedCustomSoundPath = validateCustomSoundPath(input.customSoundPath);
   }
-  if (input.captions !== "off") {
+  const hasCustomWords = Array.isArray(input.customWords) && input.customWords.some((w) => !w.muted && w.text.trim().length > 0);
+  if (input.captions !== "off" && !hasCustomWords) {
     if (!input.whisper || !input.whisper.trim()) {
       throw new Error("Local Whisper CLI is required for captions but is not configured.");
     }
@@ -874,7 +1181,9 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   const validatedCustomSoundPath = assertValidOptions(input);
 
   const wantsSfx = input.sfx === "subtle" || input.sfx === "punchy" || validatedCustomSoundPath !== null;
-  if (input.captions === "off" && !wantsSfx && !input.overlayId) {
+  const wantsHookBanner = Boolean(input.hookText && input.hookText.trim().length > 0);
+  const wantsFreeze = Boolean(input.freezeEffect && input.freezeEffect !== "off");
+  if (input.captions === "off" && !wantsSfx && !input.overlayId && !wantsHookBanner && !wantsFreeze) {
     return;
   }
 
@@ -883,13 +1192,20 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     throw new Error(`Rendered output file not found: ${input.outputPath}`);
   }
 
-  const sfxLevel: "subtle" | "punchy" = input.sfx === "punchy" ? "punchy" : "subtle";
+  const sfxLevel: "subtle" | "punchy" = input.sfx === "punchy" || wantsFreeze ? "punchy" : "subtle";
   const { spans, totalDuration } = buildTimeline(input.segments);
-  const sfxCuts = wantsSfx
+  const effectiveFreezeAt = wantsFreeze && totalDuration >= 1.5
+    ? Math.min(totalDuration - 0.85, Math.max(0.25, Number.isFinite(input.freezeAtSec) ? input.freezeAtSec! : totalDuration * 0.42))
+    : null;
+  const combinedZoomOffsets = [
+    ...(input.zoomOffsetsSec ?? []),
+    ...(effectiveFreezeAt !== null ? [effectiveFreezeAt] : [])
+  ];
+  const sfxCuts = (wantsSfx || effectiveFreezeAt !== null)
     ? selectSfxCuts(spans, {
         sfxLevel,
         totalDurationSec: totalDuration,
-        ...(input.zoomOffsetsSec ? { zoomOffsetsSec: input.zoomOffsetsSec } : {})
+        ...(combinedZoomOffsets.length > 0 ? { zoomOffsetsSec: combinedZoomOffsets } : {})
       })
     : [];
   const rawGain = clampCustomSoundGain(input.customSoundGain);
@@ -897,7 +1213,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     input.sfx === "punchy" ? Math.round(Math.min(0.9, rawGain * 1.15) * 100) / 100 : rawGain;
 
   const needsCaptions = input.captions !== "off";
-  if (!needsCaptions && !input.overlayId && sfxCuts.length === 0) {
+  if (!needsCaptions && !wantsHookBanner && !wantsFreeze && !input.overlayId && sfxCuts.length === 0) {
     return;
   }
 
@@ -907,7 +1223,8 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   const rawSrtPath = `${srtBase}.srt`;
   const rawJsonPath = `${srtBase}.json`;
   const burnSrtCandidate = join(tempDir, "burn.srt");
-  const burnAssCandidate = join(tempDir, "burn.ass");
+  const burnAssCandidate = join(tempDir, "captions.ass");
+  const fontsConfPath = join(tempDir, "fonts.conf");
   const tempOutPath = join(tempDir, "finished.mp4");
 
   try {
@@ -915,7 +1232,22 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     let burnAssPath: string | null = null;
     const wantsAnimatedCaptions = Boolean(input.animatedCaptions) && needsCaptions;
 
-    if (needsCaptions) {
+    const assOptions: AnimatedAssOptions = {
+      ...(wantsHookBanner ? { hookText: input.hookText!, hookDurationSec: Math.min(input.hookDurationSec ?? 4.0, Math.max(1.5, totalDuration)) } : {}),
+      ...(input.hookY !== undefined ? { hookY: input.hookY } : {}),
+      ...(input.captionY !== undefined ? { captionY: input.captionY } : {}),
+      ...(input.captionTheme ? { captionTheme: input.captionTheme } : {}),
+      ...(input.speakerSpans ? { speakerSpans: input.speakerSpans } : {}),
+      ...(input.highlightWords ? { highlightWords: input.highlightWords } : {})
+    };
+    const customCues = Array.isArray(input.customWords) && input.customWords.length > 0
+      ? customWordsToAnimatedCues(input.customWords)
+      : [];
+
+    if (needsCaptions && customCues.length > 0) {
+      await writeFile(burnAssCandidate, buildAnimatedAss(customCues, input.portrait, assOptions), "utf8");
+      burnAssPath = burnAssCandidate;
+    } else if (needsCaptions) {
       const whisperBin = input.whisper!;
       const modelPath = input.model!;
 
@@ -992,8 +1324,12 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
           input.captions === "important"
             ? filterImportantGeneric(animatedCues, importantSpans)
             : animatedCues;
-        if (selectedAnimated.length > 0) {
-          await writeFile(burnAssCandidate, buildAnimatedAss(selectedAnimated,input.portrait), "utf8");
+        if (selectedAnimated.length > 0 || wantsHookBanner) {
+          await writeFile(
+            burnAssCandidate,
+            buildAnimatedAss(selectedAnimated, input.portrait, assOptions),
+            "utf8"
+          );
           burnAssPath = burnAssCandidate;
         }
       } else {
@@ -1005,13 +1341,36 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
             : allCues;
 
         if (selectedCues.length > 0) {
-          await writeFile(burnSrtCandidate, formatSrt(selectedCues), "utf8");
-          burnSrtPath = burnSrtCandidate;
+          if (wantsHookBanner) {
+            await writeFile(
+              burnAssCandidate,
+              buildAnimatedAss(srtCuesToAnimatedCues(selectedCues), input.portrait, assOptions),
+              "utf8"
+            );
+            burnAssPath = burnAssCandidate;
+          } else {
+            await writeFile(burnSrtCandidate, formatSrt(selectedCues), "utf8");
+            burnSrtPath = burnSrtCandidate;
+          }
+        } else if (wantsHookBanner) {
+          await writeFile(
+            burnAssCandidate,
+            buildAnimatedAss([], input.portrait, assOptions),
+            "utf8"
+          );
+          burnAssPath = burnAssCandidate;
         }
       }
+    } else if (wantsHookBanner) {
+      await writeFile(
+        burnAssCandidate,
+        buildAnimatedAss([], input.portrait, assOptions),
+        "utf8"
+      );
+      burnAssPath = burnAssCandidate;
     }
 
-    if (!burnAssPath && !burnSrtPath && !input.overlayId && sfxCuts.length === 0) {
+    if (!burnAssPath && !burnSrtPath && !wantsFreeze && !input.overlayId && sfxCuts.length === 0) {
       return;
     }
 
@@ -1037,11 +1396,12 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     }
 
     const subtitleStyle =
-      "FontName=Segoe UI,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=36";
+      "FontName=Arial,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=36";
+    // Use relative filenames inside tempDir (cwd) to avoid Windows C:\ escaping bugs in libass.
     const subtitleFilter = burnAssPath
-      ? `ass='${escapeFfmpegFilterPath(burnAssPath)}'`
+      ? "ass=captions.ass"
       : burnSrtPath
-        ? `subtitles='${escapeFfmpegFilterPath(burnSrtPath)}':charenc=UTF-8:force_style='${subtitleStyle}'`
+        ? `subtitles=burn.srt:charenc=UTF-8:force_style='${subtitleStyle}'`
         : null;
 
     const filterParts:string[]=[];
@@ -1049,8 +1409,54 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     const at=focus ? Math.max(0,focus.tlStart+focus.duration/2-0.5) : 0;
     const enabled="enable='between(t,"+at.toFixed(3)+","+(at+1.5).toFixed(3)+")'";
     const badge=input.overlayId==="wow" ? "WOW!" : input.overlayId==="oops" ? "OOPS!" : null;
+
+    // On Windows, both libass (ass/subtitles) and drawtext need a valid FONTCONFIG_FILE.
+    let ffmpegEnv: NodeJS.ProcessEnv | undefined;
+    if ((subtitleFilter || badge) && process.platform === "win32") {
+      await writeFile(
+        fontsConfPath,
+        '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig><dir>C:/Windows/Fonts</dir></fontconfig>\n',
+        "utf8"
+      );
+      ffmpegEnv = { ...process.env, FONTCONFIG_FILE: fontsConfPath };
+    }
+    let videoInputLabel = "0:v:0";
+    if (effectiveFreezeAt !== null && input.freezeEffect === "bw_boom") {
+      const fDur = Math.min(0.75, Math.max(0.35, totalDuration - effectiveFreezeAt - 0.15));
+      const fStart = effectiveFreezeAt.toFixed(3);
+      const fHoldEnd = (effectiveFreezeAt + fDur).toFixed(3);
+      const fSnapEnd = (effectiveFreezeAt + 0.05).toFixed(3);
+      filterParts.push(
+        `[0:v:0]split=3[fz_pre][fz_mid][fz_post];` +
+        `[fz_pre]trim=start=0:end=${fStart},setpts=PTS-STARTPTS[fz_p1];` +
+        `[fz_mid]trim=start=${fStart}:end=${fSnapEnd},setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=${fDur.toFixed(3)},trim=duration=${fDur.toFixed(3)},hue=s=0,eq=contrast=1.18:brightness=-0.03[fz_p2];` +
+        `[fz_post]trim=start=${fHoldEnd},setpts=PTS-STARTPTS[fz_p3];` +
+        `[fz_p1][fz_p2][fz_p3]concat=n=3:v=1:a=0,setpts=PTS-STARTPTS[vfrz]`
+      );
+      videoInputLabel = "vfrz";
+    } else if (effectiveFreezeAt !== null && input.freezeEffect === "red_flash") {
+      const fStart = effectiveFreezeAt.toFixed(3);
+      const fEnd = (effectiveFreezeAt + 0.42).toFixed(3);
+      filterParts.push(
+        `[0:v:0]colorbalance=rs=0.28:gs=-0.09:bs=-0.09:enable='between(t,${fStart},${fEnd})',eq=contrast=1.15:enable='between(t,${fStart},${fEnd})'[vfrz]`
+      );
+      videoInputLabel = "vfrz";
+    }
+
     const layers=subtitleFilter ? [subtitleFilter] : [];
-    if (badge) layers.push("drawtext=text='"+badge+"':fontsize=h/13:fontcolor=white:box=1:boxcolor=0xe83e62@0.9:boxborderw=16:x=(w-tw)/2:y=h*0.16:"+enabled);
+    if (badge) {
+      let fontOpt = "";
+      if (process.platform === "win32") {
+        const winFont = [
+          "C:/Windows/Fonts/arialbd.ttf",
+          "C:/Windows/Fonts/arial.ttf",
+          "C:/Windows/Fonts/segoeuib.ttf",
+          "C:/Windows/Fonts/segoeui.ttf"
+        ].find((p) => existsSync(p));
+        if (winFont) fontOpt = `fontfile='${winFont.replace(/:/g, "\\:")}':`;
+      }
+      layers.push("drawtext="+fontOpt+"text='"+badge+"':fontsize=h/13:fontcolor=white:box=1:boxcolor=0xe83e62@0.9:boxborderw=16:x=(w-tw)/2:y=h*0.16:"+enabled);
+    }
     if (input.overlayFile) {
       ffArgs.push("-protocol_whitelist","file","-i",input.overlayFile);
       filterParts.push("["+(sfxCuts.length+1)+":v]scale=320:-2,setpts=PTS-STARTPTS+"+at.toFixed(3)+"/TB[sticker]");
@@ -1059,9 +1465,11 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
     if (layers.length) {
       if (input.overlayFile) {
         const last=layers.pop()!;
-        if(layers.length)filterParts.push("[0:v:0]"+layers.join(",")+"[base]");
-        filterParts.push((layers.length?"[base]":"[0:v:0]")+"[sticker]"+last+"[vout]");
-      } else filterParts.push("[0:v:0]"+layers.join(",")+"[vout]");
+        if(layers.length)filterParts.push("["+videoInputLabel+"]"+layers.join(",")+"[base]");
+        filterParts.push((layers.length?"[base]":"["+videoInputLabel+"]")+"[sticker]"+last+"[vout]");
+      } else filterParts.push("["+videoInputLabel+"]"+layers.join(",")+"[vout]");
+    } else if (videoInputLabel !== "0:v:0") {
+      filterParts.push("["+videoInputLabel+"]null[vout]");
     }
     const videoEffect=filterParts.length>0;
     if (sfxCuts.length > 0) {
@@ -1116,7 +1524,14 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
 
     ffArgs.push("-movflags", "+faststart", "-y", tempOutPath);
 
-    await runCommand(input.ffmpeg, ffArgs, RENDER_TIMEOUT_MS, input.signal, "Finish MP4 render");
+    await runCommand(
+      input.ffmpeg,
+      ffArgs,
+      RENDER_TIMEOUT_MS,
+      input.signal,
+      "Finish MP4 render",
+      (subtitleFilter || badge) ? { ...(subtitleFilter ? { cwd: tempDir } : {}), ...(ffmpegEnv ? { env: ffmpegEnv } : {}) } : undefined
+    );
 
     throwIfAborted(input.signal);
 

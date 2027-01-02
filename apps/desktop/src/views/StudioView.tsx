@@ -20,6 +20,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Crosshair,
   Download,
   ExternalLink,
   Eye,
@@ -60,6 +61,7 @@ import {
   analyzeMedia,
   captureVideoThumbnail,
   createChannelPlaylist,
+  createShortFromMoment,
   getChannelPlaylists,
   getMediaAnalysis,
   getMediaQc,
@@ -90,6 +92,7 @@ import type {
   Language,
   MediaAnalysisResult,
   MediaItem,
+  MediaMomentCandidate,
   MediaRole,
   MomentKind,
   PaceMode,
@@ -286,6 +289,16 @@ export function StudioView({
   const [isPlaying, setIsPlaying] = useState(false);
   const [loopActiveClip, setLoopActiveClip] = useState(false);
   const [previewShortLoop, setPreviewShortLoop] = useState<ShortDraft | null>(null);
+  const [activeShortPreview, setActiveShortPreview] = useState<ShortDraft | null>(null);
+  const [showSafeZone, setShowSafeZone] = useState(false);
+  const [focusPickMode, setFocusPickMode] = useState(false);
+  const [externalFocusPoint, setExternalFocusPoint] = useState<{ shortId: string; x: number; y: number } | null>(null);
+  const [externalLayoutPatch, setExternalLayoutPatch] = useState<{ shortId: string; captionY?: number; hookY?: number; seq: number } | null>(null);
+  const [shortPreviewVideo, setShortPreviewVideo] = useState<{ shortId: string; url: string; startSec: number; endSec: number } | null>(null);
+  const [draggingOverlay, setDraggingOverlay] = useState<"hook" | "caption" | null>(null);
+  const stageFrameRef = useRef<HTMLDivElement | null>(null);
+  const [selectedHeatmapMoment, setSelectedHeatmapMoment] = useState<MediaMomentCandidate | null>(null);
+  const [creatingFromMoment, setCreatingFromMoment] = useState(false);
   const [shortsWorkshopOpen, setShortsWorkshopOpen] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -357,6 +370,10 @@ export function StudioView({
     setAiPace(project.pace || "fast");
     setVideoBlueprintId("");
     setShortsBlueprintId("");
+    setActiveShortPreview(null);
+    setPreviewShortLoop(null);
+    setFocusPickMode(false);
+    setExternalFocusPoint(null);
     const initialMedia = project.media[0] ?? null;
     const initialRole: MediaRole = initialMedia?.role ?? (project.format === "shorts" ? "short" : "raw");
     setFrameRatio(initialRole === "short" ? "9:16" : "16:9");
@@ -892,6 +909,7 @@ export function StudioView({
 
   const handleSeekToShort = (short: ShortDraft) => {
     setPreviewShortLoop(short);
+    setActiveShortPreview(short);
     setFrameRatio("9:16");
     setSelectedSegmentId(null);
     const hasSource = project.media.some((m) => m.id === short.sourceMediaId);
@@ -1802,69 +1820,364 @@ export function StudioView({
                     </div>
                   )}
                 </div>
-                <div className="pointer-events-auto flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-black/60 p-0.5 backdrop-blur-md">
-                  {(["16:9", "9:16"] as AspectRatio[]).map((ratio) => (
+                <div className="pointer-events-auto flex shrink-0 items-center gap-1.5">
+                  {frameRatio === "9:16" && (
                     <button
-                      key={ratio}
                       type="button"
-                      onClick={() => {
-                        setFrameRatio(ratio);
-                        if (ratio === "16:9") setPreviewShortLoop(null);
-                      }}
-                      className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
-                        frameRatio === ratio ? "bg-white/20 text-white" : "text-white/60 hover:text-white"
+                      onClick={() => setShowSafeZone((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md transition-colors ${
+                        showSafeZone
+                          ? "border-[var(--accent)]/60 bg-[var(--accent)]/25 text-white"
+                          : "border-white/12 bg-black/60 text-white/70 hover:text-white"
                       }`}
+                      title={dict.shortsStudio.safeZoneToggle}
                     >
-                      {ratio === "16:9" ? dict.studio.step2.frame169 : dict.studio.step2.frame916}
+                      {showSafeZone ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                      <span className="hidden sm:inline">{dict.shortsStudio.safeZoneToggle}</span>
                     </button>
-                  ))}
+                  )}
+                  {frameRatio === "9:16" && activeShortPreview && (
+                    <button
+                      type="button"
+                      onClick={() => setFocusPickMode((prev) => !prev)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-md transition-colors ${
+                        focusPickMode
+                          ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                          : "border-white/12 bg-black/60 text-white/70 hover:text-white"
+                      }`}
+                      title={dict.shortsStudio.clickStageHint}
+                    >
+                      <Crosshair className="h-3 w-3" />
+                      <span>{language === "tr" ? "Odak Seç" : "Pick Focus"}</span>
+                    </button>
+                  )}
+                  <div className="flex shrink-0 items-center gap-0.5 rounded-full border border-white/12 bg-black/60 p-0.5 backdrop-blur-md">
+                    {(["16:9", "9:16"] as AspectRatio[]).map((ratio) => (
+                      <button
+                        key={ratio}
+                        type="button"
+                        onClick={() => {
+                          setFrameRatio(ratio);
+                          if (ratio === "16:9") {
+                            setPreviewShortLoop(null);
+                            setFocusPickMode(false);
+                          }
+                        }}
+                        className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
+                          frameRatio === ratio ? "bg-white/20 text-white" : "text-white/60 hover:text-white"
+                        }`}
+                      >
+                        {ratio === "16:9" ? dict.studio.step2.frame169 : dict.studio.step2.frame916}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
               {/* Ambient Glow Video Canvas */}
               <div className="relative flex flex-1 min-h-0 items-center justify-center overflow-hidden px-4 pt-11 pb-2">
-                {activeMedia && streamUrl ? (
-                  <div
-                    className={`relative flex items-center justify-center overflow-hidden rounded-xl border border-white/12 bg-black shadow-[0_24px_60px_-12px_rgba(0,0,0,0.85),0_0_50px_-18px_rgba(244,63,94,0.28)] ${
-                      frameRatio === "9:16"
-                        ? "h-full max-h-full aspect-[9/16]"
-                        : "w-full h-full max-w-full max-h-full aspect-video"
-                    }`}
-                  >
-                    <video
-                      ref={videoRef}
-                      key={streamUrl}
-                      src={streamUrl}
-                      onLoadedMetadata={(e) => {
-                        const dur = e.currentTarget.duration || 0;
-                        setDuration(dur);
-                        if (pendingSeekRef.current !== null) {
-                          const target = clamp(pendingSeekRef.current, 0, dur || pendingSeekRef.current);
-                          e.currentTarget.currentTime = target;
-                          setCurrentTime(target);
-                          pendingSeekRef.current = null;
-                        }
-                        if (pendingPlayRef.current) {
-                          pendingPlayRef.current = false;
-                          void e.currentTarget.play().catch(() => {});
-                        }
-                      }}
-                      onTimeUpdate={handleTimeUpdate}
-                      onPlay={() => setIsPlaying(true)}
-                      onPause={() => setIsPlaying(false)}
-                      onClick={() => void handleTogglePlay()}
-                      className={frameRatio==="9:16"?"h-full w-full cursor-pointer object-cover":"h-full w-full cursor-pointer object-contain"}
-                    />
-                    {frameRatio === "9:16" && previewShortLoop && (
-                      <div className="pointer-events-none absolute inset-x-0 top-2 flex justify-center px-2">
-                        <span className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/65 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
-                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                          {dict.shortsStudio.framing[previewShortLoop.framingMode]}
-                        </span>
+                {activeMedia && streamUrl ? (() => {
+                  const stageShort = activeShortPreview ?? previewShortLoop;
+                  const shortMode = stageShort?.framingMode ?? "roomy_crop";
+                  const focusX = clamp(stageShort?.zoomFocusX ?? 0.5, 0.05, 0.95);
+                  const focusY = clamp(stageShort?.zoomFocusY ?? 0.5, 0.05, 0.95);
+                  const captionY = clamp(stageShort?.captionY ?? 0.76, 0.4, 0.88);
+                  const hookY = clamp(stageShort?.hookY ?? 0.20, 0.08, 0.4);
+                  const captionTheme = stageShort?.captionTheme ?? "viral_yellow";
+                  const isRenderedPreviewActive = Boolean(
+                    frameRatio === "9:16" && shortPreviewVideo && stageShort && shortPreviewVideo.shortId === stageShort.id
+                  );
+                  const activeVideoSrc = isRenderedPreviewActive && shortPreviewVideo ? shortPreviewVideo.url : streamUrl;
+                  const isBlurredFrame =
+                    !isRenderedPreviewActive &&
+                    frameRatio === "9:16" &&
+                    (shortMode === "blur_bg" || shortMode === "roomy_crop" || shortMode === "action_crop");
+                  const innerFrameClass =
+                    isRenderedPreviewActive
+                      ? "relative h-full w-full"
+                      : frameRatio !== "9:16"
+                        ? "relative h-full w-full"
+                        : shortMode === "blur_bg"
+                          ? "relative z-10 w-full aspect-video overflow-hidden shadow-2xl ring-1 ring-white/15"
+                          : shortMode === "roomy_crop"
+                            ? "relative z-10 w-full aspect-[4/3] overflow-hidden shadow-2xl ring-1 ring-white/15"
+                            : shortMode === "action_crop"
+                              ? "relative z-10 w-full aspect-[9/10] overflow-hidden shadow-2xl ring-1 ring-white/15"
+                              : "relative h-full w-full";
+                  const videoClassName =
+                    isRenderedPreviewActive
+                      ? "h-full w-full cursor-pointer object-contain"
+                      : frameRatio === "9:16" && shortMode === "full_fit"
+                        ? "h-full w-full cursor-pointer object-contain"
+                        : frameRatio === "9:16"
+                          ? "h-full w-full cursor-pointer object-cover"
+                          : "h-full w-full cursor-pointer object-contain";
+
+                  const handleOverlayPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+                    if (!draggingOverlay || !stageFrameRef.current || !activeShortPreview) return;
+                    const rect = stageFrameRef.current.getBoundingClientRect();
+                    if (rect.height <= 0) return;
+                    const ratio = clamp((e.clientY - rect.top) / rect.height, 0.05, 0.92);
+                    if (draggingOverlay === "hook") {
+                      const nextHookY = Math.round(clamp(ratio, 0.08, 0.4) * 100) / 100;
+                      setActiveShortPreview((prev) => (prev && prev.id === activeShortPreview.id ? { ...prev, hookY: nextHookY } : prev));
+                      setExternalLayoutPatch({ shortId: activeShortPreview.id, hookY: nextHookY, seq: Date.now() });
+                    } else {
+                      const nextCapY = Math.round(clamp(ratio, 0.4, 0.88) * 100) / 100;
+                      setActiveShortPreview((prev) => (prev && prev.id === activeShortPreview.id ? { ...prev, captionY: nextCapY } : prev));
+                      setExternalLayoutPatch({ shortId: activeShortPreview.id, captionY: nextCapY, seq: Date.now() });
+                    }
+                  };
+
+                  const hookColorClass =
+                    captionTheme === "neon_cyber"
+                      ? "text-cyan-300"
+                      : captionTheme === "cinematic_clean"
+                        ? "text-white"
+                        : "text-[#ffef00]";
+                  const karaokeActiveClass =
+                    captionTheme === "neon_cyber"
+                      ? "text-cyan-300"
+                      : captionTheme === "cinematic_clean"
+                        ? "text-amber-200"
+                        : "text-[#ffef00]";
+                  const karaokeBoxClass =
+                    captionTheme === "pop_box"
+                      ? "rounded-md bg-[#14101c]/90 px-2.5 py-0.5 ring-1 ring-rose-500/50"
+                      : "";
+                  const hookBoxClass =
+                    captionTheme === "pop_box"
+                      ? "rounded-md bg-[#14101c]/90 px-2.5 py-0.5 ring-1 ring-amber-400/50"
+                      : "";
+
+                  const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+                    if (frameRatio !== "9:16" || !activeShortPreview || isRenderedPreviewActive) return;
+                    if (!e.altKey && !focusPickMode) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
+                    const x = Math.round(clamp((e.clientX - rect.left) / rect.width, 0.05, 0.95) * 100) / 100;
+                    const y = Math.round(clamp((e.clientY - rect.top) / rect.height, 0.05, 0.95) * 100) / 100;
+                    setExternalFocusPoint({ shortId: activeShortPreview.id, x, y });
+                    setActiveShortPreview((prev) =>
+                      prev && prev.id === activeShortPreview.id
+                        ? { ...prev, zoomFocusX: x, zoomFocusY: y }
+                        : prev
+                    );
+                    setFocusPickMode(false);
+                  };
+
+                  return (
+                    <div
+                      ref={stageFrameRef}
+                      onPointerMove={handleOverlayPointerMove}
+                      onPointerUp={() => setDraggingOverlay(null)}
+                      onPointerLeave={() => setDraggingOverlay(null)}
+                      className={`relative flex items-center justify-center overflow-hidden rounded-xl border border-white/12 shadow-[0_24px_60px_-12px_rgba(0,0,0,0.85),0_0_50px_-18px_rgba(244,63,94,0.28)] ${
+                        frameRatio === "9:16"
+                          ? "h-full max-h-full aspect-[9/16] bg-[#09090b]"
+                          : "w-full h-full max-w-full max-h-full aspect-video bg-black"
+                      }`}
+                    >
+                      {/* Real dark blurred studio backdrop for blur_bg / roomy_crop / action_crop */}
+                      {isBlurredFrame && (
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute inset-0 overflow-hidden bg-[#120d14]"
+                        >
+                          <div className="absolute -inset-8 bg-[radial-gradient(circle_at_30%_25%,rgba(244,63,94,0.28),transparent_52%),radial-gradient(circle_at_75%_75%,rgba(99,102,241,0.26),transparent_54%),linear-gradient(180deg,rgba(15,15,20,0.92)_0%,rgba(24,18,28,0.65)_50%,rgba(12,12,16,0.94)_100%)] blur-2xl" />
+                          <div className="absolute inset-0 bg-black/35 backdrop-blur-xl" />
+                        </div>
+                      )}
+
+                      <div
+                        className={`${innerFrameClass} ${focusPickMode && frameRatio === "9:16" ? "cursor-crosshair" : ""}`}
+                        onClickCapture={handleStageClick}
+                      >
+                        <video
+                          ref={videoRef}
+                          key={activeVideoSrc}
+                          src={activeVideoSrc}
+                          onLoadedMetadata={(e) => {
+                            const dur = e.currentTarget.duration || 0;
+                            setDuration(dur);
+                            if (pendingSeekRef.current !== null) {
+                              const target = clamp(pendingSeekRef.current, 0, dur || pendingSeekRef.current);
+                              e.currentTarget.currentTime = target;
+                              setCurrentTime(target);
+                              pendingSeekRef.current = null;
+                            }
+                            if (pendingPlayRef.current) {
+                              pendingPlayRef.current = false;
+                              void e.currentTarget.play().catch(() => {});
+                            }
+                          }}
+                          onTimeUpdate={handleTimeUpdate}
+                          onPlay={() => setIsPlaying(true)}
+                          onPause={() => setIsPlaying(false)}
+                          onClick={() => void handleTogglePlay()}
+                          style={
+                            frameRatio === "9:16" && shortMode !== "full_fit"
+                              ? { objectPosition: `${Math.round(focusX * 100)}% ${Math.round(focusY * 100)}%` }
+                              : undefined
+                          }
+                          className={videoClassName}
+                        />
+
+                        {/* Click-to-Track Crosshair Pin */}
+                        {frameRatio === "9:16" && activeShortPreview && (
+                          <div
+                            className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+                            style={{ left: `${focusX * 100}%`, top: `${focusY * 100}%` }}
+                          >
+                            <div className="relative flex h-6 w-6 items-center justify-center rounded-full border border-[var(--accent)] bg-[var(--accent)]/20 shadow-[0_0_12px_rgba(244,63,94,0.6)]">
+                              <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                              <span className="absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-[var(--accent)]/80" />
+                              <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-[var(--accent)]/80" />
+                            </div>
+                            {activeShortPreview.trackingTarget && (
+                              <span className="absolute left-7 top-1/2 -translate-y-1/2 whitespace-nowrap rounded-full border border-[var(--accent)]/60 bg-black/75 px-1.5 py-0.5 text-[9px] font-semibold text-white backdrop-blur-sm">
+                                {activeShortPreview.trackingTarget}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                ) : (
+
+                      {/* Split Zoom Guide Border */}
+                      {frameRatio === "9:16" && shortMode === "split_zoom" && (
+                        <div className="pointer-events-none absolute inset-0 z-20">
+                          <div className="absolute inset-x-0 top-[55%] border-t-2 border-dashed border-[var(--accent)]/80" />
+                          <span className="absolute left-2 top-8 rounded bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-white/90">
+                            {language === "tr" ? "Üst 55% · Yakın Odak" : "Top 55% · Zoom Focus"}
+                          </span>
+                          <span className="absolute left-2 top-[57%] rounded bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-white/90">
+                            {language === "tr" ? "Alt 45% · Geniş Açı" : "Bottom 45% · Wide View"}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Real 5s Rendered Effect Preview Banner */}
+                      {isRenderedPreviewActive && (
+                        <div className="absolute inset-x-2 top-2 z-40 flex items-center justify-between gap-2 rounded-lg border border-emerald-400/50 bg-black/80 px-2.5 py-1 text-[10px] font-semibold text-emerald-300 backdrop-blur-md">
+                          <span>{language === "tr" ? "5 sn Gerçek Efekt Önizlemesi" : "5s Real Effect Preview"}</span>
+                          <button
+                            type="button"
+                            onClick={() => setShortPreviewVideo(null)}
+                            className="rounded bg-white/15 px-1.5 py-0.5 text-[9.5px] font-bold text-white hover:bg-white/25"
+                          >
+                            {language === "tr" ? "Ham Kayda Dön" : "Back to Raw"}
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Active Framing Mode Badge */}
+                      {!isRenderedPreviewActive && frameRatio === "9:16" && stageShort && (
+                        <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center px-2">
+                          <span className="inline-flex items-center gap-1 rounded-full border border-white/20 bg-black/65 px-2.5 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                            {dict.shortsStudio.framing[shortMode]}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Live HUD PiP Corner Preview */}
+                      {!isRenderedPreviewActive && frameRatio === "9:16" && stageShort?.hudPip?.enabled && (
+                        <div
+                          className={`pointer-events-none absolute z-[26] flex h-12 w-20 items-center justify-center rounded-md border-2 border-white/75 bg-black/75 text-[8.5px] font-bold uppercase tracking-wider text-amber-300 shadow-lg ${
+                            stageShort.hudPip.corner === "top_left"
+                              ? "left-2.5 top-[15%]"
+                              : stageShort.hudPip.corner === "bottom_left"
+                                ? "bottom-[36%] left-2.5"
+                                : stageShort.hudPip.corner === "bottom_right"
+                                  ? "bottom-[36%] right-9"
+                                  : "right-2.5 top-[15%]"
+                          }`}
+                        >
+                          HUD PiP
+                        </div>
+                      )}
+
+                      {/* Draggable Live Top Hook Banner Preview */}
+                      {!isRenderedPreviewActive && frameRatio === "9:16" && stageShort && stageShort.showHookBanner !== false && stageShort.hookText.trim().length > 0 && (
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setDraggingOverlay("hook");
+                          }}
+                          title={language === "tr" ? "Yukarı / aşağı sürükleyerek kanca konumunu ayarla" : "Drag vertically to adjust hook position"}
+                          style={{ top: `${Math.round(hookY * 100)}%` }}
+                          className="absolute inset-x-3 z-[27] flex -translate-y-1/2 cursor-ns-resize select-none justify-center px-2 text-center"
+                        >
+                          <span
+                            className={`line-clamp-2 text-[13px] font-black uppercase tracking-wide ${hookColorClass} ${hookBoxClass}`}
+                            style={{
+                              textShadow:
+                                "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000, 0 2px 6px rgba(0,0,0,0.9)"
+                            }}
+                          >
+                            {stageShort.hookText.trim().slice(0, 44).toLocaleUpperCase("tr-TR")}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Draggable Live Kinetic Karaoke Placement Preview (default lower bokeh shelf 76% Y!) */}
+                      {!isRenderedPreviewActive && frameRatio === "9:16" && stageShort && stageShort.captions !== "off" && stageShort.animatedCaptions && (
+                        <div
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            setDraggingOverlay("caption");
+                          }}
+                          title={language === "tr" ? "Yukarı / aşağı sürükleyerek altyazı yüksekliğini ayarla" : "Drag vertically to adjust subtitle height"}
+                          style={{ top: `${Math.round(captionY * 100)}%` }}
+                          className="absolute inset-x-3 z-[27] flex -translate-y-1/2 cursor-ns-resize select-none justify-center px-3 text-center"
+                        >
+                          <span
+                            className={`text-[13px] font-black uppercase tracking-wide text-white ${karaokeBoxClass}`}
+                            style={{
+                              textShadow:
+                                "-1.5px -1.5px 0 #000, 1.5px -1.5px 0 #000, -1.5px 1.5px 0 #000, 1.5px 1.5px 0 #000, 0 2px 6px rgba(0,0,0,0.9)"
+                            }}
+                          >
+                            <span className={`mr-1.5 inline-block scale-110 ${karaokeActiveClass}`}>KARAOKE</span>
+                            <span>ALTYAZI</span>
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Pick Focus Mode Banner */}
+                      {frameRatio === "9:16" && focusPickMode && (
+                        <div className="pointer-events-none absolute inset-x-2 bottom-2 z-30 flex justify-center">
+                          <span className="rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[9.5px] font-semibold text-white shadow-lg">
+                            {language === "tr" ? "Karakterin üstüne tıkla" : "Click on the character"}
+                          </span>
+                        </div>
+                      )}
+
+                      {/* Optional YouTube Shorts Safe-Zone Overlay */}
+                      {frameRatio === "9:16" && showSafeZone && (
+                        <div className="pointer-events-none absolute inset-0 z-[25]">
+                          <div className="absolute inset-x-0 top-0 h-[20%] border-b border-dashed border-amber-400/75 bg-amber-400/10">
+                            <span className="absolute bottom-1 left-2 text-[8.5px] font-semibold uppercase tracking-wide text-amber-300">
+                              {language === "tr" ? "Hook Alanı (20%)" : "Hook Zone (20%)"}
+                            </span>
+                          </div>
+                          <div className="absolute bottom-[35%] right-0 top-[20%] w-[18%] border-l border-dashed border-rose-400/75 bg-rose-400/10">
+                            <span className="absolute right-1 top-1/2 -translate-y-1/2 -rotate-90 whitespace-nowrap text-[8px] font-semibold uppercase text-rose-300">
+                              UI
+                            </span>
+                          </div>
+                          <div className="absolute inset-x-0 bottom-0 h-[35%] border-t border-dashed border-rose-400/75 bg-rose-400/12">
+                            <span className="absolute left-2 top-1 text-[8.5px] font-semibold uppercase tracking-wide text-rose-300">
+                              {language === "tr" ? "YouTube UI (35%)" : "YouTube UI (35%)"}
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })() : (
                   <div className="flex flex-col items-center gap-2.5 text-center text-white/65">
                     <Film className="h-10 w-10 opacity-40" />
                     <p className="text-[12.5px]">{dict.studio.step2.noPreviewMedia}</p>
@@ -2210,11 +2523,15 @@ export function StudioView({
                   onSeekToShort={handleSeekToShort}
                   onProjectRefresh={refreshProjectFromServer}
                   onNotify={onNotify}
+                  onActiveShortChange={setActiveShortPreview}
+                  externalFocusPoint={externalFocusPoint}
+                  externalLayoutPatch={externalLayoutPatch}
+                  onPreviewVideoUrl={setShortPreviewVideo}
                 />
               )}
 
-              {/* ── Onay & İşlemler (TOP for Produced/Short; BELOW for Raw only once segments exist) ── */}
-              {(!isRawSelected || segmentsDraft.length > 0) && (
+              {/* ── Onay & İşlemler (hidden in active Shorts Studio mode so there are no competing render buttons) ── */}
+              {!((isRawSelected && aiFormat === "shorts") || (isProducedSelected && frameRatio === "9:16")) && (!isRawSelected || segmentsDraft.length > 0) && (
                 <div className="studio-island shrink-0 p-4">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
@@ -2279,6 +2596,10 @@ export function StudioView({
                   onSeekToShort={handleSeekToShort}
                   onProjectRefresh={refreshProjectFromServer}
                   onNotify={onNotify}
+                  onActiveShortChange={setActiveShortPreview}
+                  externalFocusPoint={externalFocusPoint}
+                  externalLayoutPatch={externalLayoutPatch}
+                  onPreviewVideoUrl={setShortPreviewVideo}
                 />
               )}
 
@@ -3213,7 +3534,7 @@ export function StudioView({
                   )}
                 </div>
 
-                {/* Lane 2: AUDIO 1 Dual-Tone Waveform + Crimson Playhead */}
+                {/* Lane 2: AUDIO 1 Dual-Tone Waveform + Retention Moment Heatmap + Crimson Playhead */}
                 <div className="flex items-stretch gap-2.5 h-8 shrink-0">
                   <div className="flex w-[66px] shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-semibold tracking-wider text-[var(--text-muted)]">
                     AUDIO 1
@@ -3248,6 +3569,37 @@ export function StudioView({
                         })}
                       </div>
                     )}
+                    {/* Colored Retention Moment Heatmap Markers */}
+                    {activeAnalysis?.moments?.length && duration > 0 && !activeSegment?.assetPath && (
+                      <div className="absolute inset-x-0 top-0 z-10 h-2.5">
+                        {activeAnalysis.moments.slice(0, 24).map((m) => {
+                          const leftPct = clamp((m.startSec / duration) * 100, 0, 98);
+                          const widthPct = Math.max(1.2, clamp(((m.endSec - m.startSec) / duration) * 100, 1.2, 100 - leftPct));
+                          const barColor =
+                            m.kind === "comedy"
+                              ? "bg-amber-400/90 hover:bg-amber-300"
+                              : m.kind === "reaction"
+                                ? "bg-rose-500/90 hover:bg-rose-400"
+                                : m.kind === "action"
+                                  ? "bg-cyan-400/90 hover:bg-cyan-300"
+                                  : "bg-violet-400/90 hover:bg-violet-300";
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleSeek(m.peakSec ?? m.startSec);
+                                setSelectedHeatmapMoment(m);
+                              }}
+                              title={`${m.kind.toUpperCase()} (${Math.round(m.score)}) · ${m.transcript || formatTimecode(m.startSec)}`}
+                              style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                              className={`absolute top-0 h-2 rounded-b-sm transition-opacity ${barColor}`}
+                            />
+                          );
+                        })}
+                      </div>
+                    )}
                     <div
                       className="pointer-events-none absolute bottom-0 top-0 w-[2px] bg-[var(--accent)] shadow-[0_0_10px_2px_rgba(244,63,94,0.65)]"
                       style={{ left: `${playheadPct}%` }}
@@ -3258,6 +3610,72 @@ export function StudioView({
                     </div>
                   </div>
                 </div>
+
+                {/* Selected Heatmap Moment Quick Action Strip */}
+                {selectedHeatmapMoment && activeMedia && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)]/30 px-2.5 py-1 text-[10.5px]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className={`h-2 w-2 shrink-0 rounded-full ${
+                        selectedHeatmapMoment.kind === "comedy"
+                          ? "bg-amber-400"
+                          : selectedHeatmapMoment.kind === "reaction"
+                            ? "bg-rose-500"
+                            : selectedHeatmapMoment.kind === "action"
+                              ? "bg-cyan-400"
+                              : "bg-violet-400"
+                      }`} />
+                      <span className="font-mono text-[10px] font-bold text-[var(--accent)]">
+                        {formatTimecode(selectedHeatmapMoment.startSec)}–{formatTimecode(selectedHeatmapMoment.endSec)}
+                      </span>
+                      <span className="truncate text-[var(--text-primary)]">
+                        {selectedHeatmapMoment.transcript || selectedHeatmapMoment.reasons?.[0] || selectedHeatmapMoment.kind}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={creatingFromMoment}
+                        onClick={async () => {
+                          if (creatingFromMoment || !activeMedia) return;
+                          setCreatingFromMoment(true);
+                          try {
+                            const created = await createShortFromMoment(project.id, {
+                              sourceMediaId: activeMedia.id,
+                              startSec: selectedHeatmapMoment.startSec,
+                              endSec: selectedHeatmapMoment.endSec,
+                              peakSec: selectedHeatmapMoment.peakSec,
+                              hookText: selectedHeatmapMoment.transcript,
+                              kind: selectedHeatmapMoment.kind,
+                              score: selectedHeatmapMoment.score,
+                              framingMode: "roomy_crop"
+                            });
+                            setFrameRatio("9:16");
+                            setAiFormat("shorts");
+                            setActiveShortPreview(created);
+                            setSelectedHeatmapMoment(null);
+                            onNotify("success", language === "tr" ? "Bu andan yeni Short taslağı oluşturuldu!" : "Created Short draft from moment!");
+                            await refreshProjectFromServer();
+                          } catch (err) {
+                            onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+                          } finally {
+                            setCreatingFromMoment(false);
+                          }
+                        }}
+                        className="btn-crimson inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold disabled:opacity-50"
+                      >
+                        <Sparkles className="h-3 w-3" />
+                        {language === "tr" ? "+ Bu Andan Short Oluştur" : "+ Create Short Here"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedHeatmapMoment(null)}
+                        className="rounded px-1 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
               </>}
             </section>

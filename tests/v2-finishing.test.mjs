@@ -11,10 +11,12 @@ import {
   finishEdit,
   formatAssTimestamp,
   isValidCustomSoundId,
+  normalizeTimedWords,
   parseFinishing,
   parseWhisperJsonCues,
   selectSfxCuts,
   srtCuesToAnimatedCues,
+  toTurkishUpper,
   validateCustomSoundPath
 } from "../dist/services/local-api/src/v2/edit-finishing.js";
 
@@ -77,6 +79,8 @@ describe("v2 edit-finishing custom SFX", () => {
     assert.equal(parseFinishing("[SFX] Güçlü").sfx, "punchy");
     assert.equal(parseFinishing("[SFX] Strong").sfx, "punchy");
     assert.equal(parseFinishing("[SFX] Hafif").sfx, "subtle");
+    assert.equal(parseFinishing("[Framing] roomy_crop").framingMode, "roomy_crop");
+    assert.equal(parseFinishing("[Framing] action_crop").framingMode, "action_crop");
   });
 
   it("selectSfxCuts places hook and zoom SFX on 1-segment Shorts and raises punchy limit", () => {
@@ -145,81 +149,110 @@ describe("v2 edit-finishing custom SFX", () => {
     assert.equal(formatAssTimestamp(-3), "0:00:00.00");
   });
 
-  it("parseWhisperJsonCues merges subwords, ignores special tokens, and preserves TR UTF-8", () => {
+  it("parseWhisperJsonCues merges subwords/apostrophes, ignores special tokens, and emits Turkish kinetic pop ASS (no \\kf)", () => {
     const sample = JSON.stringify({
       transcription: [
         {
           offsets: { from: 0, to: 2200 },
-          text: " Merhaba güneşli İstanbul!",
+          text: " Merhaba ışık İstanbul'da!",
           tokens: [
             { text: "[_BEG_]", offsets: { from: 0, to: 0 } },
             { text: " Mer", offsets: { from: 100, to: 300 } },
             { text: "haba", offsets: { from: 300, to: 650 } },
-            { text: " güneşli", offsets: { from: 680, to: 1200 } },
-            { text: " İstanbul", offsets: { from: 1250, to: 1900 } },
-            { text: "!", offsets: { from: 1900, to: 2050 } },
+            { text: " ışık", offsets: { from: 680, to: 1200 } },
+            { text: " İstanbul", offsets: { from: 1250, to: 1700 } },
+            { text: " 'da", offsets: { from: 1700, to: 1950 } },
+            { text: "!", offsets: { from: 1950, to: 2050 } },
             { text: "[BLANK_AUDIO]", offsets: { from: 2050, to: 2200 } }
           ]
         }
       ]
     });
 
+    assert.equal(toTurkishUpper("ışık istanbul"), "IŞIK İSTANBUL");
     const cues = parseWhisperJsonCues(sample);
-    assert.equal(cues.length, 1);
+    assert.equal(cues.length, 2);
     assert.deepEqual(
-      cues[0].words.map((w) => w.text),
-      ["Merhaba", "güneşli", "İstanbul!"]
+      cues.flatMap((c) => c.words.map((w) => w.text)),
+      ["Merhaba", "ışık", "İstanbul'da!"]
     );
     assert.equal(cues[0].words[0].startSec, 0.1);
-    assert.equal(cues[0].words[2].endSec, 2.05);
+    assert.equal(cues[1].words[0].endSec, 2.05);
 
-    const ass = buildAnimatedAss(cues);
-    assert.match(ass, /\[V4\+ Styles\]/);
-    assert.match(ass, /Style: Karaoke,/);
-    assert.match(ass, /Dialogue: 0,0:00:00\.10,0:00:02\.05,Karaoke,,0,0,0,,\{\\fad\(80,100\)\}\{\\kf\d+\}Merhaba \{\\kf\d+\}güneşli \{\\kf\d+\}İstanbul!/);
+    const assPortrait = buildAnimatedAss(cues, true);
+    assert.match(assPortrait, /PlayResX: 1080/);
+    assert.match(assPortrait, /PlayResY: 1920/);
+    assert.match(assPortrait, /Style: Karaoke,Arial,64,.*,120,160,461,1/);
+    assert.doesNotMatch(assPortrait, /\\kf?\d+/);
+    const dialogues = assPortrait.split("\n").filter((l) => l.startsWith("Dialogue:"));
+    assert.equal(dialogues.length, 3);
+    assert.match(dialogues[0], /\{\\1c&H0000FFFF&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}MERHABA\{\\r\}/);
+    assert.match(dialogues[1], /\{\\1c&H0000FFFF&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}IŞIK\{\\r\}/);
+    assert.match(dialogues[2], /\{\\1c&H0000FFFF&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}İSTANBUL'DA!\{\\r\}/);
+
+    const assLandscape = buildAnimatedAss(cues, false);
+    assert.match(assLandscape, /PlayResX: 1920/);
+    assert.match(assLandscape, /PlayResY: 1080/);
+    assert.match(assLandscape, /Style: Karaoke,Arial,54,.*75,1/);
   });
 
-  it("srtCuesToAnimatedCues bounds generated word timings inside each SRT cue", () => {
-    const cues = srtCuesToAnimatedCues([
+  it("normalizeTimedWords recovers from zero-width/overlapping tokens and SRT-only cues", () => {
+    const broken = normalizeTimedWords(
+      [
+        { startSec: 1.0, endSec: 1.0, text: "Bir" },
+        { startSec: 0.8, endSec: 0.9, text: "iki" },
+        { startSec: 0.9, endSec: 0.9, text: "üç" }
+      ],
+      1.0,
+      2.5
+    );
+    assert.equal(broken.length, 3);
+    for (let i = 0; i < broken.length; i += 1) {
+      assert.ok(broken[i].endSec > broken[i].startSec, "word must have positive width");
+      if (i > 0) assert.ok(broken[i].startSec >= broken[i - 1].endSec - 1e-6, "words must not overlap");
+    }
+
+    const fromSrt = srtCuesToAnimatedCues([
       { startSec: 1.5, endSec: 3.5, text: "Great {play} today" }
     ]);
-    assert.equal(cues.length, 1);
-    assert.equal(cues[0].startSec, 1.5);
-    assert.equal(cues[0].endSec, 3.5);
+    assert.equal(fromSrt.length, 1);
+    assert.equal(fromSrt[0].startSec, 1.5);
+    assert.equal(fromSrt[0].endSec, 3.5);
     assert.deepEqual(
-      cues[0].words.map((w) => w.text),
+      fromSrt[0].words.map((w) => w.text),
       ["Great", "(play)", "today"]
     );
   });
 
-  it("FFmpeg burns generated karaoke ASS subtitles cleanly without leaving errors", { skip: !FFMPEG_BIN || !FFPROBE_BIN }, async () => {
+  it("FFmpeg burns generated kinetic karaoke ASS subtitles cleanly using cwd + FONTCONFIG_FILE", { skip: !FFMPEG_BIN || !FFPROBE_BIN }, async () => {
     const dir = await mkdtemp(join(tmpdir(), "atris-finish-ass-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
 
-    const assPath = join(dir, "burn.ass");
+    const assPath = join(dir, "captions.ass");
+    const fontsConfPath = join(dir, "fonts.conf");
     const outPath = join(dir, "out.mp4");
     const cues = parseWhisperJsonCues(JSON.stringify({
       transcription: [
         {
           offsets: { from: 0, to: 1500 },
           tokens: [
-            { text: " Hello", offsets: { from: 0, to: 500 } },
-            { text: " Atris", offsets: { from: 500, to: 1000 } },
-            { text: " world!", offsets: { from: 1000, to: 1500 } }
+            { text: " Merhaba", offsets: { from: 0, to: 500 } },
+            { text: " İstanbul", offsets: { from: 500, to: 1000 } },
+            { text: " ışık!", offsets: { from: 1000, to: 1500 } }
           ]
         }
       ]
     }));
-    await writeFile(assPath, buildAnimatedAss(cues), "utf8");
-
-    const escaped = assPath
-      .replace(/\\/g, "/")
-      .replace(/:/g, "\\:")
-      .replace(/'/g, "\\'")
-      .replace(/\[/g, "\\[")
-      .replace(/\]/g, "\\]")
-      .replace(/;/g, "\\;")
-      .replace(/,/g, "\\,");
+    await writeFile(assPath, buildAnimatedAss(cues, true), "utf8");
+    const env = { ...process.env };
+    if (process.platform === "win32") {
+      await writeFile(
+        fontsConfPath,
+        '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig><dir>C:/Windows/Fonts</dir></fontconfig>\n',
+        "utf8"
+      );
+      env.FONTCONFIG_FILE = fontsConfPath;
+    }
 
     const res = spawnSync(
       FFMPEG_BIN,
@@ -230,9 +263,9 @@ describe("v2 edit-finishing custom SFX", () => {
         "-f",
         "lavfi",
         "-i",
-        "color=c=black:s=320x180:d=2:r=24",
+        "color=c=black:s=320x568:d=2:r=24",
         "-vf",
-        `ass='${escaped}'`,
+        "ass=captions.ass",
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -240,7 +273,7 @@ describe("v2 edit-finishing custom SFX", () => {
         "-y",
         outPath
       ],
-      { encoding: "utf8", windowsHide: true }
+      { cwd: dir, env, encoding: "utf8", windowsHide: true }
     );
     assert.equal(res.status, 0, res.stderr || "ffmpeg ASS burn-in failed");
     const outStat = await stat(outPath);
@@ -426,5 +459,96 @@ describe("v2 edit-finishing custom SFX", () => {
 
     const entries = await readdir(dir);
     assert.ok(!entries.some((name) => name.startsWith(".atris-finish-")), "temp dir should be cleaned up");
+  });
+
+  it("buildAnimatedAss emits safe-zone margins, HookHeader, speaker colors & danger red; FFmpeg burns HookHeader without Whisper", async (t) => {
+    const ass = buildAnimatedAss(
+      [
+        {
+          startSec: 1.0,
+          endSec: 2.5,
+          words: [
+            { startSec: 1.0, endSec: 1.5, text: "ben" },
+            { startSec: 1.5, endSec: 2.0, text: "öldüm" },
+            { startSec: 2.0, endSec: 2.5, text: "kimçi" }
+          ]
+        }
+      ],
+      true,
+      {
+        hookText: "yine yetişmiyor!",
+        hookDurationSec: 3.5,
+        speakerSpans: [
+          { startSec: 0.5, endSec: 2.0, role: "mic" },
+          { startSec: 2.0, endSec: 3.0, role: "discord" }
+        ]
+      }
+    );
+
+    assert.match(ass, /Style: Karaoke,Arial,64,.*,120,160,461,1/);
+    assert.match(ass, /Style: HookHeader,Arial,52,.*,8,120,160,384,1/);
+    assert.match(ass, /Dialogue: 1,0:00:00\.00,0:00:03\.50,HookHeader,,0,0,0,,\{\\fad\(150,250\)\}YİNE YETİŞMİYOR!/);
+    assert.match(ass, /\{\\1c&H0000FFFF&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}BEN\{\\r\}/);
+    assert.match(ass, /\{\\1c&H000000FF&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}ÖLDÜM\{\\r\}/);
+    assert.match(ass, /\{\\1c&H00FFFF00&\\fscx125\\fscy125\\t\(0,90,1,\\fscx100\\fscy100\)\}KİMÇİ\{\\r\}/);
+
+    // Also verify Neon Cyber theme + Pop Box + custom captionY
+    const assNeon = buildAnimatedAss(
+      [{ startSec: 0.5, endSec: 1.5, words: [{ startSec: 0.5, endSec: 1.5, text: "harika", emphasize: true }] }],
+      true,
+      { captionTheme: "neon_cyber", captionY: 0.80, hookY: 0.16, hookText: "NEON TEST" }
+    );
+    assert.match(assNeon, /Style: Karaoke,Arial,64,.*,120,160,384,1/);
+    assert.match(assNeon, /Style: HookHeader,Arial,52,&H00FFFF00,.*,120,160,307,1/);
+    assert.match(assNeon, /&H004433FF&/);
+
+    if (!FFMPEG_BIN || !FFPROBE_BIN) {
+      t.skip("ffmpeg/ffprobe unavailable");
+      return;
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), "atris-finish-hook-"));
+    t.after(async () => {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    });
+    const videoPath = join(dir, "short.mp4");
+    const mk = spawnSync(
+      FFMPEG_BIN,
+      [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=0x222233:s=1080x1920:d=3:r=30",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=3:sample_rate=48000",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", videoPath
+      ],
+      { windowsHide: true }
+    );
+    assert.equal(mk.status, 0);
+
+    await finishEdit({
+      portrait: true,
+      hookText: "YİNE YETİŞMİYOR!",
+      hookDurationSec: 2.5,
+      captionY: 0.76,
+      captionTheme: "viral_yellow",
+      freezeEffect: "bw_boom",
+      freezeAtSec: 1.1,
+      customWords: [
+        { startSec: 0.4, endSec: 1.0, text: "yine" },
+        { startSec: 1.0, endSec: 1.7, text: "kimçi", emphasize: true },
+        { startSec: 1.7, endSec: 2.4, text: "yandı" }
+      ],
+      outputPath: videoPath,
+      ffmpeg: FFMPEG_BIN,
+      whisper: null,
+      model: null,
+      language: "tr",
+      captions: "all",
+      animatedCaptions: true,
+      sfx: "punchy",
+      segments: [{ startSec: 0, endSec: 3, hookScore: 90 }],
+      signal: new AbortController().signal
+    });
+    const outStat = await stat(videoPath);
+    assert.ok(outStat.size > 0);
   });
 });

@@ -53,7 +53,14 @@ export async function inspectScenes(input: Pick<InvokeAiCliOptions,"provider"|"m
   } finally { await rm(dir,{recursive:true,force:true}); }
 }
 
-export type VerticalFramingMode = "smart_follow" | "blur_bg" | "center_crop" | "full_fit" | "split_zoom";
+export type VerticalFramingMode =
+  | "blur_bg"       // Full 16:9 (1920x1080 -> 1080x608) centered over creamy bokeh 9:16 background
+  | "roomy_crop"    // Side-cropped 4:3 (1200x900 -> 1080x810) centered over creamy bokeh 9:16 background
+  | "action_crop"   // Moderate vertical 9:10 (810x900 -> 1080x1200) centered over creamy bokeh 9:16 background
+  | "smart_follow"  // Full 9:16 smoothstep camera follow across trackWaypoints/keyframes
+  | "center_crop"   // Classic full 9:16 center crop
+  | "full_fit"      // Full 16:9 letterboxed on dark canvas
+  | "split_zoom";   // Top 55% zoomed follow + bottom 45% wide gameplay
 export type ZoomStyle = "off" | "punch" | "dramatic" | "smooth_hold" | "crash";
 export interface ZoomEffectConfig {
   style: ZoomStyle;
@@ -64,6 +71,14 @@ export interface ZoomEffectConfig {
 }
 export interface FocusKeyframe { timeSec: number; x: number; y: number; }
 export type FocusPoint = { x:number; y:number };
+export interface HudPipSpec {
+  enabled: boolean;
+  srcX: number;
+  srcY: number;
+  srcW: number;
+  srcH: number;
+  corner: "top_left" | "top_right" | "bottom_left" | "bottom_right";
+}
 
 const ZOOM_PRESETS: Record<Exclude<ZoomStyle, "off">, { inDur: number; holdSec: number; outDur: number; strength: number }> = {
   punch: { inDur: 0.25, holdSec: 1.0, outDur: 0.35, strength: 1.30 },
@@ -163,9 +178,66 @@ export function zoomFilter(
 
 const CENTER_FOCUS:FocusPoint = { x:0.5, y:0.5 };
 const CENTER_CROP_9_16 = "crop='min(iw,ih*9/16)':'min(ih,iw*16/9)'";
+const BOKEH_MODES: Record<"blur_bg" | "roomy_crop" | "action_crop", { cropW: number; cropH: number; outW: number; outH: number }> = {
+  blur_bg: { cropW: 1920, cropH: 1080, outW: 1080, outH: 608 },
+  roomy_crop: { cropW: 1200, cropH: 900, outW: 1080, outH: 810 },
+  action_crop: { cropW: 810, cropH: 900, outW: 1080, outH: 1200 }
+};
 const clamp01 = (v:number) => Number.isFinite(v) ? Math.min(1,Math.max(0,v)) : 0.5;
 const round3 = (v:number) => Math.round(clamp01(v)*1000)/1000;
+const roundNum3 = (v:number) => Math.round(v*1000)/1000;
 const round2 = (v:number) => Math.round(v*100)/100;
+
+function isBokehMode(mode: VerticalFramingMode): mode is "blur_bg" | "roomy_crop" | "action_crop" {
+  return mode === "blur_bg" || mode === "roomy_crop" || mode === "action_crop";
+}
+
+function buildSmoothZoomExpr(
+  zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig }
+): string | null {
+  if (!zoom) return null;
+  const { cut, config } = zoom;
+  const style: ZoomStyle = config?.style ?? "punch";
+  if (style === "off") return null;
+  const at = cut.zoomAtSec;
+  if (at == null || !Number.isFinite(at) || at < cut.startSec + 0.1 || at > cut.endSec - 0.1) return null;
+
+  const preset = ZOOM_PRESETS[style] ?? ZOOM_PRESETS.punch;
+  const peak = roundNum3(clampRange(config?.strength ?? preset.strength, 1.10, 1.65, preset.strength));
+  const delta = roundNum3(peak - 1);
+  if (delta <= 0) return null;
+
+  const holdSec = clampRange(config?.holdSec ?? preset.holdSec, 0.3, 2.5, preset.holdSec);
+  const inDur = Math.max(0.05, preset.inDur);
+  const outDur = Math.max(0.05, preset.outDur);
+  const cutDur = Math.max(0.2, cut.endSec - cut.startSec);
+  const tCenter = at - cut.startSec;
+  const t0 = round2(Math.max(0, tCenter - inDur));
+  const t1 = round2(Math.min(cutDur, t0 + inDur + holdSec + outDur));
+  if (t1 <= t0 + 0.05) return null;
+
+  const u = `min(clip((t-${t0})/${round2(inDur)},0,1),clip((${t1}-t)/${round2(outDur)},0,1))`;
+  return `${delta}*pow(st(0,${u}),2)*(3-2*ld(0))`;
+}
+
+export function buildSmoothZoomCropFilter(options: {
+  cropW: number;
+  cropH: number;
+  outW: number;
+  outH: number;
+  cxExpr: string;
+  cyExpr: string;
+  zoomExpr?: string | null;
+}): string {
+  const { cropW, cropH, outW, outH, cxExpr, cyExpr, zoomExpr } = options;
+  const crop = `crop=w=${cropW}:h=${cropH}:x='clip((${cxExpr})*iw-ow/2,0,iw-ow)':y='clip((${cyExpr})*ih-oh/2,0,ih-oh)'`;
+  const scaleOut = `scale=${outW}:${outH}:flags=lanczos,setsar=1`;
+  if (!zoomExpr) {
+    return `${crop},${scaleOut}`;
+  }
+  const scaleZoom = `scale=w='trunc(1920*(1+(${zoomExpr}))/2)*2':h='trunc(1080*(1+(${zoomExpr}))/2)*2':eval=frame:flags=lanczos`;
+  return `${scaleZoom},${crop},${scaleOut}`;
+}
 
 function weightedMedian(samples:Array<{ v:number; w:number }>):number {
   const sorted = [...samples].sort((a,b)=>a.v-b.v);
@@ -336,6 +408,7 @@ export function buildFramingFilter(options: {
   framingMode?: VerticalFramingMode;
   keyframes?: FocusKeyframe[];
   focus?: FocusPoint | null;
+  zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig };
 }): { filter: string; isComplexGraph: boolean } {
   if (options.aspect === "16:9") {
     return {
@@ -348,8 +421,33 @@ export function buildFramingFilter(options: {
   const kfs = options.keyframes && options.keyframes.length > 0 ? options.keyframes : [];
   const fallbackX = round3(options.focus?.x ?? kfs[0]?.x ?? 0.5);
   const fallbackY = round3(options.focus?.y ?? kfs[0]?.y ?? 0.5);
-  const xExpr = kfs.length > 1 ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.x }))) : String(fallbackX);
-  const yExpr = kfs.length > 1 ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.y }))) : String(fallbackY);
+  const hasExplicitZoomFocusX = options.zoom?.config?.focusX != null && Number.isFinite(options.zoom.config.focusX);
+  const hasExplicitZoomFocusY = options.zoom?.config?.focusY != null && Number.isFinite(options.zoom.config.focusY);
+  const xExpr = kfs.length > 1
+    ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.x })))
+    : String(hasExplicitZoomFocusX ? round3(options.zoom!.config!.focusX!) : fallbackX);
+  const yExpr = kfs.length > 1
+    ? buildPiecewiseExpr(kfs.map(k => ({ t: k.timeSec, v: k.y })))
+    : String(hasExplicitZoomFocusY ? round3(options.zoom!.config!.focusY!) : fallbackY);
+
+  if (isBokehMode(mode)) {
+    const { cropW, cropH, outW, outH } = BOKEH_MODES[mode];
+    const zoomExpr = buildSmoothZoomExpr(options.zoom);
+    const fgFilter = buildSmoothZoomCropFilter({
+      cropW,
+      cropH,
+      outW,
+      outH,
+      cxExpr: xExpr,
+      cyExpr: yExpr,
+      zoomExpr
+    });
+    const bgFilter = "[bg_src]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,eq=brightness=-0.12:saturation=1.15,scale=1080:1920:flags=lanczos,setsar=1[bg]";
+    return {
+      filter: `scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=30,split=2[bg_src][fg_src];${bgFilter};[fg_src]${fgFilter}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,format=yuv420p`,
+      isComplexGraph: true
+    };
+  }
 
   switch (mode) {
     case "center_crop":
@@ -361,11 +459,6 @@ export function buildFramingFilter(options: {
       return {
         filter: "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#09090b,setsar=1,fps=30,format=yuv420p",
         isComplexGraph: false
-      };
-    case "blur_bg":
-      return {
-        filter: `split=2[bg][fg];[bg]${CENTER_CROP_9_16},scale=1080:1920:flags=fast_bilinear,boxblur=24:4,eq=brightness=-0.12:saturation=1.15[bgf];[fg]scale=1080:-2:flags=lanczos[fgf];[bgf][fgf]overlay=(W-w)/2:(H-h)/2,setsar=1,fps=30,format=yuv420p`,
-        isComplexGraph: true
       };
     case "split_zoom":
       return {
@@ -390,15 +483,52 @@ export function buildFramingGraph(
     keyframes?: FocusKeyframe[];
     focus?: FocusPoint | null;
     zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig };
+    hudPip?: HudPipSpec | null;
   }
 ): string {
+  const mode: VerticalFramingMode = options.framingMode ?? "smart_follow";
   const { filter } = buildFramingFilter(options);
-  const zp = options.zoom ? buildZoompanFilter(options.zoom.cut, options.aspect, options.zoom.config) : null;
-  if (!zp) {
-    return `[${inputLabel}]${filter}[${outputLabel}]`;
+  const wantPip = options.aspect === "9:16" && Boolean(options.hudPip?.enabled);
+
+  const buildMainGraph = (srcLabel: string, dstLabel: string): string => {
+    if (options.aspect === "9:16" && isBokehMode(mode)) {
+      // Zoom and character tracking are applied ONLY on [fg_src] before overlaying onto [bg].
+      return `[${srcLabel}]${filter}[${dstLabel}]`;
+    }
+    const zp = options.zoom ? buildZoompanFilter(options.zoom.cut, options.aspect, options.zoom.config) : null;
+    if (!zp) {
+      return `[${srcLabel}]${filter}[${dstLabel}]`;
+    }
+    const framedLabel = `${dstLabel}_framed`;
+    return `[${srcLabel}]${filter}[${framedLabel}];[${framedLabel}]${zp}[${dstLabel}]`;
+  };
+
+  if (!wantPip || !options.hudPip) {
+    return buildMainGraph(inputLabel, outputLabel);
   }
-  const framedLabel = `${outputLabel}_framed`;
-  return `[${inputLabel}]${filter}[${framedLabel}];[${framedLabel}]${zp}[${outputLabel}]`;
+
+  const pip = options.hudPip;
+  const sx = round3(clampRange(pip.srcX, 0, 0.9, 0.0));
+  const sy = round3(clampRange(pip.srcY, 0, 0.9, 0.72));
+  const sw = round3(clampRange(pip.srcW, 0.08, 0.6, 0.28));
+  const sh = round3(clampRange(pip.srcH, 0.08, 0.6, 0.22));
+  const safeSw = round3(Math.min(sw, 1 - sx));
+  const safeSh = round3(Math.min(sh, 1 - sy));
+  const pos = pip.corner === "top_left"
+    ? "x=36:y=310"
+    : pip.corner === "bottom_left"
+      ? "x=36:y=1180"
+      : pip.corner === "bottom_right"
+        ? "x=W-w-196:y=1180"
+        : "x=W-w-36:y=310";
+
+  const mainSrc = `${outputLabel}_pip_msrc`;
+  const pipSrc = `${outputLabel}_pip_src`;
+  const mainDone = `${outputLabel}_pip_main`;
+  const pipBox = `${outputLabel}_pip_box`;
+  const mainChain = buildMainGraph(mainSrc, mainDone);
+  const pipChain = `[${pipSrc}]crop=w='max(16,trunc(iw*${safeSw}/2)*2)':h='max(16,trunc(ih*${safeSh}/2)*2)':x='trunc(iw*${sx})':y='trunc(ih*${sy})',scale=260:-2:flags=lanczos,pad=iw+8:ih+8:4:4:color=#18181b,fps=30,format=yuv420p[${pipBox}]`;
+  return `[${inputLabel}]split=2[${mainSrc}][${pipSrc}];${mainChain};${pipChain};[${mainDone}][${pipBox}]overlay=${pos}:shortest=1,format=yuv420p[${outputLabel}]`;
 }
 
 export async function trackFocus(

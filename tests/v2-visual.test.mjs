@@ -97,7 +97,7 @@ test("trackFocus tracks off-center motion, ignores HUD edges, falls back safely 
  assert.equal(render.status,0,render.stderr.toString());
 });
 
-test("buildFramingFilter & buildFramingGraph support all 5 vertical modes and 16:9",()=>{
+test("buildFramingFilter & buildFramingGraph support all 7 vertical modes and 16:9",()=>{
  const wide=buildFramingFilter({aspect:"16:9"});
  assert.equal(wide.isComplexGraph,false);
  assert.ok(wide.filter.includes("scale=1920:1080"));
@@ -121,8 +121,23 @@ test("buildFramingFilter & buildFramingGraph support all 5 vertical modes and 16
 
  const blur=buildFramingFilter({aspect:"9:16",framingMode:"blur_bg"});
  assert.equal(blur.isComplexGraph,true);
- assert.ok(blur.filter.includes("boxblur=24:4"));
- assert.ok(blur.filter.includes("overlay=(W-w)/2:(H-h)/2"));
+ assert.ok(blur.filter.includes("scale=270:480"));
+ assert.ok(blur.filter.includes("boxblur=6:2"));
+ assert.ok(blur.filter.includes("crop=w=1920:h=1080"));
+ assert.ok(blur.filter.includes("scale=1080:608:flags=lanczos"));
+ assert.ok(blur.filter.includes("overlay=(W-w)/2:(H-h)/2:shortest=1"));
+
+ const roomy=buildFramingFilter({aspect:"9:16",framingMode:"roomy_crop"});
+ assert.equal(roomy.isComplexGraph,true);
+ assert.ok(roomy.filter.includes("crop=w=1200:h=900"));
+ assert.ok(roomy.filter.includes("scale=1080:810:flags=lanczos"));
+ assert.ok(roomy.filter.includes("overlay=(W-w)/2:(H-h)/2:shortest=1"));
+
+ const action=buildFramingFilter({aspect:"9:16",framingMode:"action_crop"});
+ assert.equal(action.isComplexGraph,true);
+ assert.ok(action.filter.includes("crop=w=810:h=900"));
+ assert.ok(action.filter.includes("scale=1080:1200:flags=lanczos"));
+ assert.ok(action.filter.includes("overlay=(W-w)/2:(H-h)/2:shortest=1"));
 
  const split=buildFramingFilter({
   aspect:"9:16",
@@ -134,13 +149,22 @@ test("buildFramingFilter & buildFramingGraph support all 5 vertical modes and 16
  assert.ok(split.filter.includes("1080:864"));
  assert.ok(split.filter.includes("vstack=inputs=2"));
 
+ // Bokeh foreground-only zoom & multi-waypoint smoothstep tracking:
+ // scale=eval=frame MUST happen inside [fg_src]...[fg] BEFORE overlay, never on [bg]!
  const graph=buildFramingGraph("0:v","vout",{
   aspect:"9:16",
   framingMode:"blur_bg",
+  keyframes:[{timeSec:0,x:0.25,y:0.45},{timeSec:3,x:0.75,y:0.55}],
   zoom:{cut:{startSec:0,endSec:5,zoomAtSec:2},config:{style:"punch",strength:1.35}}
  });
- assert.ok(graph.startsWith("[0:v]split=2"));
- assert.ok(graph.includes("[vout_framed];[vout_framed]zoompan="));
+ const overlayIdx=graph.indexOf("[bg][fg]overlay=");
+ const fgScaleIdx=graph.indexOf("[fg_src]scale=w='trunc(1920*(1+(");
+ assert.ok(fgScaleIdx>0,"expected foreground smoothstep scale on [fg_src]");
+ assert.ok(overlayIdx>fgScaleIdx,"zoom scale MUST occur before overlay");
+ assert.ok(!graph.includes("zoompan="),"bokeh mode must not use jittery 1x zoompan");
+ assert.ok(graph.includes("eval=frame:flags=lanczos"));
+ assert.ok(graph.includes("between(t,0,3)"));
+ assert.ok(graph.includes("0.35*pow(st(0,"));
  assert.ok(graph.endsWith("[vout]"));
 });
 
@@ -177,7 +201,7 @@ test("applyVisualEffects allows up to 5 zoom cues on Shorts with 5s spacing",()=
  assert.equal(result.filter(c=>c.zoomAtSec!=null).length,5);
 });
 
-test("FFmpeg smoke renders blur_bg, split_zoom, smart_follow and punch zoom cleanly",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
+test("FFmpeg smoke renders blur_bg, roomy_crop, action_crop, split_zoom, smart_follow and smoothstep zoom cleanly",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
  const dir=mkdtempSync(join(tmpdir(),"test-framing-"));
  t.after(()=>rmSync(dir,{recursive:true,force:true}));
  const src=join(dir,"src.mp4");
@@ -191,10 +215,28 @@ test("FFmpeg smoke renders blur_bg, split_zoom, smart_follow and punch zoom clea
  const blurGraph=buildFramingGraph("0:v","vout",{
   aspect:"9:16",
   framingMode:"blur_bg",
+  keyframes:timeline,
   zoom:{cut:{startSec:0,endSec:4,zoomAtSec:2},config:{style:"punch"}}
  });
  const rBlur=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",blurGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"blur.mp4")],{windowsHide:true});
  assert.equal(rBlur.status,0,rBlur.stderr.toString());
+
+ const roomyGraph=buildFramingGraph("0:v","vout",{
+  aspect:"9:16",
+  framingMode:"roomy_crop",
+  keyframes:timeline,
+  zoom:{cut:{startSec:0,endSec:4,zoomAtSec:2},config:{style:"punch",strength:1.25}}
+ });
+ const rRoomy=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",roomyGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"roomy.mp4")],{windowsHide:true});
+ assert.equal(rRoomy.status,0,rRoomy.stderr.toString());
+
+ const actionGraph=buildFramingGraph("0:v","vout",{
+  aspect:"9:16",
+  framingMode:"action_crop",
+  keyframes:timeline
+ });
+ const rAction=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",actionGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"action.mp4")],{windowsHide:true});
+ assert.equal(rAction.status,0,rAction.stderr.toString());
 
  const splitGraph=buildFramingGraph("0:v","vout",{aspect:"9:16",framingMode:"split_zoom",keyframes:timeline});
  const rSplit=spawnSync("ffmpeg",["-v","error","-y","-i",src,"-filter_complex",splitGraph,"-map","[vout]","-frames:v","10","-preset","ultrafast",join(dir,"split.mp4")],{windowsHide:true});

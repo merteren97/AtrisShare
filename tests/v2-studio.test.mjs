@@ -3272,5 +3272,120 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(projAfterDel.shorts.some(s => s.id === targetShort.id), false);
     assert.equal(projAfterDel.exports.some(e => e.id === readyShort1.exportId), false);
     assert.equal(projAfterDel.media.some(m => m.id === readyShort1.mediaId), false);
+
+    // 5) v1.1.6 Shorts Studio 2.1: roomy_crop lock, preset, trackingTarget, POST /track, NLP revise & graceful missing-Whisper render
+    const gen2Res = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/generate`, {
+      count: 2,
+      sourceMediaId: sourceMedia.id,
+      shortsPreset: "komedi",
+      framingMode: "roomy_crop",
+      zoomStyle: "punch",
+      sfx: "punchy",
+      captions: "important",
+      animatedCaptions: true,
+      showHookBanner: true,
+      trackingTarget: "pembe aşçı",
+      replaceExisting: true
+    });
+    assert.equal(gen2Res.status, 202);
+    const gen2Job = await waitForJob((await gen2Res.json()).id);
+    assert.equal(gen2Job.status, "completed", `v1.1.6 shorts generate failed: ${gen2Job.error}`);
+
+    const list2 = (await (await request(origin, token, "GET", `/api/v2/projects/${project.id}/shorts`)).json()).shorts;
+    assert.ok(list2.length >= 1);
+    const s2 = list2[0];
+    assert.equal(s2.framingMode, "roomy_crop");
+    assert.equal(s2.trackingTarget, "pembe aşçı");
+    assert.equal(s2.showHookBanner, true);
+    assert.equal(s2.animatedCaptions, true);
+    assert.ok(Array.isArray(s2.trackWaypoints) && s2.trackWaypoints.length > 0);
+
+    // Dedicated AI/motion character tracking endpoint
+    const trackRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${s2.id}/track`, {
+      target: "kırmızı karakter"
+    });
+    assert.equal(trackRes.status, 200);
+    const tracked = await trackRes.json();
+    assert.equal(tracked.trackingTarget, "kırmızı karakter");
+    assert.ok(Array.isArray(tracked.trackWaypoints) && tracked.trackWaypoints.length > 0);
+
+    // Natural-language revise with roomy_crop + character tracking + hook toggle
+    const rev2Res = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${s2.id}/revise`, {
+      instruction: "yanlardan kırp tam ekran olmasın, mavi aşçıyı takip et, kanca kapat"
+    });
+    assert.equal(rev2Res.status, 200);
+    const rev2 = await rev2Res.json();
+    assert.equal(rev2.framingMode, "roomy_crop");
+    assert.equal(rev2.showHookBanner, false);
+    assert.ok((rev2.trackingTarget || "").toLowerCase().includes("mavi"));
+    assert.ok(Array.isArray(rev2.trackWaypoints) && rev2.trackWaypoints.length > 0);
+
+    // Re-enable hook banner and render roomy_crop with captions="important" even without Whisper installed
+    await request(origin, token, "PATCH", `/api/v2/projects/${project.id}/shorts/${s2.id}`, {
+      startSec: 0,
+      endSec: 2.5,
+      hookText: "YİNE YETİŞMİYOR!",
+      showHookBanner: true,
+      captions: "important",
+      animatedCaptions: true
+    });
+    const br2Res = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/batch-render`, {
+      shortIds: [s2.id]
+    });
+    assert.equal(br2Res.status, 202);
+    const { jobs: br2Jobs } = await br2Res.json();
+    const br2Done = await waitForJob(br2Jobs[0].id);
+    assert.equal(br2Done.status, "completed", `roomy_crop render failed without whisper: ${br2Done.error}`);
+
+    const projFinal = await (await request(origin, token, "GET", `/api/v2/projects/${project.id}`)).json();
+    const readyRoomy = projFinal.shorts.find(s => s.id === s2.id);
+    assert.equal(readyRoomy.status, "ready");
+    assert.ok(readyRoomy.exportId);
+    const roomyExp = projFinal.exports.find(e => e.id === readyRoomy.exportId);
+    assert.equal(existsSync(roomyExp.filePath), true);
+
+    // 6) v1.1.6 Creative Suite: 5s Fast Preview, Transcribe Words, Freeze-Frame, Caption Theme, HUD PiP, Story Clips & Heatmap From-Moment
+    const revCreative = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${s2.id}/revise`, {
+      instruction: "altyazıyı aşağı al, neon tema yap, zirvede dondur, minimap aç"
+    });
+    assert.equal(revCreative.status, 200);
+    const revCreativeBody = await revCreative.json();
+    assert.equal(revCreativeBody.captionY, 0.78);
+    assert.equal(revCreativeBody.captionTheme, "neon_cyber");
+    assert.equal(revCreativeBody.freezeEffect, "bw_boom");
+    assert.equal(revCreativeBody.hudPip?.enabled, true);
+
+    const transcribeRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${s2.id}/transcribe`, {});
+    assert.equal(transcribeRes.status, 200);
+    const transcribed = await transcribeRes.json();
+    assert.ok(Array.isArray(transcribed.captionWords) && transcribed.captionWords.length > 0);
+
+    const previewRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/${s2.id}/preview`, {});
+    assert.equal(previewRes.status, 200);
+    const previewBody = await previewRes.json();
+    assert.ok(previewBody.previewUrl.includes("/preview"));
+    assert.ok(previewBody.durationSec > 0);
+
+    const previewStream = await fetch(`${origin}${previewBody.previewUrl}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    assert.equal(previewStream.status, 200);
+    const previewBytes = await previewStream.arrayBuffer();
+    assert.ok(previewBytes.byteLength > 1000, "5s preview MP4 should be non-empty");
+
+    const fromMomentRes = await request(origin, token, "POST", `/api/v2/projects/${project.id}/shorts/from-moment`, {
+      sourceMediaId: sourceMedia.id,
+      startSec: 0.5,
+      endSec: 4.0,
+      peakSec: 2.0,
+      hookText: "EFSANE AN!",
+      kind: "comedy",
+      score: 92
+    });
+    assert.equal(fromMomentRes.status, 201);
+    const fromMoment = await fromMomentRes.json();
+    assert.equal(fromMoment.framingMode, "roomy_crop");
+    assert.equal(fromMoment.captionY, 0.76);
+    assert.equal(fromMoment.captionTheme, "viral_yellow");
   });
 });

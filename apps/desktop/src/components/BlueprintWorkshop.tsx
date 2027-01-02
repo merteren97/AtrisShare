@@ -30,6 +30,7 @@ import {
   X,
   ZoomIn
 } from "lucide-react";
+import { dictionaries } from "../i18n.ts";
 import { apiRequest, createBlueprint, pickVideoFilesNative, tuneBlueprintWithAi } from "../lib/api.ts";
 import {
   applyEditPreferences,
@@ -106,8 +107,10 @@ const BLOCK_TYPES: BlueprintBlockType[] = [
 ];
 
 const FRAMING_MODES: VerticalFramingMode[] = [
-  "smart_follow",
+  "roomy_crop",
   "blur_bg",
+  "action_crop",
+  "smart_follow",
   "center_crop",
   "full_fit",
   "split_zoom"
@@ -563,6 +566,7 @@ export function BlueprintWorkshop({
   onSaved
 }: BlueprintWorkshopProps) {
   const isTr = language === "tr";
+  const dict = dictionaries[language];
   const titleId = useId();
   const [open, setOpen] = useState(false);
   const [sourceTab, setSourceTab] = useState<SourceTab>("preset");
@@ -704,21 +708,6 @@ export function BlueprintWorkshop({
               crash: "Komedi Crash"
             } as Record<ZoomStyle, string>,
             zoomStrengthLabel: "Zoom Gücü",
-            framingLabel: "9:16 Kadraj Modu",
-            framing: {
-              smart_follow: "Akıllı Takip",
-              blur_bg: "Tam Oyun + Bulanık",
-              center_crop: "9:16 Tam Kırp",
-              full_fit: "Tam Sığdır",
-              split_zoom: "Bölünmüş Ekran"
-            } as Record<VerticalFramingMode, string>,
-            framingHints: {
-              smart_follow: "Hareketin ve aksiyonun olduğu bölgeyi dikey kadrajda otomatik takip eder.",
-              blur_bg: "Oyunun tamamını net gösterir, üst ve alt boşluğu bulanık arka planla doldurur.",
-              center_crop: "Ekranın merkezini tam 9:16 dolduracak şekilde keskin biçimde kırpar.",
-              full_fit: "Tüm 16:9 görüntüyü kırpmadan siyah zemin içinde orijinal haliyle sığdırır.",
-              split_zoom: "Üstte yakın aksiyon/tepki, altta tam oyun görünümüyle bölünmüş düzen oluşturur."
-            } as Record<VerticalFramingMode, string>,
             shortsCountLabel: "Varsayılan Shorts Adedi",
             aiTuneTitle: "AI ile Blueprint'i Düzenle",
             aiTunePlaceholder: "Ör: 5 Shorts üret, tam oyun bulanık kadraj, komedi crash zoom ve güçlü SFX kullan...",
@@ -842,21 +831,6 @@ export function BlueprintWorkshop({
               crash: "Comedy Crash"
             } as Record<ZoomStyle, string>,
             zoomStrengthLabel: "Zoom Strength",
-            framingLabel: "9:16 Framing Mode",
-            framing: {
-              smart_follow: "Smart Follow",
-              blur_bg: "Full Game + Blur",
-              center_crop: "Center Crop",
-              full_fit: "Full Fit",
-              split_zoom: "Split Screen"
-            } as Record<VerticalFramingMode, string>,
-            framingHints: {
-              smart_follow: "Automatically tracks the main action area inside the vertical frame.",
-              blur_bg: "Shows the full game frame clearly over a blurred matching background.",
-              center_crop: "Crops the center of the screen tightly to fill the full 9:16 canvas.",
-              full_fit: "Fits the entire 16:9 image with no cropping over a clean dark canvas.",
-              split_zoom: "Stacks a zoomed action/reaction view above the full gameplay frame."
-            } as Record<VerticalFramingMode, string>,
             shortsCountLabel: "Default Shorts Count",
             aiTuneTitle: "Tune Blueprint with AI",
             aiTunePlaceholder: "e.g. Generate 5 Shorts, full-game blur framing, comedy crash zoom, punchy SFX...",
@@ -1539,6 +1513,13 @@ export function BlueprintWorkshop({
                       const next = e.target.value as BlueprintKind;
                       setSavedId(null);
                       setDraftKind(next);
+                      setTargetDurationSec(next === "short" ? 30 : 900);
+                      setSplitMode(next === "short" ? "single" : "chapters");
+                      setEditPrefs((prev) => ({
+                        ...defaultEditPreferencesForKind(next),
+                        approval: prev.approval ?? "review",
+                        glossary: prev.glossary
+                      }));
                     }}
                     className="mt-1 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                   >
@@ -2083,9 +2064,9 @@ export function BlueprintWorkshop({
                   <div className="space-y-1">
                     <span className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
                       <Crop className="h-3 w-3 text-[var(--accent)]" />
-                      {copy.framingLabel}
+                      {dict.shortsStudio.framingLabel}
                     </span>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="flex flex-wrap gap-1.5">
                       {FRAMING_MODES.map((mode) => {
                         const active = editPrefs.framingMode === mode;
                         return (
@@ -2103,13 +2084,13 @@ export function BlueprintWorkshop({
                                 : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                             }`}
                           >
-                            {copy.framing[mode]}
+                            {dict.shortsStudio.framing[mode]}
                           </button>
                         );
                       })}
                     </div>
                     <p className="text-[10.5px] text-[var(--text-muted)]">
-                      {copy.framingHints[editPrefs.framingMode]}
+                      {dict.shortsStudio.framingHints[editPrefs.framingMode]}
                     </p>
                   </div>
 
