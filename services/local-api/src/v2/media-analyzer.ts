@@ -21,6 +21,32 @@ import {
   type SpeakerWindowInfo
 } from "./speaker-separation.js";
 
+import {
+  applySceneStoryScoring,
+  areNearDuplicateTranscripts,
+  classifySceneStage,
+  mergeTranscriptTexts,
+  normalizeTranscriptRepeatKey,
+  refineFinalMoments
+} from "./scene-story.js";
+
+export type {
+  LaughterCues,
+  RefineMomentsOptions,
+  RefineMomentsResult,
+  SceneDialogueSignals
+} from "./scene-story.js";
+export {
+  analyzeSceneDialogue,
+  areNearDuplicateTranscripts,
+  detectLaughterCues,
+  mergeTranscriptTexts,
+  normalizeTranscriptRepeatKey,
+  normalizeTurkishText,
+  pickContextualPrimaryKind,
+  refineFinalMoments
+} from "./scene-story.js";
+
 export type {
   SpeakerRole,
   SpeakerSeparationMethod,
@@ -70,9 +96,12 @@ export interface MediaAnalysisStats {
   whisperWindowsSkippedSilent?: number;
   vocabularyTermsCount?: number;
   diarizeMixedTrack?: boolean;
+  mergedMomentsCount?: number;
+  suppressedDuplicatesCount?: number;
+  trimmedPrepCount?: number;
 }
 
-export const ANALYSIS_VERSION = 2;
+export const ANALYSIS_VERSION = 3;
 
 export interface MediaAnalysisResult {
   schemaVersion: 2;
@@ -163,66 +192,20 @@ const FFPROBE_TIMEOUT_MS = 30 * 1000;
 const LAUGHTER_MARKER_PATTERN =
   /\((?:gülüşme\w*|gülme\w*|kahkaha\w*|laughter|laughs?|chuckles?|giggles?)\)|\[(?:gülüşme\w*|gülme\w*|kahkaha\w*|laughter|laughs?)\]/iu;
 
-// Unicode-aware Turkish/English patterns (JS \b fails on non-ASCII Turkish letters like ş, ö, ü, ç, ğ, ı).
-const FUNNY_STRONG_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:gülüşme\p{L}*|gülme\p{L}*|gül\p{L}{0,6}|kahkaha\p{L}*|komik\p{L}*|saçma\p{L}*|rezalet\p{L}*|şaka\p{L}*|espri\p{L}*|patladım|öldüm|yapma|yok artık|nasıl ya|ne alaka|ne yaptın|ne oluyor|tersten|haha\p{L}*|ahah\p{L}*|hehe\p{L}*|sjsj\p{L}*|funny|hilarious|laugh\p{L}*|lol|lmao|wtf|no way|bruh)(?![\p{L}\p{N}_])/gu;
-const FUNNY_SOFT_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:bana göre|sana göre|oğlum|lan|abi|kanka|valla)(?![\p{L}\p{N}_])/gu;
-const ACTION_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:koş\p{L}*|kaç\p{L}*|vur\p{L}*|ateş\p{L}*|patla\p{L}*|yandı|yanıyor\p{L}*|ölüyor\p{L}*|öldü\p{L}*|öldük|kurtar\p{L}*|geliyor\p{L}*|saldır\p{L}*|hızlı|acil|panik\p{L}*|kork\p{L}*|dikkat|yetiş\p{L}*|düşüyor\p{L}*|yardım\p{L}*|ödüm|hayır|tehlike\p{L}*|run\p{L}*|shoot\p{L}*|fire|bomb\p{L}*|panic|watch out|help|hurry|attack\p{L}*|kill\p{L}*|clutch|save|boss|dead|burn\p{L}*)(?![\p{L}\p{N}_])/gu;
-const STORY_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:plan\p{L}*|önce|sonra|çünkü|nedeni|aslında|meğer|sonuç|sonunda|kazand\p{L}*|kaybett\p{L}*|yenild\p{L}*|görev\p{L}*|hedef\p{L}*|seviye|tur|strateji\p{L}*|denedik|başard\p{L}*|başaramad\p{L}*|yapalım|buldu\p{L}*|bitti|tamamland\p{L}*|because|actually|turns out|finally|strategy|mission|level|round|won|lost|remember)(?![\p{L}\p{N}_])/gu;
-const REACTION_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:oha|vay|eyvah|aman|allah\p{L}*|yemin|inanamıyorum|ciddi misin|ne oldu|lan|oğlum|kanka|whoa|omg|oh my god|what the|insane|crazy|unbelievable|wait what|seriously)(?![\p{L}\p{N}_])/gu;
-
-const OUTCOME_STAGE_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:başard\p{L}*|başaramad\p{L}*|kazand\p{L}*|kaybett\p{L}*|yenild\p{L}*|bitti|öldük|sonunda|tamamland\p{L}*|başarısız|victory|defeat|mission failed|mission complete|you died)(?![\p{L}\p{N}_])/gu;
-const RETRY_STAGE_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:bir daha|tekrar|yeniden|baştan|yine mi|again|retry)(?![\p{L}\p{N}_])/gu;
-const SETUP_STAGE_PATTERN =
-  /(?<![\p{L}\p{N}_])(?:hedef\p{L}*|plan\p{L}*|başla\p{L}*|hazır|görev\p{L}*|yapalım|önce|strategy|goal)(?![\p{L}\p{N}_])/gu;
-
 export type MomentStage = "setup" | "retry" | "outcome" | "reaction" | "event";
-
-export function normalizeTurkishText(value: string): string {
-  return value.replace(/İ/g, "i").replace(/I/g, "ı").toLowerCase();
-}
-
-function countPatternHits(normalizedText: string, pattern: RegExp, cap: number): number {
-  if (!normalizedText) return 0;
-  pattern.lastIndex = 0;
-  let count = 0;
-  while (pattern.exec(normalizedText) !== null) {
-    count += 1;
-    if (count >= cap) break;
-  }
-  return count;
-}
-
-export function normalizeTranscriptRepeatKey(text: string): string {
-  return normalizeTurkishText(text)
-    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 96);
-}
 
 export function classifyMomentStage(
   moment: Pick<MediaMomentCandidate, "kind" | "transcript" | "reasons">
 ): MomentStage {
-  const norm = normalizeTurkishText(moment.transcript ?? "");
-  if (countPatternHits(norm, OUTCOME_STAGE_PATTERN, 1) > 0) return "outcome";
-  if (countPatternHits(norm, RETRY_STAGE_PATTERN, 1) > 0) return "retry";
-  if (countPatternHits(norm, SETUP_STAGE_PATTERN, 1) > 0) return "setup";
-  if (moment.kind === "comedy" || moment.reasons.includes("whisper_laughter")) return "reaction";
-  return "event";
+  return classifySceneStage(moment);
 }
 
 export function applyTranscriptScoring(
   scores: { comedy: number; action: number; reaction: number; story: number },
   reasons: string[],
   transcript: string,
-  hasLaughter: boolean
+  hasLaughter: boolean,
+  turns: SpeakerTurn[] = []
 ): {
   scores: { comedy: number; action: number; reaction: number; story: number };
   reasons: string[];
@@ -230,63 +213,20 @@ export function applyTranscriptScoring(
   score: number;
   penalizedLowMotion: boolean;
 } {
-  const nextScores = { ...scores };
-  const nextReasons = [...reasons];
-  const lowMotion = nextReasons.includes("low_motion");
-  const norm = normalizeTurkishText(transcript);
-
-  if (hasLaughter) {
-    nextScores.comedy = Math.round(clamp(nextScores.comedy + 30, 0, 100));
-    if (!nextReasons.includes("whisper_laughter")) nextReasons.push("whisper_laughter");
-  }
-
-  const strongFunnyHits = countPatternHits(norm, FUNNY_STRONG_PATTERN, 3);
-  if (strongFunnyHits > 0) {
-    nextScores.comedy = Math.round(clamp(nextScores.comedy + Math.min(34, 16 + strongFunnyHits * 8), 0, 100));
-    if (!nextReasons.includes("speech_funny")) nextReasons.push("speech_funny");
-  }
-
-  const softFunnyHits = countPatternHits(norm, FUNNY_SOFT_PATTERN, 2);
-  const hasComedyContext =
-    hasLaughter ||
-    strongFunnyHits > 0 ||
-    nextReasons.includes("audio_burst") ||
-    nextReasons.includes("speech_overlap") ||
-    nextReasons.includes("dialogue_turn");
-  if (softFunnyHits > 0 && hasComedyContext) {
-    nextScores.comedy = Math.round(clamp(nextScores.comedy + Math.min(10, softFunnyHits * 5), 0, 100));
-  }
-
-  const actionHits = countPatternHits(norm, ACTION_PATTERN, 3);
-  if (actionHits > 0) {
-    nextScores.action = Math.round(clamp(nextScores.action + Math.min(30, 12 + actionHits * 7), 0, 100));
-    if (!nextReasons.includes("speech_action")) nextReasons.push("speech_action");
-  }
-
-  const storyHits = countPatternHits(norm, STORY_PATTERN, 3);
-  if (storyHits > 0) {
-    nextScores.story = Math.round(clamp(nextScores.story + Math.min(30, 12 + storyHits * 7), 0, 100));
-    if (!nextReasons.includes("speech_story")) nextReasons.push("speech_story");
-  }
-
-  if (transcript.length >= 45) {
-    nextScores.story = Math.round(clamp(nextScores.story + 12, 0, 100));
-  }
-
-  const reactionHits = countPatternHits(norm, REACTION_PATTERN, 2);
-  if (reactionHits > 0) {
-    nextScores.reaction = Math.round(clamp(nextScores.reaction + Math.min(20, 10 + reactionHits * 5), 0, 100));
-    if (!nextReasons.includes("speech_reaction")) nextReasons.push("speech_reaction");
-  }
-
-  const kind = pickPrimaryKind(nextScores);
-  const rescored = computeBaseScore(nextScores, lowMotion, nextReasons);
+  const scored = applySceneStoryScoring(
+    scores,
+    reasons,
+    transcript,
+    hasLaughter,
+    turns,
+    computeBaseScore
+  );
   return {
-    scores: nextScores,
-    reasons: nextReasons,
-    kind,
-    score: rescored.score,
-    penalizedLowMotion: rescored.penalized
+    scores: scored.scores,
+    reasons: scored.reasons,
+    kind: scored.kind,
+    score: scored.score,
+    penalizedLowMotion: scored.penalizedLowMotion
   };
 }
 
@@ -411,57 +351,13 @@ export function selectLongFormHighlights(
   // merge them into one bounded chronological clip instead of dropping the setup or punchline.
   const MAX_MERGE_OVERLAP_SEC = 8;
   const MAX_MERGED_SPAN_SEC = 60;
-  const MAX_MERGED_TRANSCRIPT_CHARS = 640;
   const mergedIds = new Set<string>();
 
-  const normalizeWordToken = (word: string): string =>
-    normalizeTurkishText(word).replace(/[^\p{L}\p{N}]+/gu, "");
+  const isDuplicateTranscriptPair = (a: string, b: string): boolean =>
+    areNearDuplicateTranscripts(a, b);
 
-  const isDuplicateTranscriptPair = (a: string, b: string): boolean => {
-    const keyA = normalizeTranscriptRepeatKey(a);
-    const keyB = normalizeTranscriptRepeatKey(b);
-    return keyA.length > 15 && keyA === keyB;
-  };
-
-  const mergeTranscripts = (firstText: string, secondText: string): string => {
-    const a = firstText.trim();
-    const b = secondText.trim();
-    if (!a) return b.slice(0, MAX_MERGED_TRANSCRIPT_CHARS);
-    if (!b) return a.slice(0, MAX_MERGED_TRANSCRIPT_CHARS);
-
-    const keyA = normalizeTranscriptRepeatKey(a);
-    const keyB = normalizeTranscriptRepeatKey(b);
-    if (keyA && keyB) {
-      if (keyA === keyB || keyA.includes(keyB)) return a.slice(0, MAX_MERGED_TRANSCRIPT_CHARS);
-      if (keyB.includes(keyA)) return b.slice(0, MAX_MERGED_TRANSCRIPT_CHARS);
-    }
-
-    const wordsA = a.split(/\s+/g);
-    const wordsB = b.split(/\s+/g);
-    const normA = wordsA.map(normalizeWordToken);
-    const normB = wordsB.map(normalizeWordToken);
-    const maxOverlap = Math.min(12, normA.length, normB.length);
-    let overlapWords = 0;
-    for (let k = maxOverlap; k >= 1; k -= 1) {
-      let matched = true;
-      for (let i = 0; i < k; i += 1) {
-        const tokA = normA[normA.length - k + i];
-        const tokB = normB[i];
-        if (!tokA || !tokB || tokA !== tokB) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) {
-        overlapWords = k;
-        break;
-      }
-    }
-
-    const tail = wordsB.slice(overlapWords).join(" ").trim();
-    const combined = tail ? `${a} ${tail}` : a;
-    return combined.slice(0, MAX_MERGED_TRANSCRIPT_CHARS).trim();
-  };
+  const mergeTranscripts = (firstText: string, secondText: string): string =>
+    mergeTranscriptTexts(firstText, secondText);
 
   const isTightlyRelatedPair = (
     first: (typeof enriched)[number],
@@ -2004,7 +1900,8 @@ export async function analyzeMedia(
           cand.scores,
           cand.reasons,
           winResult.text,
-          winResult.hasLaughter
+          winResult.hasLaughter,
+          winResult.turns
         );
         cand.scores = updated.scores;
         cand.reasons = updated.reasons;
@@ -2018,35 +1915,32 @@ export async function analyzeMedia(
     }
   }
 
-  // Final ranking & dedupe (>= 18s apart)
-  initialPool.sort((a, b) => b.score - a.score);
-  const finalMoments: MediaMomentCandidate[] = [];
-  let lowMotionFilteredCount = 0;
-
-  for (const cand of initialPool) {
-    if (finalMoments.some((existing) => Math.abs(existing.peakSec - cand.peakSec) < 18)) {
-      continue;
-    }
-    if (cand.penalizedLowMotion) {
-      lowMotionFilteredCount += 1;
-    }
-    finalMoments.push({
-      id: cand.id,
-      startSec: cand.startSec,
-      endSec: cand.endSec,
-      peakSec: cand.peakSec,
-      kind: cand.kind,
-      score: cand.score,
-      scores: cand.scores,
-      lowMotion: cand.lowMotion,
-      transcript: cand.transcript,
-      ...(cand.turns ? { turns: cand.turns } : {}),
-      ...(cand.promptTranscript ? { promptTranscript: cand.promptTranscript } : {}),
-      ...(cand.speakerInfo ? { speakerInfo: cand.speakerInfo } : {}),
-      reasons: cand.reasons
-    });
-    if (finalMoments.length >= maxFinalMoments) break;
-  }
+  // Final scene refinement: trim long dead prep, merge continuous setup/payoff pairs,
+  // suppress near-duplicate transcripts & overlapping windows for both local and CLI flows.
+  const refined = refineFinalMoments(initialPool, {
+    durationSec,
+    maxFinalMoments,
+    minPeakGapSec: 18,
+    combinedRmsNorm,
+    dialogueTurnAtSec,
+    language
+  });
+  const finalMoments: MediaMomentCandidate[] = refined.moments.map((cand) => ({
+    id: cand.id,
+    startSec: cand.startSec,
+    endSec: cand.endSec,
+    peakSec: cand.peakSec,
+    kind: cand.kind,
+    score: cand.score,
+    scores: cand.scores,
+    lowMotion: cand.lowMotion,
+    transcript: cand.transcript,
+    ...(cand.turns ? { turns: cand.turns } : {}),
+    ...(cand.promptTranscript ? { promptTranscript: cand.promptTranscript } : {}),
+    ...(cand.speakerInfo ? { speakerInfo: cand.speakerInfo } : {}),
+    reasons: cand.reasons
+  }));
+  const lowMotionFilteredCount = refined.moments.filter((c) => c.penalizedLowMotion).length;
 
   const result: MediaAnalysisResult = {
     schemaVersion: 2,
@@ -2075,7 +1969,10 @@ export async function analyzeMedia(
       whisperCalls: totalWhisperCalls,
       whisperWindowsSkippedSilent: totalSkippedSilent,
       vocabularyTermsCount: vocabInfo.terms.length,
-      diarizeMixedTrack
+      diarizeMixedTrack,
+      mergedMomentsCount: refined.mergedCount,
+      suppressedDuplicatesCount: refined.suppressedDuplicates,
+      trimmedPrepCount: refined.trimmedCount
     },
     analyzedAt: new Date().toISOString()
   };

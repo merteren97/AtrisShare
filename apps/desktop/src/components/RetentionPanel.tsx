@@ -1,3 +1,4 @@
+import { ExportInsights } from "./ExportInsights.tsx";
 import { useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
 import { AlertTriangle, ChevronDown, Loader2, RefreshCw, TrendingDown } from "lucide-react";
 import { apiRequest, getChannelAnalytics } from "../lib/api.ts";
@@ -38,6 +39,7 @@ export interface RetentionCurveResponse {
 }
 
 export interface RetentionPanelProps {
+  project:import("../lib/types.ts").ProjectDetail;
   channelId: string;
   language: Language;
   segments: TimelineSegment[];
@@ -97,7 +99,7 @@ function fmtPct(ratio: number): string {
   return `${Math.round(ratio * 100)}%`;
 }
 
-export function RetentionPanel({ channelId, language, segments, onSeek }: RetentionPanelProps) {
+export function RetentionPanel({ project, channelId, language, segments, onSeek }: RetentionPanelProps) {
   const tr = language === "tr";
 
   const [videos, setVideos] = useState<ChannelVideo[]>([]);
@@ -618,6 +620,7 @@ export function RetentionPanel({ channelId, language, segments, onSeek }: Retent
                   </span>
                 </div>
 
+                <ExportInsights key={project.id+":"+curve.videoId} project={project} language={language} segments={segments} curve={curve} onSeek={onSeek}/>
                 {curve.dropOffs.length > 0 && totalEditSec > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[10px] font-medium">

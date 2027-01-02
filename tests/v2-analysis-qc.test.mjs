@@ -7,11 +7,14 @@ import { afterEach, describe, it } from "node:test";
 import {
   ANALYSIS_VERSION,
   analyzeMedia,
+  analyzeSceneDialogue,
   applyTranscriptScoring,
+  areNearDuplicateTranscripts,
   buildWhisperPrompt,
   classifyMomentStage,
   cleanWhisperTranscript,
   computeBaseScore,
+  detectLaughterCues,
   diarizeMixedTrackSegments,
   formatTurnsForPrompt,
   listInstalledWhisperModels,
@@ -20,7 +23,9 @@ import {
   normalizeTurkishText,
   normalizeVocabulary,
   parseWhisperTimestampedOutput,
+  pickContextualPrimaryKind,
   pickPrimaryKind,
+  refineFinalMoments,
   resolveSpeakerTracks,
   resolveWhisperModelPath,
   selectLongFormHighlights
@@ -1037,5 +1042,206 @@ describe("v2 media-analyzer", () => {
     assert.equal(sameRes.method, "none");
     assert.equal(sameRes.uncertain, true);
     assert.ok(sameRes.turns.every((t) => t.speakerId === "unknown" && t.uncertain === true));
+  });
+
+  it("scene-story detects Turkish irony, humor, setup/payoff, laughter reactions, and lets comedy/story beat generic action", () => {
+    assert.equal(ANALYSIS_VERSION, 3);
+
+    // Inline Turkish laughter detection
+    const laugh = detectLaughterCues("Koptum gülmekten sjsj ahahah!!");
+    assert.equal(laugh.hasLaughter, true);
+    assert.ok(laugh.inlineLaughHits >= 2);
+    assert.equal(laugh.reactionBurst, true);
+
+    // Contrast irony: positive framing paired with failure/collapse
+    const ironySig = analyzeSceneDialogue(
+      "Çok güzel oldu, harika plan! Köprü sağlam duruyor dedik ama çöktü patladı."
+    );
+    assert.equal(ironySig.hasIronyContext, true);
+    assert.ok(ironySig.ironyHits >= 2);
+    assert.ok(ironySig.setupHits >= 0);
+    assert.ok(ironySig.payoffHits >= 1);
+
+    // Explicit comedy beats high generic motion/audio action score
+    const comedyOverAction = applyTranscriptScoring(
+      { comedy: 44, action: 86, reaction: 74, story: 38 },
+      ["audio_burst", "audio_peak", "high_motion", "dialogue_turn"],
+      "Tabii canım çok zekice harika plan! Koptum gülmekten haha şaka gibi.",
+      true,
+      [
+        {
+          startSec: 10,
+          endSec: 12,
+          speakerId: "mic",
+          speakerLabel: "Sen",
+          role: "mic",
+          trackIndex: 3,
+          text: "Tabii canım çok zekice harika plan!",
+          confidence: 0.92,
+          uncertain: false,
+          source: "separate_tracks"
+        },
+        {
+          startSec: 12.1,
+          endSec: 14.5,
+          speakerId: "discord",
+          speakerLabel: "Discord",
+          role: "discord",
+          trackIndex: 2,
+          text: "Koptum gülmekten haha şaka gibi.",
+          hasLaughter: true,
+          confidence: 0.92,
+          uncertain: false,
+          source: "separate_tracks"
+        }
+      ]
+    );
+    assert.equal(comedyOverAction.kind, "comedy");
+    assert.ok(comedyOverAction.reasons.includes("speech_irony"));
+    assert.ok(comedyOverAction.reasons.includes("laugh_reaction"));
+    assert.ok(comedyOverAction.reasons.includes("whisper_laughter"));
+
+    // Story arc beats generic high-motion action when there is no action speech
+    const storyOverAction = applyTranscriptScoring(
+      { comedy: 20, action: 82, reaction: 68, story: 48 },
+      ["audio_burst", "audio_peak", "high_motion", "dialogue_turn"],
+      "Önce plan yaptık, hedef kapıyı açmaktı. Çünkü anahtar içerideydi ve sonunda başardık!",
+      false
+    );
+    assert.equal(storyOverAction.kind, "story");
+    assert.ok(storyOverAction.reasons.includes("speech_setup"));
+    assert.ok(storyOverAction.reasons.includes("speech_payoff"));
+    assert.ok(storyOverAction.reasons.includes("story_arc"));
+
+    // Explicit action speech still stays action
+    const pureAction = applyTranscriptScoring(
+      { comedy: 20, action: 78, reaction: 62, story: 25 },
+      ["audio_burst", "audio_peak", "high_motion"],
+      "Koş kaç! Ateş ediyorlar, öldük, yardım et!",
+      false
+    );
+    assert.equal(pureAction.kind, "action");
+
+    // Near-duplicate detection catches minor Whisper phrasing differences
+    assert.equal(
+      areNearDuplicateTranscripts(
+        "Önce şu kapıyı yavaşça açmayı deneyelim kanka",
+        "Önce şu kapıyı yavaşça açmayı deneyelim kankalar"
+      ),
+      true
+    );
+    assert.equal(
+      areNearDuplicateTranscripts(
+        "Önce şu kapıyı yavaşça açmayı deneyelim",
+        "Köprü tamamen çöktü herkes suya düştü"
+      ),
+      false
+    );
+
+    // Contextual tie-break prefers comedy/story only with real cues
+    assert.equal(
+      pickContextualPrimaryKind({ comedy: 65, action: 84, reaction: 70, story: 40 }, ["speech_irony"]),
+      "comedy"
+    );
+    assert.equal(
+      pickContextualPrimaryKind({ comedy: 20, action: 80, reaction: 60, story: 62 }, ["story_arc"]),
+      "story"
+    );
+  });
+
+  it("refineFinalMoments trims long prep/tail, merges setup/payoff continuity pairs, and suppresses near-duplicates", () => {
+    const setupCand = {
+      id: "c-setup",
+      startSec: 90,
+      endSec: 120,
+      peakSec: 108,
+      kind: "story",
+      score: 72,
+      scores: { comedy: 25, action: 74, reaction: 50, story: 68 },
+      lowMotion: false,
+      transcript: "Önce plan yapalım kapıyı sessizce açalım",
+      turns: [
+        {
+          startSec: 102,
+          endSec: 112,
+          speakerId: "mic",
+          speakerLabel: "Sen",
+          role: "mic",
+          trackIndex: 3,
+          text: "Önce plan yapalım kapıyı sessizce açalım",
+          confidence: 0.92,
+          uncertain: false,
+          source: "separate_tracks"
+        }
+      ],
+      reasons: ["audio_peak", "speech_setup"]
+    };
+    const payoffCand = {
+      id: "c-payoff",
+      startSec: 116,
+      endSec: 146,
+      peakSec: 126,
+      kind: "comedy",
+      score: 88,
+      scores: { comedy: 86, action: 76, reaction: 72, story: 62 },
+      lowMotion: false,
+      transcript: "sessizce açalım dedik kapı patladı haha!",
+      turns: [
+        {
+          startSec: 118,
+          endSec: 128,
+          speakerId: "discord",
+          speakerLabel: "Discord",
+          role: "discord",
+          trackIndex: 2,
+          text: "sessizce açalım dedik kapı patladı haha!",
+          hasLaughter: true,
+          confidence: 0.92,
+          uncertain: false,
+          source: "separate_tracks"
+        }
+      ],
+      reasons: ["whisper_laughter", "speech_funny", "speech_payoff"]
+    };
+    const dupCand = {
+      id: "c-dup",
+      startSec: 300,
+      endSec: 322,
+      peakSec: 310,
+      kind: "comedy",
+      score: 70,
+      scores: { comedy: 70, action: 40, reaction: 50, story: 30 },
+      lowMotion: false,
+      transcript: "Önce plan yapalım kapıyı sessizce açalım dedik kapı patladı haha",
+      reasons: ["speech_funny"]
+    };
+
+    const setupSnapshot = structuredClone(setupCand);
+    const refined = refineFinalMoments([setupCand, payoffCand, dupCand], {
+      durationSec: 600,
+      maxFinalMoments: 20,
+      minPeakGapSec: 18,
+      language: "tr"
+    });
+
+    assert.equal(refined.mergedCount, 1);
+    assert.equal(refined.trimmedCount, 2);
+    assert.equal(refined.suppressedDuplicates, 1);
+    assert.equal(refined.moments.length, 1);
+
+    const out = refined.moments[0];
+    assert.equal(out.id, "c-payoff");
+    assert.ok(out.startSec >= 98 && out.startSec <= 101, `expected trimmed start near 100, got ${out.startSec}`);
+    assert.ok(out.endSec >= 129 && out.endSec <= 132, `expected trimmed end near 130.5, got ${out.endSec}`);
+    assert.ok(out.reasons.includes("long_prep_trimmed"));
+    assert.ok(out.reasons.includes("context_merged"));
+    assert.ok(out.reasons.includes("story_arc"));
+    assert.equal(
+      out.transcript,
+      "Önce plan yapalım kapıyı sessizce açalım dedik kapı patladı haha!"
+    );
+    assert.ok(out.promptTranscript && out.promptTranscript.includes("Sen:"));
+    assert.ok(out.promptTranscript && out.promptTranscript.includes("Discord:"));
+    assert.deepEqual(setupCand, setupSnapshot);
   });
 });

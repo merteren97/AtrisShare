@@ -5,10 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  buildAnimatedAss,
   clampCustomSoundGain,
+  escapeAssText,
   finishEdit,
+  formatAssTimestamp,
   isValidCustomSoundId,
   parseFinishing,
+  parseWhisperJsonCues,
+  srtCuesToAnimatedCues,
   validateCustomSoundPath
 } from "../dist/services/local-api/src/v2/edit-finishing.js";
 
@@ -34,6 +39,7 @@ describe("v2 edit-finishing custom SFX", () => {
     const parsed = parseFinishing([
       "Keep pacing tight.",
       "[Captions] Important moments only",
+      "[Animated Captions] On",
       "[SFX] Subtle — light transitions",
       "[Custom SFX] id=sfx_hit-01 gain=0.45",
       "[Auto Zoom] On",
@@ -42,9 +48,124 @@ describe("v2 edit-finishing custom SFX", () => {
     ].join("\n"));
 
     assert.equal(parsed.captions, "important");
+    assert.equal(parsed.animatedCaptions, true);
     assert.equal(parsed.sfx, "subtle");
     assert.equal(parsed.customSoundId, "sfx_hit-01");
     assert.equal(parsed.customSoundGain, 0.45);
+  });
+
+  it("parseFinishing handles animated captions off and omitted defaults", () => {
+    assert.equal(parseFinishing("[Animated Captions] Off").animatedCaptions, false);
+    assert.equal(parseFinishing("[Captions] All").animatedCaptions, undefined);
+  });
+
+  it("escapeAssText and formatAssTimestamp neutralize override chars and format ASS times", () => {
+    assert.equal(escapeAssText("{\\b1}Merhaba\nDünya\\test\0!"), "(/b1)Merhaba Dünya/test!");
+    assert.equal(formatAssTimestamp(0), "0:00:00.00");
+    assert.equal(formatAssTimestamp(65.432), "0:01:05.43");
+    assert.equal(formatAssTimestamp(-3), "0:00:00.00");
+  });
+
+  it("parseWhisperJsonCues merges subwords, ignores special tokens, and preserves TR UTF-8", () => {
+    const sample = JSON.stringify({
+      transcription: [
+        {
+          offsets: { from: 0, to: 2200 },
+          text: " Merhaba güneşli İstanbul!",
+          tokens: [
+            { text: "[_BEG_]", offsets: { from: 0, to: 0 } },
+            { text: " Mer", offsets: { from: 100, to: 300 } },
+            { text: "haba", offsets: { from: 300, to: 650 } },
+            { text: " güneşli", offsets: { from: 680, to: 1200 } },
+            { text: " İstanbul", offsets: { from: 1250, to: 1900 } },
+            { text: "!", offsets: { from: 1900, to: 2050 } },
+            { text: "[BLANK_AUDIO]", offsets: { from: 2050, to: 2200 } }
+          ]
+        }
+      ]
+    });
+
+    const cues = parseWhisperJsonCues(sample);
+    assert.equal(cues.length, 1);
+    assert.deepEqual(
+      cues[0].words.map((w) => w.text),
+      ["Merhaba", "güneşli", "İstanbul!"]
+    );
+    assert.equal(cues[0].words[0].startSec, 0.1);
+    assert.equal(cues[0].words[2].endSec, 2.05);
+
+    const ass = buildAnimatedAss(cues);
+    assert.match(ass, /\[V4\+ Styles\]/);
+    assert.match(ass, /Style: Karaoke,/);
+    assert.match(ass, /Dialogue: 0,0:00:00\.10,0:00:02\.05,Karaoke,,0,0,0,,\{\\fad\(80,100\)\}\{\\kf\d+\}Merhaba \{\\kf\d+\}güneşli \{\\kf\d+\}İstanbul!/);
+  });
+
+  it("srtCuesToAnimatedCues bounds generated word timings inside each SRT cue", () => {
+    const cues = srtCuesToAnimatedCues([
+      { startSec: 1.5, endSec: 3.5, text: "Great {play} today" }
+    ]);
+    assert.equal(cues.length, 1);
+    assert.equal(cues[0].startSec, 1.5);
+    assert.equal(cues[0].endSec, 3.5);
+    assert.deepEqual(
+      cues[0].words.map((w) => w.text),
+      ["Great", "(play)", "today"]
+    );
+  });
+
+  it("FFmpeg burns generated karaoke ASS subtitles cleanly without leaving errors", { skip: !FFMPEG_BIN || !FFPROBE_BIN }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "atris-finish-ass-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const assPath = join(dir, "burn.ass");
+    const outPath = join(dir, "out.mp4");
+    const cues = parseWhisperJsonCues(JSON.stringify({
+      transcription: [
+        {
+          offsets: { from: 0, to: 1500 },
+          tokens: [
+            { text: " Hello", offsets: { from: 0, to: 500 } },
+            { text: " Atris", offsets: { from: 500, to: 1000 } },
+            { text: " world!", offsets: { from: 1000, to: 1500 } }
+          ]
+        }
+      ]
+    }));
+    await writeFile(assPath, buildAnimatedAss(cues), "utf8");
+
+    const escaped = assPath
+      .replace(/\\/g, "/")
+      .replace(/:/g, "\\:")
+      .replace(/'/g, "\\'")
+      .replace(/\[/g, "\\[")
+      .replace(/\]/g, "\\]")
+      .replace(/;/g, "\\;")
+      .replace(/,/g, "\\,");
+
+    const res = spawnSync(
+      FFMPEG_BIN,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=320x180:d=2:r=24",
+        "-vf",
+        `ass='${escaped}'`,
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        outPath
+      ],
+      { encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(res.status, 0, res.stderr || "ffmpeg ASS burn-in failed");
+    const outStat = await stat(outPath);
+    assert.ok(outStat.size > 0);
   });
 
   it("parseFinishing ignores raw file paths, URLs, and invalid IDs in rulesText", () => {
@@ -197,6 +318,13 @@ describe("v2 edit-finishing custom SFX", () => {
       signal: new AbortController().signal
     });
 
+    const overlayFile=join(dir,"overlay.gif");
+    const gif=spawnSync(FFMPEG_BIN,["-v","error","-f","lavfi","-i","color=c=red:s=48x32:d=0.3","-y",overlayFile],{windowsHide:true});
+    assert.equal(gif.status,0);
+    for(const overlay of [{overlayId:"wow"},{overlayId:"local",overlayFile}]) {
+      await finishEdit({outputPath:videoPath,ffmpeg:FFMPEG_BIN,whisper:null,model:null,language:"tr",
+        captions:"off",sfx:"off",...overlay,segments:[{startSec:0,endSec:6,hookScore:90}],signal:new AbortController().signal});
+    }
     const outStat = await stat(videoPath);
     assert.ok(outStat.size > 0);
 

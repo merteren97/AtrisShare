@@ -1,40 +1,48 @@
 export type EditStyle = "balanced" | "gaming" | "dynamic" | "natural";
 export type EditCaptions = "off" | "important" | "all";
 export type EditSfx = "off" | "subtle";
+export type EditApproval = "review" | "auto";
 
 export const DEFAULT_CUSTOM_SFX_GAIN = 0.35;
 export const MIN_CUSTOM_SFX_GAIN = 0.05;
 export const MAX_CUSTOM_SFX_GAIN = 1.0;
 
 export interface EditPreferences {
+  overlayId?:string|null;
   style: EditStyle | null;
   captions: EditCaptions | null;
+  animatedCaptions?: boolean;
   sfx: EditSfx | null;
   customSoundId: string | null;
   customSoundGain: number;
   autoZoom: boolean;
   autoReplay: boolean;
   glossary: string[];
+  approval?: EditApproval | null;
 }
 
 export const EMPTY_EDIT_PREFERENCES: EditPreferences = {
   style: null,
   captions: null,
+  animatedCaptions: false,
   sfx: null,
   customSoundId: null,
   customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
   autoZoom: false,
   autoReplay: false,
-  glossary: []
+  glossary: [],
+  approval: null
 };
 
 const STYLE_LINE_PREFIX = "[Edit Style]";
 const CAPTIONS_LINE_PREFIX = "[Captions]";
+const ANIMATED_CAPTIONS_LINE_PREFIX = "[Animated Captions]";
 const SFX_LINE_PREFIX = "[SFX]";
 const CUSTOM_SFX_LINE_PREFIX = "[Custom SFX]";
 const AUTO_ZOOM_LINE_PREFIX = "[Auto Zoom]";
 const AUTO_REPLAY_LINE_PREFIX = "[Auto Replay]";
 const GLOSSARY_LINE_PREFIX = "[Glossary]";
+const APPROVAL_LINE_PREFIX = "[Approval]";
 
 const CUSTOM_SOUND_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -58,11 +66,13 @@ const SFX_INSTRUCTIONS: Record<EditSfx, string> = {
 
 const STYLE_RE = /^\s*\[Edit Style\]\s*(.+)$/i;
 const CAPTIONS_RE = /^\s*\[Captions\]\s*(.+)$/i;
+const ANIMATED_CAPTIONS_RE = /^\s*\[Animated Captions\]\s*(.+)$/i;
 const SFX_RE = /^\s*\[SFX\]\s*(.+)$/i;
 const CUSTOM_SFX_RE = /^\s*\[Custom SFX\]\s*(.*)$/i;
 const AUTO_ZOOM_RE = /^\s*\[Auto Zoom\]\s*(.+)$/i;
 const AUTO_REPLAY_RE = /^\s*\[Auto Replay\]\s*(.+)$/i;
 const GLOSSARY_RE = /^\s*\[Glossary\]\s*(.+)$/i;
+const APPROVAL_RE = /^\s*\[Approval\]\s*(.+)$/i;
 
 export function isValidCustomSoundId(value: string): boolean {
   return CUSTOM_SOUND_ID_RE.test(value.trim());
@@ -113,6 +123,12 @@ function matchSfx(body: string): EditSfx | null {
   return null;
 }
 
+function matchApproval(body: string): EditApproval | null {
+  if (/^\s*review\b/i.test(body)) return "review";
+  if (/^\s*auto\b/i.test(body)) return "auto";
+  return null;
+}
+
 function matchToggle(body: string): boolean | null {
   if (/^\s*(on|true|yes|1)\b/i.test(body)) return true;
   if (/^\s*(off|false|no|0)\b/i.test(body)) return false;
@@ -132,11 +148,14 @@ function parseCustomSfxBody(body: string): { id: string | null; gain: number } {
 type ParsedLine =
   | { key: "style"; value: EditStyle }
   | { key: "captions"; value: EditCaptions }
+  | { key: "animatedCaptions"; value: boolean }
   | { key: "sfx"; value: EditSfx }
   | { key: "customSfx"; id: string | null; gain: number }
   | { key: "autoZoom"; value: boolean }
   | { key: "autoReplay"; value: boolean }
-  | { key: "glossary"; value: string[] };
+  | { key: "glossary"; value: string[] }
+  | { key:"overlay"; value:string }
+  | { key: "approval"; value: EditApproval };
 
 function parseLine(line: string): ParsedLine | null {
   const styleMatch = STYLE_RE.exec(line);
@@ -148,6 +167,11 @@ function parseLine(line: string): ParsedLine | null {
   if (captionsMatch) {
     const value = matchCaptions(captionsMatch[1] ?? "");
     if (value) return { key: "captions", value };
+  }
+  const animatedCaptionsMatch = ANIMATED_CAPTIONS_RE.exec(line);
+  if (animatedCaptionsMatch) {
+    const value = matchToggle(animatedCaptionsMatch[1] ?? "");
+    if (value !== null) return { key: "animatedCaptions", value };
   }
   const sfxMatch = SFX_RE.exec(line);
   if (sfxMatch) {
@@ -173,6 +197,13 @@ function parseLine(line: string): ParsedLine | null {
   if (glossaryMatch) {
     return { key: "glossary", value: parseGlossaryInput(glossaryMatch[1] ?? "") };
   }
+  const overlay=/^\[Overlay\]\s+(wow|oops|[a-f0-9-]{36})$/i.exec(line.trim());
+  if (overlay?.[1]) return {key:"overlay",value:overlay[1]};
+  const approvalMatch = APPROVAL_RE.exec(line);
+  if (approvalMatch) {
+    const value = matchApproval(approvalMatch[1] ?? "");
+    if (value) return { key: "approval", value };
+  }
   return null;
 }
 
@@ -180,12 +211,14 @@ export function defaultEditPreferencesForKind(kind: "video" | "short"): EditPref
   return {
     style: null,
     captions: kind === "short" ? "important" : null,
+    animatedCaptions: false,
     sfx: null,
     customSoundId: null,
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
-    glossary: []
+    glossary: [],
+    approval: null
   };
 }
 
@@ -193,24 +226,33 @@ export function hasEditPreferences(prefs: EditPreferences): boolean {
   return (
     prefs.style !== null ||
     prefs.captions !== null ||
+    Boolean(prefs.animatedCaptions) ||
     prefs.sfx !== null ||
     prefs.customSoundId !== null ||
     prefs.autoZoom ||
+    !!prefs.overlayId ||
     prefs.autoReplay ||
-    prefs.glossary.length > 0
+    prefs.glossary.length > 0 ||
+    (prefs.approval !== null && prefs.approval !== undefined)
   );
+}
+
+export function parseApprovalPolicy(rulesText: string): EditApproval | null {
+  return parseEditPreferences(rulesText).approval ?? null;
 }
 
 export function parseEditPreferences(rulesText: string): EditPreferences {
   const result: EditPreferences = {
     style: null,
     captions: null,
+    animatedCaptions: false,
     sfx: null,
     customSoundId: null,
     customSoundGain: DEFAULT_CUSTOM_SFX_GAIN,
     autoZoom: false,
     autoReplay: false,
-    glossary: []
+    glossary: [],
+    approval: null
   };
   if (!rulesText) return result;
 
@@ -219,6 +261,7 @@ export function parseEditPreferences(rulesText: string): EditPreferences {
     if (!parsed) continue;
     if (parsed.key === "style") result.style = parsed.value;
     else if (parsed.key === "captions") result.captions = parsed.value;
+    else if (parsed.key === "animatedCaptions") result.animatedCaptions = parsed.value;
     else if (parsed.key === "sfx") result.sfx = parsed.value;
     else if (parsed.key === "customSfx") {
       result.customSoundId = parsed.id;
@@ -226,6 +269,8 @@ export function parseEditPreferences(rulesText: string): EditPreferences {
     } else if (parsed.key === "autoZoom") result.autoZoom = parsed.value;
     else if (parsed.key === "autoReplay") result.autoReplay = parsed.value;
     else if (parsed.key === "glossary") result.glossary = parsed.value;
+    else if(parsed.key==="overlay") result.overlayId=parsed.value;
+    else if (parsed.key === "approval") result.approval = parsed.value;
   }
   return result;
 }
@@ -259,16 +304,23 @@ export function formatEditPreferenceLines(prefs: EditPreferences): string[] {
   const lines: string[] = [];
   if (prefs.style) lines.push(STYLE_INSTRUCTIONS[prefs.style]);
   if (prefs.captions) lines.push(CAPTIONS_INSTRUCTIONS[prefs.captions]);
+  if (prefs.animatedCaptions) lines.push(`${ANIMATED_CAPTIONS_LINE_PREFIX} On`);
   if (prefs.sfx) lines.push(SFX_INSTRUCTIONS[prefs.sfx]);
   if (prefs.customSoundId && isValidCustomSoundId(prefs.customSoundId)) {
     const gain = clampCustomSoundGain(prefs.customSoundGain);
     lines.push(`${CUSTOM_SFX_LINE_PREFIX} id=${prefs.customSoundId.trim()} gain=${gain.toFixed(2)}`);
   }
+  if (prefs.overlayId) lines.push("[Overlay] "+prefs.overlayId);
   if (prefs.autoZoom) lines.push(`${AUTO_ZOOM_LINE_PREFIX} On`);
   if (prefs.autoReplay) lines.push(`${AUTO_REPLAY_LINE_PREFIX} On`);
   const glossary = parseGlossaryInput(formatGlossaryInput(prefs.glossary));
   if (glossary.length > 0) {
     lines.push(`${GLOSSARY_LINE_PREFIX} ${glossary.join(", ")}`);
+  }
+  if (prefs.approval === "review") {
+    lines.push(`${APPROVAL_LINE_PREFIX} Review`);
+  } else if (prefs.approval === "auto") {
+    lines.push(`${APPROVAL_LINE_PREFIX} Auto`);
   }
   return lines;
 }

@@ -15,6 +15,9 @@ export interface FinishingSegment {
 }
 
 export interface FinishEditInput {
+  portrait?:boolean;
+  overlayId?:string;
+  overlayFile?:string;
   vocabulary?:string;
   outputPath: string;
   ffmpeg: string;
@@ -22,6 +25,7 @@ export interface FinishEditInput {
   model: string | null;
   language: "tr" | "en";
   captions: FinishingCaptions;
+  animatedCaptions?: boolean;
   sfx: FinishingSfx;
   customSoundId?: string;
   customSoundPath?: string;
@@ -31,11 +35,25 @@ export interface FinishEditInput {
 }
 
 export interface FinishingOptions {
+  overlayId?:string;
   vocabulary?:string;
   captions: FinishingCaptions;
+  animatedCaptions?: boolean;
   sfx: FinishingSfx;
   customSoundId?: string;
   customSoundGain?: number;
+}
+
+export interface TimedWord {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export interface AnimatedCue {
+  startSec: number;
+  endSec: number;
+  words: TimedWord[];
 }
 
 interface SrtCue {
@@ -57,6 +75,7 @@ interface CutPoint {
 }
 
 const CAPTIONS_RE = /^\s*\[Captions\]\s*(.+)$/i;
+const ANIMATED_CAPTIONS_RE = /^\s*\[Animated Captions\]\s*(.+)$/i;
 const SFX_RE = /^\s*\[SFX\]\s*(.+)$/i;
 const CUSTOM_SFX_RE = /^\s*\[Custom SFX\]\s*(.+)$/i;
 const CUSTOM_SOUND_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -120,6 +139,12 @@ function matchCaptions(body: string): FinishingCaptions | null {
   return null;
 }
 
+function matchToggle(body: string): boolean | null {
+  if (/^\s*(on|true|yes|1)\b/i.test(body)) return true;
+  if (/^\s*(off|false|no|0)\b/i.test(body)) return false;
+  return null;
+}
+
 function matchSfx(body: string): FinishingSfx | null {
   if (/^\s*off\b/i.test(body)) return "off";
   if (/^\s*subtle\b/i.test(body)) return "subtle";
@@ -152,12 +177,20 @@ export function parseFinishing(rulesText: string): FinishingOptions {
     sfx: "off"
   };
   if (!rulesText) return result;
+  const overlayId=rulesText.match(/^\[Overlay\] (wow|oops|[a-f0-9-]{36})\s*$/m)?.[1];
+  if(overlayId) result.overlayId=overlayId;
 
   for (const line of rulesText.split(/\r?\n/)) {
     const captionsMatch = CAPTIONS_RE.exec(line);
     if (captionsMatch) {
       const value = matchCaptions(captionsMatch[1] ?? "");
       if (value) result.captions = value;
+      continue;
+    }
+    const animatedMatch = ANIMATED_CAPTIONS_RE.exec(line);
+    if (animatedMatch) {
+      const value = matchToggle(animatedMatch[1] ?? "");
+      if (value !== null) result.animatedCaptions = value;
       continue;
     }
     const sfxMatch = SFX_RE.exec(line);
@@ -335,6 +368,257 @@ function formatSrt(cues: SrtCue[]): string {
     .join("\n");
 }
 
+const MAX_ANIMATED_WORDS_PER_CUE = 6;
+const MAX_ANIMATED_CHARS_PER_CUE = 40;
+const ANIMATED_PHRASE_GAP_SEC = 0.65;
+const WHISPER_SPECIAL_TOKEN_RE = /^\[.*\]$/;
+
+export function escapeAssText(text: string): string {
+  return text
+    .replace(/[\0-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    .replace(/\r?\n/g, " ")
+    .replace(/\\/g, "/")
+    .replace(/\{/g, "(")
+    .replace(/\}/g, ")")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function formatAssTimestamp(sec: number): string {
+  const clampedCs = Math.max(0, Math.round((Number.isFinite(sec) ? sec : 0) * 100));
+  const hours = Math.floor(clampedCs / 360_000);
+  const remH = clampedCs % 360_000;
+  const minutes = Math.floor(remH / 6_000);
+  const remM = remH % 6_000;
+  const seconds = Math.floor(remM / 100);
+  const cs = remM % 100;
+  return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+function groupWordsIntoCues(words: TimedWord[]): AnimatedCue[] {
+  if (words.length === 0) return [];
+  const cues: AnimatedCue[] = [];
+  let bucket: TimedWord[] = [];
+  let bucketChars = 0;
+
+  const flush = () => {
+    if (bucket.length === 0) return;
+    const first = bucket[0]!;
+    const last = bucket[bucket.length - 1]!;
+    cues.push({
+      startSec: first.startSec,
+      endSec: Math.max(last.endSec, first.startSec + 0.05),
+      words: bucket
+    });
+    bucket = [];
+    bucketChars = 0;
+  };
+
+  for (const word of words) {
+    if (cues.length >= MAX_SRT_CUES) break;
+    const cleaned = escapeAssText(word.text);
+    if (!cleaned) continue;
+    const safeWord: TimedWord = {
+      startSec: Math.max(0, word.startSec),
+      endSec: Math.max(word.startSec, word.endSec),
+      text: cleaned
+    };
+
+    const prev = bucket[bucket.length - 1];
+    const gap = prev ? safeWord.startSec - prev.endSec : 0;
+    const endsSentence = prev ? /[.!?…]$/.test(prev.text) : false;
+    const projectedChars = bucketChars + (bucket.length > 0 ? 1 : 0) + safeWord.text.length;
+
+    if (
+      bucket.length > 0 &&
+      (gap > ANIMATED_PHRASE_GAP_SEC ||
+        endsSentence ||
+        bucket.length >= MAX_ANIMATED_WORDS_PER_CUE ||
+        projectedChars > MAX_ANIMATED_CHARS_PER_CUE)
+    ) {
+      flush();
+    }
+
+    bucket.push(safeWord);
+    bucketChars += (bucket.length > 1 ? 1 : 0) + safeWord.text.length;
+  }
+
+  flush();
+  return cues;
+}
+
+/**
+ * Parses whisper.cpp `-ojf` full JSON output into real timed word-level phrase cues.
+ * Merges subword continuation tokens and ignores bracketed special tokens (`[_BEG_]`, `[BLANK_AUDIO]`, etc.).
+ */
+export function parseWhisperJsonCues(rawJson: string): AnimatedCue[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson.replace(/^\uFEFF/, ""));
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const transcription = (parsed as { transcription?: unknown }).transcription;
+  if (!Array.isArray(transcription)) return [];
+
+  const allWords: TimedWord[] = [];
+
+  for (const seg of transcription) {
+    if (!seg || typeof seg !== "object") continue;
+    const segObj = seg as {
+      offsets?: { from?: unknown; to?: unknown };
+      tokens?: unknown;
+      text?: unknown;
+    };
+    const tokens = Array.isArray(segObj.tokens) ? segObj.tokens : [];
+    const segWords: TimedWord[] = [];
+
+    for (const tok of tokens) {
+      if (!tok || typeof tok !== "object") continue;
+      const tokObj = tok as { text?: unknown; offsets?: { from?: unknown; to?: unknown } };
+      if (typeof tokObj.text !== "string") continue;
+      const rawText = tokObj.text;
+      const trimmed = rawText.trim();
+      if (!trimmed || WHISPER_SPECIAL_TOKEN_RE.test(trimmed)) continue;
+
+      const fromMs = typeof tokObj.offsets?.from === "number" && Number.isFinite(tokObj.offsets.from)
+        ? tokObj.offsets.from
+        : null;
+      const toMs = typeof tokObj.offsets?.to === "number" && Number.isFinite(tokObj.offsets.to)
+        ? tokObj.offsets.to
+        : null;
+      if (fromMs === null || toMs === null) continue;
+
+      const startSec = Math.max(0, fromMs / 1000);
+      const endSec = Math.max(startSec, toMs / 1000);
+      const startsNewWord = /^\s/.test(rawText) || segWords.length === 0;
+
+      if (startsNewWord) {
+        segWords.push({ startSec, endSec, text: trimmed });
+      } else {
+        const last = segWords[segWords.length - 1]!;
+        last.text = `${last.text}${trimmed}`;
+        last.endSec = Math.max(last.endSec, endSec);
+      }
+    }
+
+    if (segWords.length > 0) {
+      allWords.push(...segWords);
+    } else if (
+      typeof segObj.text === "string" &&
+      typeof segObj.offsets?.from === "number" &&
+      typeof segObj.offsets?.to === "number" &&
+      segObj.offsets.to > segObj.offsets.from
+    ) {
+      const fallback = srtCuesToAnimatedCues([
+        {
+          startSec: Math.max(0, segObj.offsets.from / 1000),
+          endSec: Math.max(0, segObj.offsets.to / 1000),
+          text: segObj.text
+        }
+      ]);
+      for (const c of fallback) {
+        allWords.push(...c.words);
+      }
+    }
+  }
+
+  return groupWordsIntoCues(allWords);
+}
+
+/**
+ * Fallback adapter converting real timed SRT cues into phrase-level AnimatedCues
+ * with character-weighted word timings strictly bounded within each cue.
+ */
+export function srtCuesToAnimatedCues(cues: SrtCue[]): AnimatedCue[] {
+  const result: AnimatedCue[] = [];
+  for (const cue of cues) {
+    if (result.length >= MAX_SRT_CUES) break;
+    const cleaned = escapeAssText(cue.text);
+    if (!cleaned) continue;
+    const parts = cleaned.split(" ").filter(Boolean);
+    if (parts.length === 0) continue;
+
+    const duration = Math.max(0.1, cue.endSec - cue.startSec);
+    const totalWeight = parts.reduce((acc, w) => acc + Math.max(1, w.length), 0);
+    let cursor = cue.startSec;
+    const words: TimedWord[] = parts.map((text, idx) => {
+      const share = (Math.max(1, text.length) / totalWeight) * duration;
+      const startSec = cursor;
+      const endSec = idx === parts.length - 1 ? cue.endSec : Math.min(cue.endSec, cursor + share);
+      cursor = endSec;
+      return { startSec, endSec, text };
+    });
+
+    result.push(...groupWordsIntoCues(words));
+  }
+  return result;
+}
+
+/**
+ * Builds a tasteful ASS subtitle script using smooth `\kf` karaoke word emphasis
+ * (warm amber highlight sweeping across crisp white text with subtle fade-in/out).
+ */
+export function buildAnimatedAss(cues: AnimatedCue[],portrait=false): string {
+  const header = [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    portrait ? "PlayResX: 720" : "PlayResX: 1280",
+    portrait ? "PlayResY: 1280" : "PlayResY: 720",
+    "WrapStyle: 0",
+    "ScaledBorderAndShadow: yes",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    `Style: Karaoke,Segoe UI,${portrait?40:44},&H0048D1FF,&H00FFFFFF,&H00121212,&H66000000,-1,0,0,0,100,100,0,0,1,3,1.5,2,48,48,${portrait?220:62},1`,
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+  ];
+
+  const lines: string[] = [];
+
+  for (const cue of cues) {
+    if (cue.words.length === 0) continue;
+    const startSec = Math.max(0, cue.startSec);
+    const endSec = Math.max(startSec + 0.08, cue.endSec);
+
+    const parts: string[] = ["{\\fad(80,100)}"];
+    for (let i = 0; i < cue.words.length; i += 1) {
+      const word = cue.words[i]!;
+      const text = escapeAssText(word.text);
+      if (!text) continue;
+      const next = cue.words[i + 1];
+      const slotEnd = next ? Math.max(word.endSec, next.startSec) : endSec;
+      const slotCs = Math.max(1, Math.round(Math.max(0.01, slotEnd - word.startSec) * 100));
+      const space = i < cue.words.length - 1 ? " " : "";
+      parts.push(`{\\kf${slotCs}}${text}${space}`);
+    }
+
+    if (parts.length <= 1) continue;
+    lines.push(
+      `Dialogue: 0,${formatAssTimestamp(startSec)},${formatAssTimestamp(endSec)},Karaoke,,0,0,0,,${parts.join("")}`
+    );
+  }
+
+  return `${header.join("\n")}\n${lines.join("\n")}\n`;
+}
+
+function filterImportantGeneric<T extends { startSec: number; endSec: number }>(
+  cues: T[],
+  importantSpans: TimelineSpan[]
+): T[] {
+  if (cues.length === 0 || importantSpans.length === 0) return [];
+  return cues.filter((cue) =>
+    importantSpans.some(
+      (span) =>
+        cue.endSec > span.tlStart - IMPORTANT_OVERLAP_TOLERANCE_SEC &&
+        cue.startSec < span.tlEnd + IMPORTANT_OVERLAP_TOLERANCE_SEC
+    )
+  );
+}
+
 function buildTimeline(segments: FinishingSegment[]): { spans: TimelineSpan[]; totalDuration: number } {
   const spans: TimelineSpan[] = [];
   let cursor = 0;
@@ -485,7 +769,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   const validatedCustomSoundPath = assertValidOptions(input);
 
   const wantsSfx = input.sfx === "subtle" || validatedCustomSoundPath !== null;
-  if (input.captions === "off" && !wantsSfx) {
+  if (input.captions === "off" && !wantsSfx && !input.overlayId) {
     return;
   }
 
@@ -499,7 +783,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   const customSoundGain = clampCustomSoundGain(input.customSoundGain);
 
   const needsCaptions = input.captions !== "off";
-  if (!needsCaptions && sfxCuts.length === 0) {
+  if (!needsCaptions && !input.overlayId && sfxCuts.length === 0) {
     return;
   }
 
@@ -507,11 +791,15 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
   const wavPath = join(tempDir, "audio.wav");
   const srtBase = join(tempDir, "captions");
   const rawSrtPath = `${srtBase}.srt`;
+  const rawJsonPath = `${srtBase}.json`;
   const burnSrtCandidate = join(tempDir, "burn.srt");
+  const burnAssCandidate = join(tempDir, "burn.ass");
   const tempOutPath = join(tempDir, "finished.mp4");
 
   try {
     let burnSrtPath: string | null = null;
+    let burnAssPath: string | null = null;
+    const wantsAnimatedCaptions = Boolean(input.animatedCaptions) && needsCaptions;
 
     if (needsCaptions) {
       const whisperBin = input.whisper!;
@@ -558,6 +846,7 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
           threads,
           ...(input.vocabulary ? ["--prompt",input.vocabulary] : []),
           "-osrt",
+          ...(wantsAnimatedCaptions ? ["-ojf"] : []),
           "-of",
           srtBase,
           "-np"
@@ -569,24 +858,46 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
 
       throwIfAborted(input.signal);
 
-      if (!existsSync(rawSrtPath)) {
+      if (!existsSync(rawSrtPath) && !(wantsAnimatedCaptions && existsSync(rawJsonPath))) {
         throw new Error("Whisper CLI did not produce an SRT subtitle file.");
       }
 
-      const rawSrt = await readFile(rawSrtPath, "utf8");
-      const allCues = parseSrt(rawSrt);
-      const selectedCues =
-        input.captions === "important"
-          ? filterImportantCues(allCues, selectImportantSpans(spans))
-          : allCues;
+      const importantSpans = input.captions === "important" ? selectImportantSpans(spans) : [];
 
-      if (selectedCues.length > 0) {
-        await writeFile(burnSrtCandidate, formatSrt(selectedCues), "utf8");
-        burnSrtPath = burnSrtCandidate;
+      if (wantsAnimatedCaptions) {
+        let animatedCues: AnimatedCue[] = [];
+        if (existsSync(rawJsonPath)) {
+          const rawJson = await readFile(rawJsonPath, "utf8");
+          animatedCues = parseWhisperJsonCues(rawJson);
+        }
+        if (animatedCues.length === 0 && existsSync(rawSrtPath)) {
+          const rawSrt = await readFile(rawSrtPath, "utf8");
+          animatedCues = srtCuesToAnimatedCues(parseSrt(rawSrt));
+        }
+        const selectedAnimated =
+          input.captions === "important"
+            ? filterImportantGeneric(animatedCues, importantSpans)
+            : animatedCues;
+        if (selectedAnimated.length > 0) {
+          await writeFile(burnAssCandidate, buildAnimatedAss(selectedAnimated,input.portrait), "utf8");
+          burnAssPath = burnAssCandidate;
+        }
+      } else {
+        const rawSrt = await readFile(rawSrtPath, "utf8");
+        const allCues = parseSrt(rawSrt);
+        const selectedCues =
+          input.captions === "important"
+            ? filterImportantCues(allCues, importantSpans)
+            : allCues;
+
+        if (selectedCues.length > 0) {
+          await writeFile(burnSrtCandidate, formatSrt(selectedCues), "utf8");
+          burnSrtPath = burnSrtCandidate;
+        }
       }
     }
 
-    if (!burnSrtPath && sfxCuts.length === 0) {
+    if (!burnAssPath && !burnSrtPath && !input.overlayId && sfxCuts.length === 0) {
       return;
     }
 
@@ -613,13 +924,36 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
 
     const subtitleStyle =
       "FontName=Segoe UI,FontSize=20,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=36";
-    const subtitleFilter = burnSrtPath
-      ? `subtitles='${escapeFfmpegFilterPath(burnSrtPath)}':charenc=UTF-8:force_style='${subtitleStyle}'`
-      : null;
+    const subtitleFilter = burnAssPath
+      ? `ass='${escapeFfmpegFilterPath(burnAssPath)}'`
+      : burnSrtPath
+        ? `subtitles='${escapeFfmpegFilterPath(burnSrtPath)}':charenc=UTF-8:force_style='${subtitleStyle}'`
+        : null;
 
+    const filterParts:string[]=[];
+    const focus=spans.slice().sort((a,b)=>b.hookScore-a.hookScore)[0];
+    const at=focus ? Math.max(0,focus.tlStart+focus.duration/2-0.5) : 0;
+    const enabled="enable='between(t,"+at.toFixed(3)+","+(at+1.5).toFixed(3)+")'";
+    const badge=input.overlayId==="wow" ? "WOW!" : input.overlayId==="oops" ? "OOPS!" : null;
+    const layers=subtitleFilter ? [subtitleFilter] : [];
+    if (badge) layers.push("drawtext=text='"+badge+"':fontsize=h/13:fontcolor=white:box=1:boxcolor=0xe83e62@0.9:boxborderw=16:x=(w-tw)/2:y=h*0.16:"+enabled);
+    if (input.overlayFile) {
+      ffArgs.push("-protocol_whitelist","file","-i",input.overlayFile);
+      filterParts.push("["+(sfxCuts.length+1)+":v]scale=320:-2,setpts=PTS-STARTPTS+"+at.toFixed(3)+"/TB[sticker]");
+      layers.push("overlay=x=W-w-36:y=H*0.12:repeatlast=1:"+enabled);
+    }
+    if (layers.length) {
+      if (input.overlayFile) {
+        const last=layers.pop()!;
+        if(layers.length)filterParts.push("[0:v:0]"+layers.join(",")+"[base]");
+        filterParts.push((layers.length?"[base]":"[0:v:0]")+"[sticker]"+last+"[vout]");
+      } else filterParts.push("[0:v:0]"+layers.join(",")+"[vout]");
+    }
+    const videoEffect=filterParts.length>0;
     if (sfxCuts.length > 0) {
-      const filterParts: string[] = [];
-      const mixInputs: string[] = ["[0:a]"];
+      // Keep the dialogue on the video clock across independently encoded AAC batches.
+      filterParts.push("[0:a:0]aresample=48000:async=1000[dialogue]");
+      const mixInputs: string[] = ["[dialogue]"];
 
       for (let i = 0; i < sfxCuts.length; i += 1) {
         const cut = sfxCuts[i];
@@ -640,22 +974,21 @@ export async function finishEdit(input: FinishEditInput): Promise<void> {
       }
 
       filterParts.push(
-        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0[aout]`
+        `${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,apad,atrim=duration=${totalDuration.toFixed(4)}[aout]`
       );
 
-      if (subtitleFilter) {
-        filterParts.push(`[0:v:0]${subtitleFilter}[vout]`);
+      if (videoEffect) {
         ffArgs.push("-filter_complex", filterParts.join(";"));
         ffArgs.push("-map", "[vout]", "-map", "[aout]");
       } else {
         ffArgs.push("-filter_complex", filterParts.join(";"));
         ffArgs.push("-map", "0:v:0", "-map", "[aout]");
       }
-    } else if (subtitleFilter) {
-      ffArgs.push("-vf", subtitleFilter);
+    } else if (videoEffect) {
+      ffArgs.push("-filter_complex",filterParts.join(";"),"-map","[vout]","-map","0:a?");
     }
 
-    if (subtitleFilter) {
+    if (videoEffect) {
       ffArgs.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p");
     } else {
       ffArgs.push("-c:v", "copy");

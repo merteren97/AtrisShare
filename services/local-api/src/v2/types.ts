@@ -132,6 +132,7 @@ export const updateBlueprintSchema = z.object({
 }).strict();
 
 export const generateBlueprintSchema = z.object({
+  previewOnly: z.boolean().optional(),
   kind: blueprintKindSchema,
   goal: z.string().trim().min(1).max(1000)
 }).strict();
@@ -411,6 +412,7 @@ export interface V2Segment {
   projectId: string;
   mediaId: string;
   parentMediaId: string | null;
+  transition?: "j" | "l" | "ramp" | null;
   zoomAtSec?: number | null;
   assetPath?: string | null;
   label: string;
@@ -426,6 +428,7 @@ export const segmentInputSchema = z.object({
   id: z.string().min(1).max(100).optional(),
   mediaId: z.string().min(1).max(100),
   parentMediaId: z.string().trim().min(1).max(120).nullable().optional(),
+  transition: z.enum(["j","l","ramp"]).nullable().optional(),
   zoomAtSec: z.number().finite().nonnegative().nullable().optional(),
   assetPath: z.string().trim().min(1).max(1000).nullable().optional(),
   label: z.string().trim().min(1).max(200),
@@ -438,6 +441,7 @@ export const segmentInputSchema = z.object({
 }).strict().refine(s => s.endSec > s.startSec, { message: "endSec must be greater than startSec" });
 
 export interface V2Export {
+  hasTimeline?:boolean;
   id: string;
   projectId: string;
   label: string;
@@ -593,6 +597,9 @@ export const aiGenerateSchema = z.object({
   blueprintId: z.string().trim().min(1).max(120).nullable().optional(),
   sourceMediaId: z.string().trim().min(1).max(120).nullable().optional(),
   note: z.string().trim().max(1000).optional(),
+  temporaryBlueprint: createBlueprintSchema.optional(),
+  memoryChannelId:z.string().min(1).max(200).optional(),
+  alternative: z.boolean().optional(),
   visualReview: z.boolean().optional(),
   reviewFirst: z.boolean().optional(),
   approvedChannelId: z.string().trim().min(1).max(200).optional(),

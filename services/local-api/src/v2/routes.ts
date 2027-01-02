@@ -1,3 +1,4 @@
+import {overlayList,overlayPath,overlayImport,overlayDelete} from "./overlay-library.js";
 import { importSound, removeSound, resolveSound } from "./sound-library.js";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -52,6 +53,20 @@ export async function handleV2Route(
 
   const method = req.method ?? "GET";
 
+  if (path==="/api/v2/overlays" && method==="GET") {
+    ctx.sendJson(200,await overlayList(ctx.store)); return true;
+  }
+  if (path==="/api/v2/overlays" && method==="POST") {
+    ctx.sendJson(201,await overlayImport(ctx.store,ctx.workspace.getFfmpegBin(),await ctx.readJson(12*1024*1024))); return true;
+  }
+  const overlay=/^\/api\/v2\/overlays\/([a-f0-9-]{36})(\/stream)?$/.exec(path);
+  if (overlay && overlay[2] && method==="GET") {
+    const file=await overlayPath(ctx.store,overlay[1]!);
+    streamMediaRange(req,res,file,file.endsWith(".gif")?"image/gif":"image/webp"); return true;
+  }
+  if (overlay && !overlay[2] && method==="DELETE") {
+    await overlayDelete(ctx.store,overlay[1]!); ctx.sendJson(200,{ok:true}); return true;
+  }
   if (path === "/api/v2/sounds" && method === "GET") {
     ctx.sendJson(200, ctx.store.listSounds());
     return true;
@@ -221,7 +236,7 @@ export async function handleV2Route(
     const input = generateBlueprintSchema.parse(await ctx.readJson());
     const analytics = ctx.youtubeHub.getChannelAnalytics(channelId);
     const blueprint = await ctx.aiEngine.generateBlueprint(channelId, input, analytics);
-    ctx.sendJson(201, blueprint);
+    ctx.sendJson(input.previewOnly ? 200 : 201, blueprint);
     return true;
   }
   const channelBlueprintsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/blueprints$/.exec(path);
@@ -422,6 +437,42 @@ export async function handleV2Route(
   }
 
   // ---- Media Analysis & QC ----
+  const link=/^\/api\/v2\/projects\/([^/]+)\/retention-link\/([^/]+)$/.exec(path);
+  if (link && (method==="GET" || method==="POST")) {
+    const body=method==="POST" ? await ctx.readJson() as {exportId?:unknown}|null : null;
+    const id=body?.exportId;
+    if (method==="POST" && id!==null && (typeof id!=="string" || !id.trim())) throw new WorkspaceError(400,"invalid_export");
+    const result=ctx.store.retentionLink(decodeURIComponent(link[1]!),decodeURIComponent(link[2]!),typeof id==="string" || id===null ? id : undefined);
+    if (!result) throw new WorkspaceError(404,"matching_export_or_video_not_found");
+    ctx.sendJson(200,result);return true;
+  }
+
+  const votes=/^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/votes\/(shorts|long)$/.exec(path);
+  if(votes && (method==="GET" || method==="POST")) {
+    const projectId=decodeURIComponent(votes[1]!);
+    const mediaId=decodeURIComponent(votes[2]!);
+    const format=votes[3]==="shorts"?"shorts":"long";
+    const project=ctx.store.getProject(projectId);
+    if(!project?.channelId || !project.media.some(m=>m.id===mediaId))throw new WorkspaceError(404,"media_not_found");
+    if(method==="GET"){
+      ctx.sendJson(200,ctx.store.sceneMemory(project.channelId,format,mediaId));return true;
+    }
+    const data=await ctx.readJson() as {peakMs?:unknown;vote?:unknown;channelId?:unknown}|null;
+    const vote=data?.vote;
+    if(data?.channelId!==project.channelId || (vote!==0 && vote!==1 && vote!==-1))throw new WorkspaceError(400,"invalid_vote");
+    const analysis=await ctx.aiEngine.getMediaAnalysis(projectId,mediaId);
+    const scene=analysis?.moments.find(m=>Math.round(m.peakSec*1000)===data.peakMs);
+    if(!scene)throw new WorkspaceError(409,"scene_changed");
+    ctx.sendJson(200,ctx.store.voteForScene(project.channelId,format,mediaId,Math.round(scene.peakSec*1000),scene.kind,vote));return true;
+  }
+
+  const waveform = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/waveform$/.exec(path);
+  if (waveform && method==="GET") {
+    const analysis=await ctx.aiEngine.getMediaAnalysis(decodeURIComponent(waveform[1]!),decodeURIComponent(waveform[2]!));
+    ctx.sendJson(200,{peaks:analysis?.waveform.map(v=>Math.min(1,Math.max(0,v/100))) ?? []});
+    return true;
+  }
+
   const mediaAnalysisMatch = /^\/api\/v2\/projects\/([^/]+)\/media\/([^/]+)\/analysis$/.exec(path);
   if (mediaAnalysisMatch && method === "GET") {
     const projectId = decodeURIComponent(mediaAnalysisMatch[1]!);
@@ -520,9 +571,9 @@ export async function handleV2Route(
   }
 
   // ---- AI Generate / Jobs / Render / Publish ----
-  const decision = /^\/api\/v2\/projects\/([^/]+)\/ai\/([^/]+)\/(accept|dismiss)$/.exec(path);
+  const decision = /^\/api\/v2\/projects\/([^/]+)\/ai\/([^/]+)\/(accept|accept-alternative|dismiss)$/.exec(path);
   if (decision && method === "POST") {
-    const detail = ctx.store.decideEdit(decodeURIComponent(decision[1]!), decodeURIComponent(decision[2]!), decision[3] === "accept");
+    const detail = ctx.store.decideEdit(decodeURIComponent(decision[1]!), decodeURIComponent(decision[2]!), decision[3] !== "dismiss", decision[3] === "accept-alternative");
     if (!detail) throw new WorkspaceError(409, "edit_proposal_stale");
     ctx.sendJson(200, detail);
     return true;

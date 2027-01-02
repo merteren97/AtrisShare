@@ -174,6 +174,7 @@ export interface MediaItem {
 }
 
 export interface TimelineSegment {
+  transition?: "j" | "l" | "ramp" | null;
   zoomAtSec?:number|null;
   id: string;
   mediaId: string;
@@ -293,6 +294,7 @@ export interface YouTubePackage {
 }
 
 export interface ExportItem {
+  hasTimeline?:boolean;
   id: string;
   projectId: string;
   label: string;

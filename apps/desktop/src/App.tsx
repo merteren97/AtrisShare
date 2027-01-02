@@ -1075,6 +1075,9 @@ export function App() {
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    temporaryBlueprint?: import("./lib/types.ts").V2Blueprint;
+    memoryChannelId?:string;
+    alternative?: boolean;
     visualReview?: boolean;
     reviewFirst?: boolean;
     approvedChannelId?: string;

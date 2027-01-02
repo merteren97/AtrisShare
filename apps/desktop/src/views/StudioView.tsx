@@ -1,3 +1,8 @@
+import { BlueprintWorkshop } from "../components/BlueprintWorkshop.tsx";
+import { ThumbsUp, ThumbsDown } from "lucide-react";
+import { apiRequest } from "../lib/api.ts";
+import { Shortlist } from "../components/Shortlist.tsx";
+import { ProTimeline } from "../components/ProTimeline.tsx";
 import { RetentionPanel } from "../components/RetentionPanel.tsx";
 import { CutPreview } from "../components/CutPreview.tsx";
 import { EditControls, EditReview, type Advice } from "../components/EditControls.tsx";
@@ -168,6 +173,9 @@ interface StudioViewProps {
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    temporaryBlueprint?: import("../lib/types.ts").V2Blueprint;
+    memoryChannelId?:string;
+    alternative?: boolean;
     visualReview?: boolean;
     reviewFirst?: boolean;
     approvedChannelId?: string;
@@ -224,6 +232,8 @@ export function StudioView({
   const [aiTargetClips, setAiTargetClips] = useState<number>(project.targetClips ?? 3);
   const [aiPace, setAiPace] = useState<PaceMode>(project.pace ?? "fast");
   const [aiNote, setAiNote] = useState<string>("");
+  const [pro,setPro]=useState(false);
+  const [alternative,setAlternative]=useState(false);
   const [autoRender, setAutoRender] = useState(false);
   const [advice, setAdvice] = useState<Advice | null>(null);
   const [visualReview,setVisualReview]=useState(false);
@@ -495,25 +505,73 @@ export function StudioView({
 
   const forShorts = isProducedSelected || aiFormat === "shorts";
   const targetBlueprint = isProducedSelected ? shortsBlueprintId : selectedBlueprintId;
+  const selectedPlan=blueprints.find(b=>b.id===targetBlueprint);
+  const temporaryBlueprint=selectedPlan?.id.startsWith("session:") ? selectedPlan : null;
+  const reviewRequired=/^\[Approval\] Review\s*$/im.test(selectedPlan?.rulesText ?? "");
+  const automatic=autoRender && !reviewRequired && !alternative;
+  const usePlan=(bp:V2Blueprint,once:boolean)=>{
+    if(!isProducedSelected) setAiFormat(bp.kind==="short"?"shorts":"long");
+    const id=once?"session:"+crypto.randomUUID():bp.id;
+    setBlueprints(prev=>[...prev.filter(p=>p.id!==id && !(once && p.kind===bp.kind && p.id.startsWith("session:"))),
+      {...bp,id,name:once?(language==="tr"?"Bu video · ":"This video · ")+bp.name:bp.name}]);
+    (bp.kind==="short"?setShortsBlueprintId:setVideoBlueprintId)(id);
+  };
   const scope = JSON.stringify([project.id, project.channelId, activeMedia?.id, forShorts, targetBlueprint]);
-  useEffect(() => {setAdvice(null); setVisualReview(false);}, [scope,settings?.aiProvider]);
+  useEffect(() => {setAdvice(null); setVisualReview(false); setAlternative(false); setAutoRender(false);}, [scope,settings?.aiProvider]);
+  type Memory = { votes:Record<string,number>;scores:Record<string,number>;count:number };
+  const votePath=project.channelId && activeMedia ? "/api/v2/projects/"+encodeURIComponent(project.id)+"/media/"+encodeURIComponent(activeMedia.id)+"/votes/"+(forShorts?"shorts":"long") : "";
+  const [memory,setMemory]=useState<Memory|null>(null);
+  const [useMemory,setUseMemory]=useState(false);
+  const [voting,setVoting]=useState(false);
+  const [voteError,setVoteError]=useState(false);
+  const memoryKey=useRef(scope);
+  useEffect(()=>{
+    memoryKey.current=scope;
+    setMemory(null);setUseMemory(false);setVoteError(false);
+    let valid=true;
+    if(votePath)void apiRequest<Memory>(votePath).then(data=>{if(valid && data?.votes)setMemory(data)}).catch(()=>{});
+    return ()=>{valid=false};
+  },[scope,votePath]);
+  const rateScene=async(peakMs:number,value:number)=>{
+    setVoting(true);setVoteError(false);
+    try{
+      const vote=memory?.votes[peakMs]===value?0:value;
+      const data=await apiRequest<Memory>(votePath,{method:"POST",body:JSON.stringify({peakMs,vote,channelId:project.channelId})});
+      if(memoryKey.current===scope){setMemory(data);setUseMemory(false)}
+    }catch{if(memoryKey.current===scope)setVoteError(true)}finally{setVoting(false)}
+  };
   const approvedAdvice = advice?.key === scope ? advice : null;
-  const controls = <EditControls key={scope} language={language} channelId={project.channelId ?? null}
-    shorts={forShorts} blueprint={!!targetBlueprint} scope={scope} auto={autoRender}
+  const controls = <>
+    {memory && memory.count>0 && <label className="flex cursor-pointer items-start gap-2 rounded-lg bg-[var(--bg-elevated)] p-2 text-[11px]">
+      <input type="checkbox" checked={useMemory} onChange={e=>setUseMemory(e.target.checked)}/>
+      <span>{language==="tr"?"Bu kurguda sahne tercihlerimi kullan":"Use my scene ratings for this edit"} · {memory.count}
+      <small className="block text-[var(--text-secondary)]">{Object.entries(memory.scores).filter(([,v])=>v!==0).map(([k,v])=>dict.studio.step2.momentKinds[k as keyof typeof dict.studio.step2.momentKinds]+" "+(v>0?"+":"")+v).join(" · ")}</small></span>
+    </label>}
+    {project.channelId && <BlueprintWorkshop key={scope+"-workshop"} language={language} channelId={project.channelId}
+      kind={forShorts?"short":"video"} project={project} onUse={bp=>usePlan(bp,true)} onSaved={bp=>usePlan(bp,false)}/>}
+    <label className="flex cursor-pointer gap-2 text-[11px] text-[var(--text-secondary)]">
+      <input type="checkbox" checked={alternative} onChange={e=>{setAlternative(e.target.checked);setAutoRender(false)}}/>
+      {language==="tr"?"Daha kısa bir alternatif de hazırla":"Also prepare a tighter cut"}
+    </label>
+    <EditControls key={scope} language={language} channelId={project.channelId ?? null}
+    shorts={forShorts} blueprint={!!targetBlueprint} scope={scope} auto={automatic} locked={reviewRequired || alternative}
     provider={settings?.aiProvider ?? "local"} visual={visualReview} setVisual={setVisualReview}
-    setAuto={setAutoRender} advice={approvedAdvice} onAdvice={setAdvice} />;
+    setAuto={setAutoRender} advice={approvedAdvice} onAdvice={setAdvice} /></>;
   const generate = (mediaId: string | null) => {
     setVisualReview(false);
+    setUseMemory(false);
     void onGenerateAi({
+      ...(useMemory && project.channelId ? {memoryChannelId:project.channelId}:{}),
       visualReview,
       format: forShorts ? "shorts" : "long",
       targetClips: aiTargetClips,
       pace: approvedAdvice?.pace ?? aiPace,
-      blueprintId: targetBlueprint || null,
+      blueprintId: temporaryBlueprint ? null : targetBlueprint || null,
+      ...(temporaryBlueprint ? {temporaryBlueprint} : {}), alternative,
       sourceMediaId: mediaId,
       note: aiNote.trim() || null,
-      autoRender,
-      reviewFirst: !autoRender,
+      autoRender:automatic,
+      reviewFirst: !automatic,
       ...(approvedAdvice && !approvedAdvice.historyOnly && project.channelId ? { approvedChannelId: project.channelId } : {}),
       ...(approvedAdvice?.seconds ? {shortTargetSec: approvedAdvice.seconds} : {})
     });
@@ -1631,7 +1689,7 @@ export function StudioView({
                       onPlay={() => setIsPlaying(true)}
                       onPause={() => setIsPlaying(false)}
                       onClick={() => void handleTogglePlay()}
-                      className="h-full w-full cursor-pointer object-contain"
+                      className={frameRatio==="9:16"?"h-full w-full cursor-pointer object-cover":"h-full w-full cursor-pointer object-contain"}
                     />
                   </div>
                 ) : (
@@ -1737,7 +1795,7 @@ export function StudioView({
             {/* RIGHT RAIL: CONTEXT-AWARE FLOATING ISLANDS */}
             <aside className="wb-tools flex flex-col gap-3 overflow-y-auto pr-0.5">
               <EditReview onPreview={cuts => { videoRef.current?.pause(); setPreview(cuts); }} jobs={jobs} project={project} language={language} dirty={segmentsDirty || pkgDirty} onApply={onProjectUpdated} />
-              {project.channelId && segmentsDraft.some(s=>s.included) && <RetentionPanel key={project.channelId} channelId={project.channelId} language={language} segments={segmentsDraft.filter(s=>s.included)}
+              {project.channelId && segmentsDraft.some(s=>s.included) && <RetentionPanel project={project} key={project.channelId} channelId={project.channelId} language={language} segments={segmentsDraft.filter(s=>s.included)}
                 onSeek={seconds=>{videoRef.current?.pause();setPreviewStart(seconds);setPreview(segmentsDraft);}}/>}
               {/* ── RAW RECORDING: Ham Kayıttan Üret FIRST, NO Revision card ── */}
               {isRawSelected && (
@@ -1898,6 +1956,12 @@ export function StudioView({
                     </div>
                   )}
 
+                  {activeAnalysis && activeMedia && forShorts && <Shortlist key={activeMedia.id} analysis={activeAnalysis} mediaId={activeMedia.id} language={language}
+                    onPreview={cuts=>{videoRef.current?.pause();setPreview(cuts);}}
+                    onApply={cuts=>{
+                      if(segmentsDraft.length && !window.confirm(language==="tr"?"Mevcut taslak seçili Shorts kesitleriyle değiştirilsin mi?":"Replace draft cuts with the selected Shorts clips?"))return;
+                      setSegmentsDraft(cuts);setFrameRatio("9:16");setSegmentsDirty(true);setPro(true);setSelectedSegmentId(cuts[0]?.id ?? null);
+                    }}/>}
                   {activeAnalysis && activeAnalysis.moments.length > 0 && (
                     <details className="group text-[11px] text-[var(--text-secondary)]">
                       <summary className="flex cursor-pointer list-none items-center gap-1.5">
@@ -1918,15 +1982,25 @@ export function StudioView({
                           );
                         })}
                       </div>
+                      {voteError && <p role="alert">{language==="tr"?"Tercih kaydedilemedi. Analizi yenile.":"Could not save this vote. Refresh the analysis."}</p>}
                       <div key={momentFilter} className="max-h-40 overflow-y-auto">
                         {activeAnalysis.moments.filter(m => momentFilter === "all" || m.kind === momentFilter).map(m => (
-                          <button type="button" key={m.id} onClick={() => handleSeekAndPlay(m.startSec)}
+                          <div key={m.id} className="flex items-center gap-1">
+                          <button type="button" onClick={() => handleSeekAndPlay(m.startSec)}
                             className="flex w-full items-center gap-2 border-t border-[var(--border-subtle)] py-2 text-left hover:text-[var(--accent)]">
                             <Play className="size-3 shrink-0" />
                             <span className="tabular-nums">{formatDuration(m.startSec)}</span>
                             {m.turns?.length ? <span className="block max-h-28 overflow-auto">{m.turns.map((turn,i)=><span key={i} className="block break-words py-0.5 text-[var(--text-primary)]"><strong className={turn.role==="mic"?"text-[var(--accent)]":"text-[var(--text-secondary)]"}>{turn.speakerLabel}{turn.uncertain ? " (?)" : ""}</strong> {turn.text}</span>)}</span> : <span className="line-clamp-2">{m.transcript || dict.studio.step2.momentKinds[m.kind]}</span>}
                             <span className="ml-auto tabular-nums">{m.score}</span>
                           </button>
+                          {memory && <div className="flex shrink-0 flex-col">{[1,-1].map(value=>{
+                            const peakMs=Math.round(m.peakSec*1000);
+                            const Icon=value===1?ThumbsUp:ThumbsDown;
+                            const title=language==="tr"?(value>0?"Buna benzer daha çok sahne":"Buna benzer daha az sahne"):(value>0?"More like this":"Less like this");
+                            return <button key={value} type="button" title={title} aria-label={title} aria-pressed={memory.votes[peakMs]===value}
+                              disabled={voting} className="rounded-md p-1.5 hover:bg-[var(--bg-elevated)] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]"
+                              onClick={()=>void rateScene(peakMs,value)}><Icon className="size-3.5"/></button>
+                          })}</div>}</div>
                         ))}
                       </div>
                     </details>
@@ -2765,7 +2839,7 @@ export function StudioView({
             {/* BOTTOM FLOATING TIMELINE ISLAND (VIDEO 1 Filmstrip + AUDIO 1 Waveform + Crimson Playhead) */}
             <section
               className={`wb-tracks studio-island flex flex-col overflow-hidden ${
-                layoutMode === "timeline" ? "" : "max-h-[192px]"
+                layoutMode === "timeline" || pro ? "" : "max-h-[192px]"
               }`}
             >
               {/* Ruler & Header */}
@@ -2774,6 +2848,11 @@ export function StudioView({
                   <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
                     {dict.studio.step2.tracksTitle}
                   </span>
+                  <button type="button" aria-pressed={pro} onClick={()=>setPro(v=>!v)}
+                    className="flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-1 text-[11px] aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]">
+                    <SlidersHorizontal className="size-3"/> {pro ? (language==="tr"?"Basit":"Simple") : "Pro"}
+                  </button>
+                  {pro && segmentsDirty && <button type="button" className="text-[11px] text-[var(--accent)]" onClick={()=>void handleSaveSegments()}>{language==="tr"?"Kaydet":"Save"}</button>}
                   <span className="rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
                     {timelineSegments.length}
                   </span>
@@ -2794,7 +2873,7 @@ export function StudioView({
                     </span>
                   )}
                 </div>
-                <div className="hidden flex-1 items-center justify-between px-6 font-mono text-[10px] tabular-nums text-[var(--text-muted)] md:flex">
+                <div className={pro?"hidden":"hidden flex-1 items-center justify-between px-6 font-mono text-[10px] tabular-nums text-[var(--text-muted)] md:flex"}>
                   <span>00:00</span>
                   <span>{formatTimecode(duration * 0.25)}</span>
                   <span>{formatTimecode(duration * 0.5)}</span>
@@ -2812,6 +2891,14 @@ export function StudioView({
                 </button>
               </div>
 
+              {pro ? <ProTimeline key={project.id} project={project} language={language} segments={segmentsDraft} selectedId={selectedSegmentId}
+                onSelect={id=>{const item=segmentsDraft.find(s=>s.id===id);if(item)handleSelectSegment(item);else setSelectedSegmentId(id);}}
+                onChange={cuts=>{
+                  setSegmentsDraft(cuts);
+                  setSegmentsDirty(JSON.stringify(cuts)!==JSON.stringify([...project.segments].sort((a,b)=>a.orderIndex-b.orderIndex)));
+                  setSelectedSegmentId(id=>cuts.some(item=>item.id===id)?id:cuts[0]?.id ?? null);
+                }}
+                onSeek={seconds=>{videoRef.current?.pause();setPreviewStart(seconds);setPreview(segmentsDraft);}}/> : <>
               {/* Track Lanes */}
               <div className="relative flex flex-1 min-h-0 flex-col gap-2 overflow-hidden px-3.5 py-2.5">
                 {/* Lane 1: VIDEO 1 Filmstrip Track */}
@@ -2992,6 +3079,7 @@ export function StudioView({
                   </div>
                 </div>
               </div>
+              </>}
             </section>
           </motion.div>
         )}

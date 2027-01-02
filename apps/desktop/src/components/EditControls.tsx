@@ -16,10 +16,10 @@ const median = (values: number[]) => {
   return ((sorted[Math.floor((sorted.length-1)/2)] ?? 0) + (sorted[Math.floor(sorted.length/2)] ?? 0)) / 2;
 };
 
-export function EditControls({ language, channelId, shorts, blueprint, auto, setAuto, provider, visual, setVisual, advice, onAdvice, scope }: {
+export function EditControls({ language, channelId, shorts, blueprint, auto, setAuto, locked, provider, visual, setVisual, advice, onAdvice, scope }: {
   language: Language; channelId?: string | null; shorts: boolean; blueprint: boolean;
   provider:string; visual:boolean; setVisual:(value:boolean)=>void;
-  auto: boolean; setAuto: (auto:boolean) => void; advice: Advice | null;
+  locked:boolean; auto: boolean; setAuto: (auto:boolean) => void; advice: Advice | null;
   onAdvice: (value: Advice | null) => void; scope: string;
 }) {
   const tr = language === "tr";
@@ -58,7 +58,7 @@ export function EditControls({ language, channelId, shorts, blueprint, auto, set
   return <div className="space-y-2 text-[11px] text-[var(--text-secondary)]">
     <div className="flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1">
       {[false,true].map(value => <button key={String(value)} type="button" aria-pressed={auto === value}
-        onClick={() => setAuto(value)} className="flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 font-semibold aria-pressed:bg-[var(--bg-surface)] aria-pressed:text-[var(--accent)]">
+        disabled={locked && value} onClick={() => setAuto(value)} className="disabled:opacity-40 flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 font-semibold aria-pressed:bg-[var(--bg-surface)] aria-pressed:text-[var(--accent)]">
         {value ? <Zap className="size-3.5"/> : <ClipboardCheck className="size-3.5"/>}
         {value ? (tr ? "Otomatik" : "Automatic") : (tr ? "Önce onay" : "Review first")}
       </button>)}
@@ -111,11 +111,12 @@ export function EditControls({ language, channelId, shorts, blueprint, auto, set
   </div>;
 }
 
-type Plan = {engine:string;visualScenes?:{peakSec:number;description:string}[]; proposal:{segments:TimelineSegment[];youtubePackage:{title:string};baseUpdatedAt:string}};
+type Plan = {engine:string;visualScenes?:{peakSec:number;description:string}[]; proposal:{alternative?:TimelineSegment[];segments:TimelineSegment[];youtubePackage:{title:string};baseUpdatedAt:string}};
 export function EditReview({jobs,project,language,dirty,onApply,onPreview}:{
   onPreview:(segments:TimelineSegment[])=>void; jobs:JobItem[];project:ProjectDetail;language:Language;dirty:boolean;onApply:(updated:ProjectDetail)=>void;
 }) {
   const [busy,setBusy] = useState(false);
+  const [choice,setChoice]=useState("");
   const [closed,setClosed] = useState("");
   const [failed,setFailed] = useState(false);
   const tr = language === "tr";
@@ -124,12 +125,14 @@ export function EditReview({jobs,project,language,dirty,onApply,onPreview}:{
   let result:Plan;
   try { result=JSON.parse(job.resultJson); } catch { return null; }
   if (!result?.proposal) return null;
-  const {segments,youtubePackage,baseUpdatedAt} = result.proposal;
+  const {youtubePackage,baseUpdatedAt} = result.proposal;
+  const alternate = choice===job.id && !!result.proposal.alternative;
+  const segments=alternate ? result.proposal.alternative! : result.proposal.segments;
   const stale = project.updatedAt!==baseUpdatedAt;
   async function decide(id:string,accept:boolean) {
     setBusy(true); setFailed(false);
     try {
-      const detail = await decideEdit(project.id,id,accept);
+      const detail = await decideEdit(project.id,id,accept,alternate);
       setClosed(id);
       if (accept) onApply(detail);
     } catch { setFailed(true); } finally { setBusy(false); }
@@ -138,6 +141,10 @@ export function EditReview({jobs,project,language,dirty,onApply,onPreview}:{
     <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]"><ClipboardCheck className="size-4 text-[var(--accent)]"/>
       {tr ? "Kurgu önerisi" : "Proposed edit"} <span className="ml-auto">{segments.length} {tr ? "kesit" : "cuts"} · {formatDuration(segments.reduce((n,s)=>n+s.endSec-s.startSec,0))}</span>
     </div>
+    {result.proposal.alternative && <div className="flex gap-1">{[false,true].map(second=>
+      <button key={String(second)} type="button" disabled={busy} aria-pressed={second===alternate} onClick={()=>setChoice(second?job.id:"")}
+        className="flex-1 rounded-lg p-2 aria-pressed:bg-[var(--accent-soft)] aria-pressed:text-[var(--accent)]">
+        {second?(tr?"B · Kısa":"B · Tighter"):(tr?"A · Ana":"A · Main")}</button>)}</div>}
     <p className="break-words">{youtubePackage.title}</p>
     {result.visualScenes && <details><summary className="cursor-pointer">{result.visualScenes.length ? (tr?"Görsel analiz":"Visual review")+" · "+result.visualScenes.length : tr?"Görsel analiz alınamadı · yerel sinyaller kullanıldı":"Visual review unavailable · using local signals"}</summary>
       {result.visualScenes.map(s=><p key={s.peakSec}>{formatDuration(s.peakSec)} · {s.description}</p>)}</details>}

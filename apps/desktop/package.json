@@ -1,6 +1,6 @@
 {
   "name": "@atris-share/desktop",
-  "version": "1.0.11",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",

@@ -1,3 +1,4 @@
+import { OverlayPicker } from "./OverlayPicker.tsx";
 import { useCallback, useEffect, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
@@ -9,6 +10,7 @@ import {
   ArrowUp,
   CheckCircle2,
   Clock,
+  Copy,
   Edit3,
   Film,
   FolderOpen,
@@ -17,6 +19,7 @@ import {
   Paperclip,
   Plus,
   Repeat2,
+  ShieldCheck,
   Sparkles,
   Trash2,
   Wand2,
@@ -37,9 +40,11 @@ import {
   defaultEditPreferencesForKind,
   EMPTY_EDIT_PREFERENCES,
   formatGlossaryInput,
+  parseApprovalPolicy,
   parseEditPreferences,
   parseGlossaryInput,
   stripEditPreferences,
+  type EditApproval,
   type EditCaptions,
   type EditPreferences,
   type EditSfx,
@@ -142,6 +147,8 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
           important: "Önemli",
           all: "Tümü"
         } as Record<EditCaptions, string>,
+        animatedCaptions: "Animasyonlu (karaoke)",
+        animatedCaptionsHint: "Kelime vurgulu ASS altyazı (açık altyazı gerekir).",
         sfxLabel: "Ses efektleri",
         sfx: {
           off: "Kapalı",
@@ -152,7 +159,19 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
         autoReplay: "Otomatik Tekrar",
         glossaryLabel: "Sözlük",
         glossaryPlaceholder: "AtrisShare, Whisper, özel terim (virgülle ayırın)",
-        glossaryHint: "İsteğe bağlı: özel isimler veya teknik terimler."
+        glossaryHint: "İsteğe bağlı: özel isimler veya teknik terimler.",
+        approvalLabel: "Onay Politikası",
+        approvalHint: "Kurgu çıktısının devam etmeden önce inceleme isteyip istemeyeceğini belirler.",
+        approval: {
+          review: "İnceleme (Review)",
+          auto: "Otomatik (Auto)"
+        } as Record<EditApproval, string>,
+        approvalBadge: {
+          review: "İnceleme",
+          auto: "Otomatik"
+        } as Record<EditApproval, string>,
+        cloneVersion: "Yeni sürüm olarak klonla",
+        clonedToast: "Yeni sürüm taslağı hazır — kaydetmeden kalıcı olmaz."
       }
     : {
         title: "Edit preferences",
@@ -171,6 +190,8 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
           important: "Important",
           all: "All"
         } as Record<EditCaptions, string>,
+        animatedCaptions: "Animated (karaoke)",
+        animatedCaptionsHint: "Word-emphasis ASS subtitles (requires captions enabled).",
         sfxLabel: "Sound effects",
         sfx: {
           off: "Off",
@@ -181,7 +202,19 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
         autoReplay: "Auto Replay",
         glossaryLabel: "Glossary",
         glossaryPlaceholder: "AtrisShare, Whisper, custom term (comma-separated)",
-        glossaryHint: "Optional: proper nouns or domain terms."
+        glossaryHint: "Optional: proper nouns or domain terms.",
+        approvalLabel: "Review policy",
+        approvalHint: "Choose whether generated edits require manual review or proceed automatically.",
+        approval: {
+          review: "Review",
+          auto: "Auto"
+        } as Record<EditApproval, string>,
+        approvalBadge: {
+          review: "Review",
+          auto: "Auto"
+        } as Record<EditApproval, string>,
+        cloneVersion: "Clone as new version",
+        clonedToast: "New version draft ready — not saved until you click Save."
       };
 
   const loadBlueprints = useCallback(async () => {
@@ -227,6 +260,47 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
     setCaptionsTouched(false);
     setIsDefault(false);
     setEditorOpen(true);
+  };
+
+  const bumpVersionName = (rawName: string): string => {
+    const trimmed = rawName.trim() || "Blueprint";
+    const match = /\s+v(\d+)$/i.exec(trimmed);
+    if (match) {
+      return trimmed.replace(/\s+v(\d+)$/i, ` v${Number(match[1]) + 1}`);
+    }
+    return `${trimmed} v2`;
+  };
+
+  const openCloneEditor = (bp: V2Blueprint) => {
+    setEditingId(null);
+    setName(bumpVersionName(bp.name));
+    setKind(bp.kind);
+    setTargetDurationSec(bp.targetDurationSec);
+    setSplitMode(bp.splitMode);
+    setStructure(
+      bp.structure.map((b, i) => ({
+        ...b,
+        id: `blk-${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        label: b.label || b.title || "",
+        notes: b.notes || b.instructions || ""
+      }))
+    );
+    setAudioSfxNotes(bp.audioSfxNotes);
+    const parsedPrefs = parseEditPreferences(bp.rulesText);
+    setEditPrefs(parsedPrefs);
+    setGlossaryDraft(formatGlossaryInput(parsedPrefs.glossary));
+    setRulesText(stripEditPreferences(bp.rulesText));
+    setCaptionsTouched(true);
+    setIsDefault(false);
+    setEditorOpen(true);
+    onNotify("info", prefCopy.clonedToast);
+  };
+
+  const handleCloneCurrentInEditor = () => {
+    setEditingId(null);
+    setName((prev) => bumpVersionName(prev));
+    setIsDefault(false);
+    onNotify("info", prefCopy.clonedToast);
   };
 
   const openEditEditor = (bp: V2Blueprint) => {
@@ -566,6 +640,22 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                           {dict.blueprints.defaultBadge}
                         </span>
                       )}
+                      {(() => {
+                        const policy = parseApprovalPolicy(bp.rulesText);
+                        if (!policy) return null;
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                              policy === "auto"
+                                ? "border-sky-500/35 bg-sky-500/12 text-sky-600 dark:text-sky-400"
+                                : "border-amber-500/35 bg-amber-500/12 text-amber-600 dark:text-amber-400"
+                            }`}
+                          >
+                            <ShieldCheck className="h-2.5 w-2.5" />
+                            {prefCopy.approvalBadge[policy]}
+                          </span>
+                        );
+                      })()}
                     </div>
                     <h3 className="mt-2 truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
                       {bp.name}
@@ -573,6 +663,15 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openCloneEditor(bp)}
+                      className="flex h-7.5 w-7.5 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+                      title={prefCopy.cloneVersion}
+                      aria-label={prefCopy.cloneVersion}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => openEditEditor(bp)}
@@ -914,6 +1013,35 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                   <div className="space-y-2.5">
                     <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
                       <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        <ShieldCheck className="size-3.5 text-[var(--accent)]"/> {prefCopy.approvalLabel}
+                      </span>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap gap-1">
+                          {([null, "review", "auto"] as const).map((opt) => {
+                            const active = (editPrefs.approval ?? null) === opt;
+                            return (
+                              <button
+                                key={opt ?? "unset"}
+                                type="button"
+                                aria-pressed={active}
+                                onClick={() => setEditPrefs((prev) => ({ ...prev, approval: opt }))}
+                                className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                  active
+                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                    : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                {opt ? prefCopy.approval[opt] : prefCopy.unset}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="text-[10.5px] text-[var(--text-muted)]">{prefCopy.approvalHint}</p>
+                      </div>
+                    </div>
+
+                    <div className="grid items-center gap-1.5 sm:grid-cols-[115px_minmax(0,1fr)]">
+                      <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
                         <Film className="size-3.5 text-[var(--accent)]"/> {prefCopy.styleLabel}
                       </span>
                       <div className="flex flex-wrap gap-1">
@@ -955,7 +1083,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                               aria-pressed={active}
                               onClick={() => {
                                 setCaptionsTouched(true);
-                                setEditPrefs((prev) => ({ ...prev, captions: opt }));
+                                setEditPrefs((prev) => ({ ...prev, captions: opt, animatedCaptions:opt==="off"||opt===null ? false : !!prev.animatedCaptions }));
                               }}
                               className={`rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                                 active
@@ -967,6 +1095,27 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                             </button>
                           );
                         })}
+                        <button
+                          type="button"
+                          aria-pressed={Boolean(editPrefs.animatedCaptions)}
+                          title={prefCopy.animatedCaptionsHint}
+                          onClick={() => {
+                            setCaptionsTouched(true);
+                            setEditPrefs((prev) => ({
+                              ...prev,
+                              captions: !prev.animatedCaptions && (!prev.captions || prev.captions==="off") ? "all" : prev.captions,
+                            animatedCaptions: !prev.animatedCaptions
+                            }));
+                          }}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                            editPrefs.animatedCaptions
+                              ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                              : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          {prefCopy.animatedCaptions}
+                        </button>
                       </div>
                     </div>
 
@@ -1034,6 +1183,7 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
                       </div>
                     </div>
 
+                    <OverlayPicker language={isTr?"tr":"en"} value={editPrefs.overlayId ?? null} onChange={overlayId=>setEditPrefs(prev=>({...prev,overlayId}))}/>
                     <SfxLibrary
                       isTr={isTr}
                       selectedId={editPrefs.customSoundId}
@@ -1096,23 +1246,37 @@ export function BlueprintsView({ dict, channel, onNotify }: BlueprintsViewProps)
               </div>
 
               {/* Modal Footer */}
-              <div className="sticky bottom-0 z-10 flex shrink-0 items-center justify-end gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
-                <button
-                  type="button"
-                  onClick={() => setEditorOpen(false)}
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                >
-                  {dict.blueprints.editor.cancel}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => void handleSave()}
-                  className="btn-crimson flex items-center gap-1.5 rounded-xl px-4 py-2 text-[12px] font-semibold"
-                >
-                  {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {saving ? dict.blueprints.editor.saving : dict.blueprints.editor.save}
-                </button>
+              <div className="sticky bottom-0 z-10 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3">
+                <div>
+                  {editingId && (
+                    <button
+                      type="button"
+                      onClick={handleCloneCurrentInEditor}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)]/50 hover:text-[var(--accent)]"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      {prefCopy.cloneVersion}
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditorOpen(false)}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {dict.blueprints.editor.cancel}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => void handleSave()}
+                    className="btn-crimson flex items-center gap-1.5 rounded-xl px-4 py-2 text-[12px] font-semibold"
+                  >
+                    {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {saving ? dict.blueprints.editor.saving : dict.blueprints.editor.save}
+                  </button>
+                </div>
               </div>
             </motion.div>
           </motion.div>

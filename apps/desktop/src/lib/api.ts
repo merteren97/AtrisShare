@@ -123,6 +123,10 @@ export function deleteSound(id:string) {
   return apiRequest<void>("/api/v2/sounds/" + encodeURIComponent(id), {method:"DELETE"});
 }
 
+export function overlayUrl(id:string) {
+  return soundUrl(id).replace("/api/v2/sounds/","/api/v2/overlays/");
+}
+
 export function soundUrl(id:string) {
   if (!runtimeConfig) return "";
   return runtimeConfig.origin + "/api/v2/sounds/" + encodeURIComponent(id) + "/stream?token=" + encodeURIComponent(runtimeConfig.token);
@@ -746,6 +750,7 @@ export async function updateProject(
       included: s.included,
       orderIndex: s.orderIndex,
       ...(s.parentMediaId !== undefined ? { parentMediaId: s.parentMediaId } : {}),
+      transition:s.transition ?? null,
       zoomAtSec:s.zoomAtSec ?? null,
       ...(s.assetPath !== undefined ? { assetPath: s.assetPath } : {})
     }));
@@ -829,6 +834,9 @@ export async function generateAiEdit(
     sourceMediaId?: string | null;
     note?: string | null;
     autoRender?: boolean;
+    temporaryBlueprint?: import("./types.ts").V2Blueprint;
+    memoryChannelId?:string;
+    alternative?: boolean;
     visualReview?: boolean;
     reviewFirst?: boolean;
     approvedChannelId?: string;
@@ -847,6 +855,10 @@ export async function generateAiEdit(
         ...(payload.blueprintId ? { blueprintId: payload.blueprintId } : {}),
         ...(payload.sourceMediaId ? { sourceMediaId: payload.sourceMediaId } : {}),
         ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
+        alternative: payload.alternative,
+        memoryChannelId:payload.memoryChannelId,
+        temporaryBlueprint: payload.temporaryBlueprint && (({name,kind,targetDurationSec,splitMode,structure,rulesText,audioSfxNotes})=>
+          ({name,kind,targetDurationSec,splitMode,structure,rulesText,audioSfxNotes}))(payload.temporaryBlueprint),
         visualReview: payload.visualReview,
         reviewFirst: payload.reviewFirst,
         approvedChannelId: payload.approvedChannelId,
@@ -859,9 +871,9 @@ export async function generateAiEdit(
   return { job: normalizeJob(job) };
 }
 
-export async function decideEdit(projectId: string, jobId: string, accept: boolean) {
+export async function decideEdit(projectId: string, jobId: string, accept: boolean, alternative=false) {
   return normalizeProject(await apiRequest<ProjectDetail>(
-    "/api/v2/projects/" + encodeURIComponent(projectId) + "/ai/" + encodeURIComponent(jobId) + (accept ? "/accept" : "/dismiss"),
+    "/api/v2/projects/" + encodeURIComponent(projectId) + "/ai/" + encodeURIComponent(jobId) + (accept ? alternative ? "/accept-alternative" : "/accept" : "/dismiss"),
     { method: "POST", body: "{}" }
   ));
 }

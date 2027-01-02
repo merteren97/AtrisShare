@@ -1,5 +1,7 @@
+import {transitionFilters} from "./cut-transitions.js";
+import {overlayPath} from "./overlay-library.js";
 import { resolveSound } from "./sound-library.js";
-import { inspectScenes, applyVisualEffects, zoomFilter } from "./visual-edit.js";
+import { inspectScenes, applyVisualEffects, focusFilter, trackFocus } from "./visual-edit.js";
 import { finishEdit, parseFinishing, type FinishingOptions } from "./edit-finishing.js";
 import { resolveWhisperModelPath } from "./media-analyzer.js";
 import { spawn } from "node:child_process";
@@ -800,7 +802,9 @@ function buildObs4TrackMixFilter(
     `[${inputIndex}:a:${gameIdx}]highpass=f=45,volume=1.3[${gLbl}]`,
     `[${inputIndex}:a:${discordIdx}]${YOUTUBE_VOICE_CLEANUP},acompressor=threshold=-26dB:ratio=2.3:attack=8:release=150:makeup=5dB,volume=1.1[${dLbl}]`,
     `[${inputIndex}:a:3]${YOUTUBE_VOICE_CLEANUP},acompressor=threshold=-24dB:ratio=2.3:attack=8:release=150:makeup=5dB,volume=1.2[${mLbl}]`,
-    `[${gLbl}][${dLbl}][${mLbl}]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=13:dual_mono=true,${YOUTUBE_SAFETY_LIMITER}[${outLabel}]`
+    `[${dLbl}][${mLbl}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,asplit=2[voices${inputIndex}][key${inputIndex}]`,
+    `[${gLbl}][key${inputIndex}]sidechaincompress=threshold=0.045:ratio=3:attack=25:release=350:level_sc=1:mix=0.65[duck${inputIndex}]`,
+    `[duck${inputIndex}][voices${inputIndex}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-15:TP=-1.5:LRA=13:dual_mono=true,${YOUTUBE_SAFETY_LIMITER}[${outLabel}]`
   ].join(";");
 }
 
@@ -1070,6 +1074,9 @@ function formatMomentPromptLines(moments: MediaMomentCandidate[], limit: number)
 }
 
 interface EditOptions {
+  memoryChannelId?:string|undefined;
+  temporaryBlueprint?: Pick<V2Blueprint,"name"|"kind"|"targetDurationSec"|"splitMode"|"structure"|"rulesText"|"audioSfxNotes"> | undefined;
+  alternative?: boolean | undefined;
   visualReview?:boolean | undefined;
   reviewFirst?: boolean | undefined;
   approvedChannelId?: string | undefined;
@@ -1796,10 +1803,16 @@ export class AiEngine {
 
   async generateBlueprint(
     channelId: string,
-    input: { kind: BlueprintKind; goal: string },
+    input: { kind: BlueprintKind; goal: string; previewOnly?:boolean|undefined },
     analytics: ChannelAnalyticsResponse
   ): Promise<V2Blueprint> {
     const { kind, goal } = input;
+    const finishBlueprint = (draft:Parameters<typeof this.store.createBlueprint>[0]):V2Blueprint => {
+      if (!input.previewOnly) return this.store.createBlueprint(draft);
+      const now=new Date().toISOString();
+      return {...draft,id:"draft:"+randomUUID(),createdAt:now,updatedAt:now,
+        isDefault:false,rulesText:draft.rulesText ?? "",audioSfxNotes:draft.audioSfxNotes ?? ""};
+    };
     const settings = this.store.getSettings();
     const language = settings.language;
     analytics = buildChannelAnalyticsResponse(analytics.videos.filter(v => v.isShort === (kind === "short")));
@@ -1841,7 +1854,7 @@ export class AiEngine {
       const parsed = extractJsonObject(cliResult.text);
       const normalized = normalizeBlueprintFromCli(parsed, kind, goalClean, fallbackTargetSec, language);
       if (normalized) {
-        return this.store.createBlueprint({
+        return finishBlueprint({
           channelId,
           kind,
           ...normalized,
@@ -1912,7 +1925,7 @@ export class AiEngine {
             keywordHint ? `Top channel keywords: ${keywordHint}.` : ""
           ].filter(Boolean);
 
-      return this.store.createBlueprint({
+      return finishBlueprint({
         channelId,
         name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${targetDurationSec} ${language === "tr" ? "sn" : "s"} Short)`,
         kind: "short",
@@ -2023,7 +2036,7 @@ export class AiEngine {
           analytics.summary.avgRetentionPct !== null ? `Channel average retention: ${analytics.summary.avgRetentionPct}%.` : ""
         ].filter(Boolean);
 
-    return this.store.createBlueprint({
+    return finishBlueprint({
       channelId,
       name: `${goalClean.slice(0, 42)}${goalClean.length > 42 ? "…" : ""} (${minsLabel} ${language === "tr" ? "dk" : "m"})`,
       kind: "video",
@@ -2339,7 +2352,16 @@ export class AiEngine {
     if (input.shortTargetSec && (!input.approvedChannelId || format !== "shorts" || blueprintId)) {
       throw new WorkspaceError(400, "invalid_short_target");
     }
-    const autoRender = !input.reviewFirst && input.autoRender !== false;
+    if(input.memoryChannelId && input.memoryChannelId!==project.channelId) throw new WorkspaceError(409,"channel_mismatch");
+    const temporaryBlueprint = input.temporaryBlueprint;
+    if (temporaryBlueprint && (blueprintId || input.shortTargetSec || !project.channelId ||
+      (temporaryBlueprint.kind==="short") !== (format==="shorts"))) throw new WorkspaceError(400,"invalid_temporary_blueprint");
+    const chosen = blueprintId ? this.store.getBlueprint(blueprintId) : null;
+    if (blueprintId && !chosen) throw new WorkspaceError(404,"blueprint_not_found");
+    if (chosen && chosen.channelId !== project.channelId) throw new WorkspaceError(409,"channel_mismatch");
+    const requiresReview = /^\[Approval\] Review\s*$/im.test((temporaryBlueprint ?? chosen)?.rulesText ?? "");
+    const reviewFirst = requiresReview || !!input.alternative || input.reviewFirst;
+    const autoRender = !reviewFirst && input.autoRender !== false;
     const firstSkill = INTERNAL_SKILLS[0]!;
     const payload = {
       format,
@@ -2350,7 +2372,7 @@ export class AiEngine {
       blueprintId,
       sourceMediaId,
       note,
-      reviewFirst: input.reviewFirst,
+      reviewFirst, temporaryBlueprint, alternative:input.alternative, memoryChannelId:input.memoryChannelId,
       approvedChannelId: input.approvedChannelId,
       shortTargetSec: input.shortTargetSec,
       autoRender
@@ -2403,7 +2425,13 @@ export class AiEngine {
         return;
       }
 
-      const blueprint = blueprintId ? this.store.getBlueprint(blueprintId) : null;
+      const blueprint:V2Blueprint|null = options.temporaryBlueprint ? {
+        ...options.temporaryBlueprint,id:"temporary",channelId:project.channelId ?? "",isDefault:false,
+        createdAt:project.createdAt,updatedAt:project.updatedAt
+      } : blueprintId ? this.store.getBlueprint(blueprintId) : null;
+      if ((blueprintId && !blueprint) || (blueprint && !options.reviewFirst && /^\[Approval\] Review\s*$/im.test(blueprint.rulesText))) {
+        ctx.fail({error:"blueprint_changed",stage:"failed"}); return;
+      }
       const effectiveFormat: ProjectFormat = blueprint
         ? (blueprint.kind === "short" ? "shorts" : "long")
         : format;
@@ -2489,6 +2517,18 @@ export class AiEngine {
           else { m.kind=scene.kind; m.score=Math.min(100,m.score+Math.round(scene.confidence*10)); }
         }
       }
+      if (options.memoryChannelId && options.memoryChannelId!==project.channelId) throw new WorkspaceError(409,"channel_mismatch");
+      if (options.memoryChannelId && mediaAnalysis && primaryMedia) {
+        const memory=this.store.sceneMemory(options.memoryChannelId,effectiveFormat,primaryMedia.id);
+        for (const m of mediaAnalysis.moments) {
+          const vote=memory.votes[Math.round(m.peakSec*1000)];
+          const delta=vote ? vote*20 : Math.min(8,Math.max(-8,(memory.scores[m.kind]??0)*2));
+          m.score=Math.min(100,Math.max(0,m.score+delta));
+          m.scores[m.kind]=Math.min(100,Math.max(0,m.scores[m.kind]+delta));
+        }
+        mediaAnalysis.moments.sort((a,b)=>b.score-a.score);
+      }
+
       const previousRanges = note && project.segments.length > 0
         ? project.segments
             .filter(s => !s.assetPath)
@@ -2496,6 +2536,7 @@ export class AiEngine {
         : [];
 
       type GeneratedSegment = {
+        zoomAtSec?:number|null;
         mediaId: string;
         parentMediaId: string | null;
         assetPath?: string | null;
@@ -2513,7 +2554,7 @@ export class AiEngine {
       if (effectiveCli && !this.closed && !ctx.isCancelled()) {
         const mediaLines = sourcePool.map(m => `- id="${m.id}" name="${m.originalName}" durationSec=${m.durationSec || 60} size=${m.width}x${m.height}`).join("\n");
         const bpText = blueprint
-          ? `Selected Blueprint "${blueprint.name}" (${blueprint.kind}, targetDurationSec=${blueprint.targetDurationSec}, splitMode=${blueprint.splitMode}):\nRules: ${blueprint.rulesText.replace(/^\[Custom SFX\].*$/gmi,"")}\nBlocks (honor EXACT order):\n${blueprint.structure.map((b, idx) => `${idx + 1}. [${b.type}] ${b.label} (${b.durationSec}s)${b.assetPath ? ` [hasAsset=true]` : ""}: ${b.notes}`).join("\n")}`
+          ? `Selected Blueprint "${blueprint.name}" (${blueprint.kind}, targetDurationSec=${blueprint.targetDurationSec}, splitMode=${blueprint.splitMode}):\nRules: ${blueprint.rulesText.replace(/^\[(?:Custom SFX|Overlay)\].*$/gmi,"")}\nBlocks (honor EXACT order):\n${blueprint.structure.map((b, idx) => `${idx + 1}. [${b.type}] ${b.label} (${b.durationSec}s)${b.assetPath ? ` [hasAsset=true]` : ""}: ${b.notes}`).join("\n")}`
           : "No blueprint selected.";
         const strategyText = strategy
           ? `Channel Strategy: ${effectiveFormat === "shorts" && !blueprint ? "target duration per short=" + strategy.optimalShortDurationSec + "s, " : ""}recommendedPacing=${strategy.recommendedPacing}, topKeywords=[${strategy.topKeywords.slice(0, 8).join(", ")}]`
@@ -2747,6 +2788,20 @@ export class AiEngine {
 
       generatedSegments = applyVisualEffects(generatedSegments,blueprint?.rulesText ?? "",mediaAnalysis?.moments ?? [],primaryMedia?.id ?? "",
         effectiveFormat==="shorts",blueprint?.targetDurationSec || options.shortTargetSec || (effectiveFormat==="shorts"?60:Infinity),language);
+      // Alternate cut uses the same source and protected blocks. Trim only excess
+      // lead-in or tail outside a known dialogue, keeping effect timing intact.
+      const tighter = options.alternative ? generatedSegments.map((s:GeneratedSegment)=>{
+        const duration = s.endSec-s.startSec;
+        if (s.assetPath || duration<3 || /intro|outro|preview|önizleme|↻/i.test(s.label)) return s;
+        const talk = s.mediaId===primaryMedia?.id ? mediaAnalysis?.moments.flatMap(m=>m.turns ?? [])
+          .filter(t=>t.endSec>s.startSec && t.startSec<s.endSec) ?? [] : [];
+        const zoom = s.zoomAtSec;
+        const trim = Math.min(duration*0.12,4);
+        const startSec = Math.max(s.startSec,Math.min(s.startSec+trim,zoom==null?Infinity:zoom-0.6,...talk.map(t=>t.startSec-0.3)));
+        const endSec = Math.min(s.endSec,Math.max(s.endSec-trim,zoom==null?0:zoom+0.6,...talk.map(t=>t.endSec+0.3)));
+        return {...s,startSec:round2(startSec),endSec:round2(endSec)};
+      }) : undefined;
+      const alternative = tighter?.some((s,i)=>s.startSec!==generatedSegments[i]?.startSec || s.endSec!==generatedSegments[i]?.endSec) ? tighter : undefined;
       const applied = options.reviewFirst ? null : this.store.replaceSegments(projectId, generatedSegments);
       const generatedIds = applied?.map(segment => segment.id);
       const savedSegments = applied ?? generatedSegments;
@@ -2791,7 +2846,7 @@ export class AiEngine {
           finishing,
           visualScenes:options.visualReview ? visualScenes : undefined,
           editSegmentIds: options.reviewFirst ? undefined : generatedIds,
-          proposal: options.reviewFirst ? { baseUpdatedAt: project.updatedAt, segments: generatedSegments, youtubePackage } : undefined,
+          proposal: options.reviewFirst ? { baseUpdatedAt: project.updatedAt, segments: generatedSegments, alternative, youtubePackage } : undefined,
           segmentCount: savedSegments.length,
           highlightCount: mediaAnalysis?.moments.length ?? 0,
           autoRenderJobId,
@@ -3654,7 +3709,14 @@ export class AiEngine {
       }
 
       const firstEntry = resolvedSegments[0]!;
-      const vfFilter=zoomFilter(baseFilter,firstEntry.seg,aspectRatio);
+      const filterFor = async ({seg,filePath}:typeof firstEntry) => {
+        if (ctx.signal.aborted) throw new Error("cancelled");
+        const focus = !seg.assetPath && (aspectRatio==="9:16" || seg.zoomAtSec!=null)
+          ? await trackFocus(this.workspace.getFfmpegBin(),filePath,seg,ctx.signal)
+          : {x:0.5,y:0.5};
+        return focusFilter(baseFilter,seg,aspectRatio,focus);
+      };
+      const vfFilter=await filterFor(firstEntry);
       const uniqueFiles = new Set(resolvedSegments.map(x => x.filePath));
       const hasAssetPath = resolvedSegments.some(x => Boolean(x.seg.assetPath && existsSync(x.seg.assetPath)));
       const audioProfile = this.store.getSettings().audioProfile;
@@ -3704,9 +3766,16 @@ export class AiEngine {
           });
         });
 
+      // Probe a real encode. Driver availability can differ from the compiled list of encoders.
+      const hardware = process.env.ATRIS_SHARE_DISABLE_NVENC !== "1" &&
+        await this.runCommandAsync(this.workspace.getFfmpegBin(),["-v","error","-f","lavfi","-i","color=s=640x360:d=0.1","-c:v","h264_nvenc","-preset","p4","-f","null","-"],8000,ctx.signal).catch(()=>-1)===0;
+      const encoderArgs = hardware
+        ? ["-c:v","h264_nvenc","-preset","p4","-rc","vbr","-cq","23","-b:v","0"]
+        : ["-c:v","libx264","-preset","veryfast","-crf","23"];
       let args: string[] | null = null;
       let chunkedExitCode: number | "ENOENT" | "CANCELLED" | null = null;
-      if (resolvedSegments.length === 1) {
+      const hasTransitions=resolvedSegments.some(e=>!!e.seg.transition);
+      if (resolvedSegments.length === 1 && !hasTransitions) {
         const audioStreamCount = await getAudioCount(firstEntry.filePath);
         const isExternal = Boolean(firstEntry.seg.assetPath && existsSync(firstEntry.seg.assetPath));
         const isSingleObs4Track =
@@ -3727,9 +3796,7 @@ export class AiEngine {
             "-filter_complex", filterComplex,
             "-map", "[vout]",
             "-map", "[aout]",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            ...encoderArgs,
             "-c:a", "aac",
             "-ar", "48000",
             "-ac", "2",
@@ -3745,18 +3812,25 @@ export class AiEngine {
             "-i", firstEntry.filePath,
             "-vf", vfFilter,
             ...audioArgs,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            ...encoderArgs,
             "-c:a", "aac",
             "-ac", "2",
             "-movflags", "+faststart",
             outputPath
           ];
         }
-      } else if (hasAssetPath || uniqueFiles.size > 1 || resolvedSegments.length > 16 || resolvedSegments.some(({seg})=>seg.zoomAtSec!=null)) {
+      } else if (hasTransitions || aspectRatio==="9:16" || hasAssetPath || uniqueFiles.size > 1 || resolvedSegments.length > 16 || resolvedSegments.some(({seg})=>seg.zoomAtSec!=null)) {
         // Bound decoder count and Windows command length. Input seeking trims
         // pre-roll at each cut, including non-keyframes in long OBS recordings.
+        // Keep both halves of audio bridges in the same encoding batch.
+        const bridge = (idx:number) => {
+          const prev=resolvedSegments[idx-1]?.seg, current=resolvedSegments[idx]?.seg;
+          if (!prev || !current || current.assetPath || prev.assetPath || prev.transition ||
+              current.endSec-current.startSec<1 || prev.endSec-prev.startSec<1) return 0;
+          if (current.transition==="j" && current.startSec>=0.25) return 0.25;
+          if (current.transition==="l" && (mediaMap.get(prev.mediaId)?.durationSec??0)>=prev.endSec+0.25) return -0.25;
+          return 0;
+        };
         const batchArgs = async (batch: typeof resolvedSegments, destination: string) => {
           // Normalize resolution, fps, pixel format, and mastered 48kHz stereo audio per input
           const inputArgs: string[] = [];
@@ -3766,9 +3840,13 @@ export class AiEngine {
             const { seg, filePath } = batch[i]!;
             const segDur = Math.max(0.5, round2(seg.endSec - seg.startSec));
             const isExternal = Boolean(seg.assetPath && existsSync(seg.assetPath));
-            inputArgs.push("-ss", String(seg.startSec), "-to", String(seg.endSec), "-i", filePath);
+            const idx=resolvedSegments.indexOf(batch[i]!);
+            const lead=bridge(idx),tail=-bridge(idx+1);
+            const from=seg.startSec-Math.max(0,lead);
+            const until=seg.endSec+Math.max(0,tail);
+            inputArgs.push("-ss", String(from), "-to", String(until), "-i", filePath);
             const audioCount = await getAudioCount(filePath);
-            filterParts.push(`[${i}:v]${zoomFilter(baseFilter,seg,aspectRatio)}[v${i}]`);
+            filterParts.push(`[${i}:v]${seg===firstEntry.seg?vfFilter:await filterFor({seg:{...seg,startSec:from},filePath})}[v${i}]`);
             const isObs4Track =
               !isExternal &&
               (audioProfile === "obs_game_discord_mic" ||
@@ -3786,19 +3864,22 @@ export class AiEngine {
             } else {
               filterParts.push(`anullsrc=r=48000:cl=stereo:d=${segDur}[a${i}]`);
             }
+            if (hasTransitions) filterParts.push(...transitionFilters(i,segDur,seg.transition==="ramp",lead,tail));
             concatInputs.push(`[v${i}][a${i}]`);
           }
-          filterParts.push(`${concatInputs.join("")}concat=n=${batch.length}:v=1:a=1[vout][aout]`);
-          filterParts.push(`[aout]${YOUTUBE_SAFETY_LIMITER}[afinal]`);
+          if (hasTransitions) {
+            filterParts.push(batch.map((_,i)=>`[tv${i}]`).join("")+`concat=n=${batch.length}:v=1:a=0[vout]`);
+            filterParts.push(batch.map((_,i)=>`[ta${i}]`).join("")+`concat=n=${batch.length}:v=0:a=1[aout]`);
+          } else filterParts.push(`${concatInputs.join("")}concat=n=${batch.length}:v=1:a=1[vout][aout]`);
+          const batchSeconds=batch.reduce((total,item)=>total+item.seg.endSec-item.seg.startSec,0);
+          filterParts.push(`[aout]${YOUTUBE_SAFETY_LIMITER},aresample=48000,apad,atrim=duration=${batchSeconds.toFixed(4)},asetpts=N/SR/TB[afinal]`);
           return [
             "-y",
             ...inputArgs,
             "-filter_complex", filterParts.join(";"),
             "-map", "[vout]",
             "-map", "[afinal]",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            ...encoderArgs,
             "-c:a", "aac",
             "-ar", "48000",
             "-ac", "2",
@@ -3811,18 +3892,21 @@ export class AiEngine {
           args = await batchArgs(resolvedSegments, outputPath);
         } else {
           const parts: string[] = [];
-          for (let offset = 0; offset < resolvedSegments.length; offset += batchSize) {
+          for (let offset = 0; offset < resolvedSegments.length;) {
             if (this.closed || ctx.isCancelled()) return;
             const filename = `part-${ctx.jobId}-${offset}.mp4`;
             const part = join(dirs.exports, filename);
             tempRenderFiles.push(part);
-            const batch = resolvedSegments.slice(offset, offset + batchSize);
+            const end=offset+batchSize-(bridge(offset+batchSize)!==0?1:0);
+            const batch = resolvedSegments.slice(offset,end);
+            ctx.update({progress:25+Math.floor(62*offset/resolvedSegments.length),stage:(language==="tr"?"Kesitler":"Cuts")+" "+(offset+1)+"–"+(offset+batch.length)+" / "+resolvedSegments.length+(hardware?" · NVENC":"")});
             const code = await runFfmpeg(await batchArgs(batch, part));
             if (code !== 0) {
               chunkedExitCode = code;
               break;
             }
             parts.push(`file '${filename}'`);
+            offset+=batch.length;
           }
           if (chunkedExitCode === null) {
             await writeFile(listFile, parts.join("\n"), "utf8");
@@ -3858,9 +3942,7 @@ export class AiEngine {
             "-filter_complex", filterComplex,
             "-map", "[vout]",
             "-map", "[aout]",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            ...encoderArgs,
             "-c:a", "aac",
             "-ar", "48000",
             "-ac", "2",
@@ -3876,9 +3958,7 @@ export class AiEngine {
             "-i", listFile,
             "-vf", vfFilter,
             ...audioArgs,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
+            ...encoderArgs,
             "-c:a", "aac",
             "-ac", "2",
             "-movflags", "+faststart",
@@ -3939,11 +4019,11 @@ export class AiEngine {
         return;
       }
 
-      if (finishing && (finishing.captions !== "off" || finishing.sfx !== "off" || finishing.customSoundId)) {
+      if (finishing && (finishing.captions !== "off" || finishing.sfx !== "off" || finishing.overlayId || finishing.customSoundId)) {
         ctx.update({ progress: 90, stage: language === "tr" ? "Altyazı ve ses efektleri" : "Captions and audio effects" });
         try {
           await finishEdit({
-            ...finishing, ...(finishing.customSoundId ? {customSoundPath:resolveSound(this.store,finishing.customSoundId)} : {}), outputPath, segments, language, signal: ctx.signal,
+            ...finishing, portrait:aspectRatio==="9:16", ...(finishing.overlayId && !["wow","oops"].includes(finishing.overlayId) ? {overlayFile:await overlayPath(this.store,finishing.overlayId)} : {}), ...(finishing.customSoundId ? {customSoundPath:resolveSound(this.store,finishing.customSoundId)} : {}), outputPath, segments, language, signal: ctx.signal,
             ffmpeg: this.workspace.getFfmpegBin(), whisper: this.workspace.getWhisperBin(),
             model: resolveWhisperModelPath(this.workspace.getDataDirectory(), this.store.getSettings().whisperModel)
           });
@@ -3964,7 +4044,7 @@ export class AiEngine {
         segmentIds,
         status: "ready",
         error: null
-      });
+      },segments);
 
       const renderedMediaId = randomUUID();
       const probe = await this.workspace.probeMedia(outputPath);

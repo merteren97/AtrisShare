@@ -351,7 +351,7 @@ describe("AtrisShare v2 backend API", () => {
     const root = "/api/v2/projects/" + project.id;
     const generatePlan = async () => {
       const response = await request(origin, token, "POST", root + "/ai/generate", {
-        format: "shorts", targetClips: 2, reviewFirst: true, autoRender: true
+        format: "shorts", targetClips: 2, alternative:true, reviewFirst: false, autoRender: true
       });
       assert.equal(response.status, 202);
       const queued = await response.json();
@@ -380,7 +380,7 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal((await request(origin, token, "GET", stream)).status,404);
     const staleProposal = await generatePlan();
     const validProposal = await generatePlan();
-    const accepted = await request(origin,token,"POST",validProposal+"/accept",{});
+    const accepted = await request(origin,token,"POST",validProposal+"/accept-alternative",{});
     assert.equal(accepted.status,200);
     assert.equal((await accepted.json()).segments.length,2);
     assert.equal((await request(origin,token,"POST",validProposal+"/accept",{})).status,409);
@@ -1600,6 +1600,20 @@ describe("AtrisShare v2 backend API", () => {
     assert.ok(store.decideEdit(proj.id, review.id, true));
     assert.deepEqual(store.editHistory(stratCh.id), [{format:"shorts",pace:"balanced",decision:"accepted"}]);
     assert.deepEqual(store.editHistory("other"), []);
+    assert.equal(store.voteForScene("other","shorts","m1",500,"action",1),null);
+    assert.equal(store.voteForScene(stratCh.id,"shorts","m1",500,"comedy",1).scores.comedy,1);
+    assert.equal(store.voteForScene(stratCh.id,"shorts","m1",500,"comedy",-1).scores.comedy,-1);
+    assert.equal(store.sceneMemory(stratCh.id,"long","m1").count,0);
+    assert.equal(store.voteForScene(stratCh.id,"shorts","m1",500,"comedy",0).count,0);
+    const cuts=store.getProject(proj.id).segments;
+    const exp=store.addExport({id:"exp-link",projectId:proj.id,label:"Demo",aspectRatio:"9:16",filePath:"demo.mp4",bytes:1,durationSec:44,segmentIds:cuts.map(c=>c.id),status:"ready",error:null},cuts);
+    assert.equal(store.retentionLink(proj.id,"unknown",exp.id),null);
+    assert.equal(store.retentionLink(proj.id,"v1","unknown"),null);
+    const linked=store.retentionLink(proj.id,"v1",exp.id);
+    assert.equal(linked.spans[0].segmentId,cuts[0].id);
+    store.replaceSegments(proj.id,[]);
+    assert.deepEqual(store.retentionLink(proj.id,"v1"),linked);
+    assert.equal(store.retentionLink(proj.id,"v1",null).exportId,null);
   });
 
   it("supports channel blueprints CRUD, auto-seeding, AI generation from analytics, and delete cleanup", async () => {
@@ -1621,6 +1635,12 @@ describe("AtrisShare v2 backend API", () => {
     assert.equal(videoStarter.structure[0].type, "cold_open");
     assert.equal(videoStarter.structure[0].durationSec, 25);
     assert.ok(shortStarter && shortStarter.name === "Hızlı Kanca Short (30 sn)");
+
+    const base="/api/v2/youtube/channels/"+encodeURIComponent(ch.id)+"/blueprints";
+    const draft=await request(origin,token,"POST",base+"/generate",{kind:"video",goal:"15 dk oyun",previewOnly:true});
+    assert.equal(draft.status,200);
+    assert.match((await draft.json()).id,/^draft:/);
+    assert.equal((await (await request(origin,token,"GET",base)).json()).blueprints.length,2);
 
     // Create custom blueprint
     const createRes = await request(origin, token, "POST", `/api/v2/youtube/channels/${encodeURIComponent(ch.id)}/blueprints`, {

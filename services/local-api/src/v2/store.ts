@@ -261,6 +261,17 @@ export class V2Store {
         FOREIGN KEY (project_id) REFERENCES v2_projects(id) ON DELETE CASCADE
       );
 
+      CREATE TABLE IF NOT EXISTS v2_scene_votes (
+        channel_id TEXT NOT NULL, media_id TEXT NOT NULL REFERENCES v2_media(id) ON DELETE CASCADE,
+        format TEXT NOT NULL, peak_ms INTEGER NOT NULL, kind TEXT NOT NULL, vote INTEGER NOT NULL,
+        PRIMARY KEY(channel_id,media_id,format,peak_ms)
+      );
+      CREATE TABLE IF NOT EXISTS v2_retention_links (
+        channel_id TEXT NOT NULL, video_id TEXT NOT NULL, project_id TEXT NOT NULL,
+        export_id TEXT NOT NULL REFERENCES v2_exports(id) ON DELETE CASCADE,
+        PRIMARY KEY(channel_id,video_id,project_id)
+      );
+
       CREATE TABLE IF NOT EXISTS v2_revisions (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
@@ -342,6 +353,8 @@ export class V2Store {
     this.ensureColumn("v2_media", "parent_media_id", "TEXT");
     this.ensureColumn("v2_media", "blueprint_id", "TEXT");
     this.ensureColumn("v2_segments", "parent_media_id", "TEXT");
+    this.ensureColumn("v2_exports","timeline_json","TEXT");
+    this.ensureColumn("v2_segments","transition_kind","TEXT");
     this.ensureColumn("v2_segments", "zoom_at_sec", "REAL");
     this.ensureColumn("v2_segments", "asset_path", "TEXT");
     this.ensureColumn("v2_revisions", "segment_label", "TEXT");
@@ -769,6 +782,28 @@ export class V2Store {
     this.db.prepare("DELETE FROM v2_sounds WHERE id = ?").run(id);
   }
 
+  sceneMemory(channelId:string,format:ProjectFormat,mediaId:string) {
+    const rows=this.db.prepare(`SELECT v.media_id,v.peak_ms,v.kind,v.vote FROM v2_scene_votes v
+      JOIN v2_media m ON m.id=v.media_id JOIN v2_projects p ON p.id=m.project_id AND p.channel_id=v.channel_id
+      WHERE v.channel_id=? AND v.format=? ORDER BY v.rowid DESC LIMIT 500`).all(channelId,format);
+    const scores:Record<string,number>={};
+    const votes:Record<number,number>={};
+    for(const r of rows) {
+      const kind=String(r.kind);
+      scores[kind]=(scores[kind] ?? 0)+Number(r.vote);
+      if(r.media_id===mediaId)votes[Number(r.peak_ms)]=Number(r.vote);
+    }
+    return {votes,scores,count:rows.length};
+  }
+
+  voteForScene(channelId:string,format:ProjectFormat,mediaId:string,peakMs:number,kind:string,vote:-1|0|1) {
+    if(!this.db.prepare("SELECT 1 FROM v2_media m JOIN v2_projects p ON m.project_id=p.id WHERE m.id=? AND p.channel_id=?").get(mediaId,channelId)) return null;
+    if (vote===0) this.db.prepare("DELETE FROM v2_scene_votes WHERE channel_id=? AND media_id=? AND format=? AND peak_ms=?").run(channelId,mediaId,format,peakMs);
+    else this.db.prepare("INSERT OR REPLACE INTO v2_scene_votes(channel_id,media_id,format,peak_ms,kind,vote) VALUES(?,?,?,?,?,?)")
+      .run(channelId,mediaId,format,peakMs,kind,vote);
+    return this.sceneMemory(channelId,format,mediaId);
+  }
+
   editHistory(channelId: string) {
     // Only explicit decisions count. Automatic renders are not user feedback.
     const rows = this.db.prepare(`
@@ -1143,6 +1178,7 @@ export class V2Store {
       projectId: String(r.project_id),
       mediaId: String(r.media_id),
       parentMediaId: r.parent_media_id ? String(r.parent_media_id) : null,
+      transition: (r.transition_kind ?? null) as "j"|"l"|"ramp"|null,
       zoomAtSec: r.zoom_at_sec == null ? null : Number(r.zoom_at_sec),
       assetPath: r.asset_path ? String(r.asset_path) : null,
       label: String(r.label),
@@ -1182,7 +1218,7 @@ export class V2Store {
     return this.getSegment(projectId, segmentId);
   }
 
-  decideEdit(projectId: string, jobId: string, accept: boolean): V2ProjectDetail | null {
+  decideEdit(projectId: string, jobId: string, accept: boolean, alternative=false): V2ProjectDetail | null {
     this.db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
@@ -1193,6 +1229,11 @@ export class V2Store {
       const result = JSON.parse(job.resultJson);
       const plan = result.proposal;
       if (!plan) return null;
+      if (alternative) {
+        if (!plan.alternative?.length) return null;
+        plan.segments=plan.alternative;
+        result.selectedVariant="tighter";
+      }
       if (accept) {
         if (project.updatedAt !== plan.baseUpdatedAt || project.channelId !== job.channelId ||
             !plan.segments.length || plan.segments.some((seg: V2Segment) =>
@@ -1218,6 +1259,7 @@ export class V2Store {
     id?: string | undefined;
     mediaId: string;
     parentMediaId?: string | null | undefined;
+    transition?: V2Segment["transition"];
     zoomAtSec?: number | null | undefined;
     assetPath?: string | null | undefined;
     label: string;
@@ -1230,14 +1272,14 @@ export class V2Store {
   }>): V2Segment[] {
     this.db.prepare("DELETE FROM v2_segments WHERE project_id = ?").run(projectId);
     const insert = this.db.prepare(`
-      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, asset_path, zoom_at_sec, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_segments (id, project_id, media_id, parent_media_id, asset_path, zoom_at_sec, transition_kind, label, start_sec, end_sec, aspect_ratio, hook_score, included, order_index)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!;
       const id = seg.id ?? randomUUID();
       insert.run(
-        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.assetPath ?? null, seg.zoomAtSec ?? null, seg.label, seg.startSec, seg.endSec,
+        id, projectId, seg.mediaId, seg.parentMediaId ?? null, seg.assetPath ?? null, seg.zoomAtSec ?? null, seg.transition ?? null, seg.label, seg.startSec, seg.endSec,
         seg.aspectRatio, seg.hookScore, seg.included ? 1 : 0, i
       );
     }
@@ -1389,6 +1431,7 @@ export class V2Store {
       aspectRatio: String(r.aspect_ratio) as AspectRatio,
       bytes: Number(r.bytes),
       durationSec: Number(r.duration_sec),
+      hasTimeline:Boolean(r.timeline_json),
       segmentIds: JSON.parse(String(r.segment_ids_json)) as string[],
       status: String(r.status) as "ready" | "failed",
       error: r.error ? String(r.error) : null,
@@ -1396,17 +1439,43 @@ export class V2Store {
     }));
   }
 
-  addExport(input: Omit<V2Export, "createdAt">): V2Export {
+  retentionLink(projectId:string, videoId:string, exportId?:string|null) {
+    const project=this.getProject(projectId);
+    const channel=project?.channelId;
+    if (!project || !channel) return null;
+    const video=this.listChannelVideos(channel).find(v=>v.youtubeVideoId===videoId);
+    if (!video) return null;
+    if (exportId===null) {
+      this.db.prepare("DELETE FROM v2_retention_links WHERE channel_id=? AND video_id=? AND project_id=?").run(channel,videoId,projectId);
+    } else if (exportId!==undefined) {
+      const match=project.exports.find(e=>e.id===exportId && e.status==="ready" && e.hasTimeline);
+      if (!match || video.durationSec<=0 || Math.abs(match.durationSec-video.durationSec)>Math.max(2,video.durationSec*0.005)) return null;
+      this.db.prepare("INSERT OR REPLACE INTO v2_retention_links(channel_id,video_id,project_id,export_id) VALUES(?,?,?,?)")
+        .run(channel,videoId,projectId,exportId);
+    }
+    const row=this.db.prepare(`SELECT e.id,e.timeline_json FROM v2_retention_links l JOIN v2_exports e
+      ON l.export_id=e.id AND e.project_id=l.project_id WHERE l.channel_id=? AND l.video_id=? AND l.project_id=?`).get(channel,videoId,projectId);
+    return {exportId:row?.id ?? null,spans:row?.timeline_json?JSON.parse(String(row.timeline_json)):[]};
+  }
+
+  addExport(input: Omit<V2Export, "createdAt">, rendered?:V2Segment[]): V2Export {
+    let cursor=0;
+    const spans=rendered?.map(seg=>{
+      const startSec=cursor;
+      cursor+=seg.endSec-seg.startSec;
+      return {segmentId:seg.id,label:seg.label,startSec,endSec:cursor,sourceStartSec:seg.startSec,sourceEndSec:seg.endSec,
+        zoom:seg.zoomAtSec!=null,replay:seg.label.startsWith("↻")};
+    });
     const createdAt = now();
     this.db.prepare(`
-      INSERT INTO v2_exports (id, project_id, label, file_path, aspect_ratio, bytes, duration_sec, segment_ids_json, status, error, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO v2_exports (id, project_id, label, file_path, aspect_ratio, bytes, duration_sec, segment_ids_json, status, error, created_at, timeline_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.label, input.filePath, input.aspectRatio,
-      input.bytes, input.durationSec, JSON.stringify(input.segmentIds), input.status, input.error, createdAt
+      input.bytes, input.durationSec, JSON.stringify(input.segmentIds), input.status, input.error, createdAt,spans?.length?JSON.stringify(spans):null
     );
     this.touchProject(input.projectId);
-    return { ...input, createdAt };
+    return { ...input, createdAt, hasTimeline:!!spans?.length };
   }
 
   // ---- Jobs ----

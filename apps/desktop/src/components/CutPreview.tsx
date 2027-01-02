@@ -808,7 +808,7 @@ export function CutPreview({
                   }}
                   onEnded={advanceClip}
                   onError={handleVideoError}
-                  className="h-full w-full cursor-pointer object-contain"
+                  className={activeClip?.segment.aspectRatio==="9:16"?"h-full aspect-[9/16] cursor-pointer object-cover":"h-full w-full cursor-pointer object-contain"}
                 />
 
                 {/* Top-left clip overlay badge */}

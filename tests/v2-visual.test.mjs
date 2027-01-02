@@ -4,7 +4,7 @@ import {spawnSync} from "node:child_process";
 import {mkdtempSync,existsSync,rmSync,statSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
-import {applyVisualEffects,inspectScenes,zoomFilter} from "../dist/services/local-api/src/v2/visual-edit.js";
+import {applyVisualEffects,focusFilter,inspectScenes,trackFocus,zoomFilter} from "../dist/services/local-api/src/v2/visual-edit.js";
 
 test("visual strips are isolated, matched by index, confidence filtered and removed",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
  const dir=mkdtempSync(join(tmpdir(),"test-scenes-"));
@@ -43,4 +43,45 @@ test("replay respects budget, assets, source, opt-in and zoom timing",()=>{
  assert.equal(long[2].endSec,10);
  assert.equal(long[2].zoomAtSec,null);
  assert.equal(clips[0].endSec,10);
+});
+test("focusFilter replaces 9:16 center crop, clamps coords and keeps smart punch zoom",()=>{
+ const base916="crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p";
+ const focused=focusFilter(base916,{startSec:1,endSec:5,zoomAtSec:3},"9:16",{x:0.8,y:0.4});
+ assert.ok(focused.includes("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)':'clip(iw*0.8-ow/2,0,iw-ow)':'clip(ih*0.4-oh/2,0,ih-oh)'"));
+ assert.ok(focused.includes("scale=1080:1920:flags=lanczos"));
+ assert.ok(focused.includes("zoompan=z='1+0.16*max(0,1-abs(on-60)/12)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s=1080x1920:fps=30"));
+ const clamped=focusFilter(base916,{startSec:0,endSec:4,zoomAtSec:null},"9:16",{x:1.8,y:Number.NaN});
+ assert.ok(clamped.includes("'clip(iw*1-ow/2,0,iw-ow)':'clip(ih*0.5-oh/2,0,ih-oh)'"));
+ assert.ok(!clamped.includes("zoompan="));
+ const base169="scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p";
+ const wide=focusFilter(base169,{startSec:0,endSec:4,zoomAtSec:2},"16:9",{x:0.25,y:0.35});
+ assert.ok(wide.startsWith(base169+",zoompan="));
+ assert.ok(wide.includes("x='clip(iw*0.25-iw/zoom/2,0,iw-iw/zoom)':y='clip(ih*0.35-ih/zoom/2,0,ih-ih/zoom)'"));
+ assert.equal(focusFilter(base169,{startSec:0,endSec:4},"16:9",{x:0.2,y:0.8}),base169);
+});
+test("trackFocus tracks off-center motion, ignores HUD edges, falls back safely and renders cleanly",{skip:spawnSync("ffmpeg",["-version"],{windowsHide:true}).status!==0},async t=>{
+ const dir=mkdtempSync(join(tmpdir(),"test-focus-"));
+ t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const moving=join(dir,"moving.mp4");
+ const hudOnly=join(dir,"hud.mp4");
+ const still=join(dir,"still.mp4");
+ const out=join(dir,"out.mp4");
+ const movingCmd=spawnSync("ffmpeg",["-v","error","-y","-f","lavfi","-i","color=c=black:s=320x180:d=2:r=10","-f","lavfi","-i","color=c=white:s=40x40:d=2:r=10","-filter_complex","[0:v][1:v]overlay=x=220:y='60+25*sin(t*8)'","-pix_fmt","yuv420p","-preset","ultrafast",moving],{windowsHide:true});
+ assert.equal(movingCmd.status,0,movingCmd.stderr.toString());
+ const gen=(file,vf)=>assert.equal(spawnSync("ffmpeg",["-v","error","-y","-f","lavfi","-i","color=c=black:s=320x180:d=2:r=10","-vf",vf,"-pix_fmt","yuv420p","-preset","ultrafast",file],{windowsHide:true}).status,0);
+ gen(hudOnly,"drawbox=x=20:y=2:w=280:h=16:color=white:t=fill:enable='mod(floor(t*5),2)'");
+ gen(still,"null");
+ const ac=new AbortController();
+ const tracked=await trackFocus("ffmpeg",moving,{startSec:0,endSec:2},ac.signal);
+ assert.ok(tracked.x>0.65 && tracked.x<0.9, `expected right focus, got ${JSON.stringify(tracked)}`);
+ assert.ok(tracked.y>0.25 && tracked.y<0.75, `expected mid-y focus, got ${JSON.stringify(tracked)}`);
+ assert.deepEqual(await trackFocus("ffmpeg",hudOnly,{startSec:0,endSec:2},ac.signal),{x:0.5,y:0.5});
+ assert.deepEqual(await trackFocus("ffmpeg",still,{startSec:0,endSec:2},ac.signal),{x:0.5,y:0.5});
+ assert.deepEqual(await trackFocus("ffmpeg",moving,{startSec:2,endSec:2},ac.signal),{x:0.5,y:0.5});
+ assert.deepEqual(await trackFocus("ffmpeg",join(dir,"missing.mp4"),{startSec:0,endSec:2},ac.signal),{x:0.5,y:0.5});
+ const aborted=new AbortController(); aborted.abort();
+ assert.deepEqual(await trackFocus("ffmpeg",moving,{startSec:0,endSec:2},aborted.signal),{x:0.5,y:0.5});
+ const vf=focusFilter("crop='min(iw,ih*9/16)':'min(ih,iw*16/9)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p",{startSec:0,endSec:2,zoomAtSec:1},"9:16",tracked);
+ const render=spawnSync("ffmpeg",["-v","error","-y","-i",moving,"-vf",vf,"-frames:v","10","-preset","ultrafast",out],{windowsHide:true});
+ assert.equal(render.status,0,render.stderr.toString());
 });
