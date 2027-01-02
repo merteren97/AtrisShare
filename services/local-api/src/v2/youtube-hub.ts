@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { CredentialVault } from "../../../../packages/storage/src/vault.js";
 import { getQueueForStore, type SmartJobQueue } from "./queue.js";
@@ -468,7 +469,8 @@ export class YouTubeHubService {
       code_challenge: codeChallenge,
       code_challenge_method: "S256",
       access_type: "offline",
-      prompt: "consent"
+      include_granted_scopes: "true",
+      prompt: "consent select_account"
     });
 
     return {
@@ -534,10 +536,25 @@ export class YouTubeHubService {
     const item = chData.items?.[0];
     if (!item) throw new WorkspaceError(404, "youtube_channel_not_found");
 
-    const vaultRef = `account:${randomUUID()}`;
+    const existing = this.store.getChannel(item.id);
+    let previousRefreshToken: string | undefined;
+    if (existing?.vaultRef && this.vault.status.available) {
+      try {
+        const prevRaw = await this.vault.get(existing.vaultRef);
+        if (prevRaw) {
+          const prevTokens = JSON.parse(prevRaw) as StoredChannelTokens;
+          if (prevTokens.refreshToken) previousRefreshToken = prevTokens.refreshToken;
+        }
+      } catch {
+        // Ignore unreadable legacy vault entry; it will be overwritten cleanly.
+      }
+    }
+
+    const vaultRef = existing?.vaultRef ?? `account:${randomUUID()}`;
+    const mergedRefreshToken = tokenData.refresh_token || previousRefreshToken;
     const tokenPayload: StoredChannelTokens = {
       accessToken: tokenData.access_token,
-      ...(tokenData.refresh_token ? { refreshToken: tokenData.refresh_token } : {}),
+      ...(mergedRefreshToken ? { refreshToken: mergedRefreshToken } : {}),
       expiresAt,
       scopes
     };
@@ -622,57 +639,82 @@ export class YouTubeHubService {
     if (!channel) throw new WorkspaceError(404, "channel_not_found");
 
     const checkedAt = new Date().toISOString();
-    if (!channel.vaultRef || !this.vault.status.available) {
-      return this.store.upsertChannel({
-        ...channel,
-        status: "disconnected",
-        lastCheckedAt: checkedAt
-      });
-    }
-
-    let raw: string | null = null;
+    let tokens: StoredChannelTokens;
     try {
-      raw = await this.vault.get(channel.vaultRef);
-    } catch {
-      return this.store.upsertChannel({
-        ...channel,
-        status: "disconnected",
-        lastCheckedAt: checkedAt
-      });
+      tokens = await this.resolveValidTokens(channel);
+    } catch (err) {
+      const code = err instanceof WorkspaceError ? err.code : "";
+      const latest = this.store.getChannel(channelId) ?? channel;
+      if (code === "missing_oauth_token") {
+        return this.store.upsertChannel({
+          ...latest,
+          status: "disconnected",
+          lastCheckedAt: checkedAt
+        });
+      }
+      if (code === "oauth_token_expired" || code === "oauth_token_refresh_failed") {
+        return this.store.upsertChannel({
+          ...latest,
+          status: "expired",
+          lastCheckedAt: checkedAt
+        });
+      }
+      return this.store.upsertChannel({ ...latest, lastCheckedAt: checkedAt });
     }
 
-    if (!raw) {
-      return this.store.upsertChannel({
-        ...channel,
-        status: "disconnected",
-        lastCheckedAt: checkedAt
-      });
-    }
-
-    const tokens = JSON.parse(raw) as StoredChannelTokens;
-    const isExpired = Date.parse(tokens.expiresAt) <= Date.now();
-    const permissions = permissionsFromScopes(tokens.scopes);
-
-    if (isExpired) {
-      return this.store.upsertChannel({
-        ...channel,
-        permissions,
-        status: "expired",
-        lastCheckedAt: checkedAt,
-        tokenExpiresAt: tokens.expiresAt
-      });
-    }
-
-    try {
-      const res = await this.transport(
+    const fetchChannelInfo = (accessToken: string) =>
+      this.transport(
         "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true&maxResults=1",
-        { headers: { Authorization: `Bearer ${tokens.accessToken}` } }
+        { headers: { Authorization: `Bearer ${accessToken}` } }
       );
+
+    try {
+      let res = await fetchChannelInfo(tokens.accessToken);
       if (res.status === 401) {
-        return this.store.upsertChannel({ ...channel, status: "expired", lastCheckedAt: checkedAt });
+        const latest = this.store.getChannel(channelId) ?? channel;
+        try {
+          tokens = await this.resolveValidTokens(latest, { forceRefresh: true });
+          res = await fetchChannelInfo(tokens.accessToken);
+        } catch (refreshErr) {
+          const code = refreshErr instanceof WorkspaceError ? refreshErr.code : "";
+          const refreshedLatest = this.store.getChannel(channelId) ?? latest;
+          if (code === "missing_oauth_token") {
+            return this.store.upsertChannel({
+              ...refreshedLatest,
+              status: "disconnected",
+              lastCheckedAt: checkedAt
+            });
+          }
+          if (code === "oauth_token_expired" || code === "oauth_token_refresh_failed") {
+            return this.store.upsertChannel({
+              ...refreshedLatest,
+              status: "expired",
+              lastCheckedAt: checkedAt
+            });
+          }
+          return this.store.upsertChannel({ ...refreshedLatest, lastCheckedAt: checkedAt });
+        }
+      }
+
+      const latest = this.store.getChannel(channelId) ?? channel;
+      const permissions = permissionsFromScopes(tokens.scopes);
+
+      if (res.status === 401) {
+        return this.store.upsertChannel({
+          ...latest,
+          permissions,
+          status: "expired",
+          lastCheckedAt: checkedAt,
+          tokenExpiresAt: tokens.expiresAt
+        });
       }
       if (!res.ok) {
-        return this.store.upsertChannel({ ...channel, permissions, lastCheckedAt: checkedAt });
+        return this.store.upsertChannel({
+          ...latest,
+          permissions,
+          lastCheckedAt: checkedAt,
+          tokenExpiresAt: tokens.expiresAt
+        });
       }
       const data = await res.json() as {
         items?: Array<{
@@ -682,19 +724,20 @@ export class YouTubeHubService {
       };
       const item = data.items?.[0];
       return this.store.upsertChannel({
-        ...channel,
-        title: item?.snippet?.title ?? channel.title,
-        handle: item?.snippet?.customUrl ?? channel.handle,
-        avatarUrl: item?.snippet?.thumbnails?.default?.url ?? channel.avatarUrl,
-        subscriberCount: item?.statistics?.subscriberCount ? Number(item.statistics.subscriberCount) : channel.subscriberCount,
-        videoCount: item?.statistics?.videoCount ? Number(item.statistics.videoCount) : channel.videoCount,
+        ...latest,
+        title: item?.snippet?.title ?? latest.title,
+        handle: item?.snippet?.customUrl ?? latest.handle,
+        avatarUrl: item?.snippet?.thumbnails?.default?.url ?? latest.avatarUrl,
+        subscriberCount: item?.statistics?.subscriberCount ? Number(item.statistics.subscriberCount) : latest.subscriberCount,
+        videoCount: item?.statistics?.videoCount ? Number(item.statistics.videoCount) : latest.videoCount,
         permissions,
         status: permissions.read && permissions.upload ? "connected" : "missing_permissions",
         lastCheckedAt: checkedAt,
         tokenExpiresAt: tokens.expiresAt
       });
     } catch {
-      return this.store.upsertChannel({ ...channel, lastCheckedAt: checkedAt });
+      const latest = this.store.getChannel(channelId) ?? channel;
+      return this.store.upsertChannel({ ...latest, lastCheckedAt: checkedAt });
     }
   }
 
@@ -708,25 +751,59 @@ export class YouTubeHubService {
   }
 
   private async resolveValidTokens(
-    channel: V2YouTubeChannel & { vaultRef: string | null }
+    channel: V2YouTubeChannel & { vaultRef: string | null },
+    options?: { forceRefresh?: boolean }
   ): Promise<StoredChannelTokens> {
     if (!channel.vaultRef || !this.vault.status.available) {
       throw new WorkspaceError(400, "missing_oauth_token");
     }
-    const raw = await this.vault.get(channel.vaultRef);
+    let raw: string | null = null;
+    try {
+      raw = await this.vault.get(channel.vaultRef);
+    } catch {
+      throw new WorkspaceError(400, "missing_oauth_token");
+    }
     if (!raw) throw new WorkspaceError(400, "missing_oauth_token");
     const tokens = JSON.parse(raw) as StoredChannelTokens;
 
-    const expiresMs = Date.parse(tokens.expiresAt);
-    const needsRefresh = !Number.isFinite(expiresMs) || expiresMs <= Date.now() + 60_000;
-    if (!needsRefresh) return tokens;
+    const expiresMs = tokens.expiresAt ? Date.parse(tokens.expiresAt) : Number.NaN;
+    const needsRefresh = Boolean(options?.forceRefresh)
+      || !tokens.expiresAt
+      || !Number.isFinite(expiresMs)
+      || expiresMs <= Date.now() + 60_000;
+    if (!needsRefresh) {
+      if (channel.status === "expired") {
+        const permissions = permissionsFromScopes(tokens.scopes);
+        this.store.upsertChannel({
+          ...channel,
+          permissions,
+          status: permissions.read && permissions.upload ? "connected" : "missing_permissions",
+          lastCheckedAt: new Date().toISOString(),
+          tokenExpiresAt: tokens.expiresAt ?? channel.tokenExpiresAt
+        });
+      }
+      return tokens;
+    }
+
+    const now = new Date().toISOString();
+    const markExpired = () => {
+      const permissions = permissionsFromScopes(tokens.scopes);
+      this.store.upsertChannel({
+        ...channel,
+        permissions,
+        status: "expired",
+        lastCheckedAt: now,
+        tokenExpiresAt: tokens.expiresAt ?? channel.tokenExpiresAt
+      });
+    };
 
     if (!tokens.refreshToken) {
+      markExpired();
       throw new WorkspaceError(401, "oauth_token_expired");
     }
     const client = await this.loadClient();
     if (!client) {
-      throw new WorkspaceError(401, "oauth_token_expired");
+      throw new WorkspaceError(400, "oauth_client_not_configured");
     }
 
     const refreshRes = await this.transport("https://oauth2.googleapis.com/token", {
@@ -740,21 +817,52 @@ export class YouTubeHubService {
       })
     });
     if (!refreshRes.ok) {
-      throw new WorkspaceError(401, "oauth_token_refresh_failed");
+      let detail = "";
+      try {
+        const errBody = await refreshRes.json() as { error?: string; error_description?: string };
+        detail = [errBody.error, errBody.error_description].filter(Boolean).join(": ");
+      } catch {
+        // Ignore unparseable error body.
+      }
+      markExpired();
+      const err = new WorkspaceError(401, "oauth_token_refresh_failed");
+      if (detail) err.message = `oauth_token_refresh_failed: ${detail}`;
+      throw err;
     }
 
     const refreshedData = await refreshRes.json() as {
-      access_token: string;
+      access_token?: string;
+      refresh_token?: string;
       expires_in?: number;
       scope?: string;
     };
+    if (!refreshedData.access_token) {
+      markExpired();
+      const err = new WorkspaceError(401, "oauth_token_refresh_failed");
+      err.message = "oauth_token_refresh_failed: missing access_token";
+      throw err;
+    }
+
     const nextTokens: StoredChannelTokens = {
       accessToken: refreshedData.access_token,
-      refreshToken: tokens.refreshToken,
+      refreshToken: refreshedData.refresh_token || tokens.refreshToken,
       expiresAt: new Date(Date.now() + (refreshedData.expires_in ?? 3600) * 1000).toISOString(),
       scopes: refreshedData.scope ? refreshedData.scope.split(/\s+/).filter(Boolean) : tokens.scopes
     };
     await this.vault.set(channel.vaultRef, JSON.stringify(nextTokens));
+
+    const permissions = permissionsFromScopes(nextTokens.scopes);
+    const nextStatus = channel.status === "expired"
+      ? (permissions.read && permissions.upload ? "connected" : "missing_permissions")
+      : channel.status;
+    this.store.upsertChannel({
+      ...channel,
+      permissions,
+      status: nextStatus,
+      lastCheckedAt: now,
+      tokenExpiresAt: nextTokens.expiresAt
+    });
+
     return nextTokens;
   }
 
@@ -1045,42 +1153,42 @@ export class YouTubeHubService {
 
     if (!channel.id.startsWith("local:") && channel.vaultRef && this.vault.status.available) {
       try {
-        const raw = await this.vault.get(channel.vaultRef);
-        if (raw) {
-          const tokens = JSON.parse(raw) as StoredChannelTokens;
-          const isExpired = Date.parse(tokens.expiresAt) <= Date.now();
-          if (!isExpired && tokens.accessToken) {
-            const res = await this.transport(
-              "https://www.googleapis.com/youtube/v3/playlists?part=snippet,status,contentDetails&mine=true&maxResults=50",
-              { headers: { Authorization: `Bearer ${tokens.accessToken}` } }
-            );
-            if (res.ok) {
-              const data = await res.json() as {
-                items?: Array<{
-                  id?: string;
-                  snippet?: { title?: string; publishedAt?: string };
-                  status?: { privacyStatus?: string };
-                  contentDetails?: { itemCount?: number };
-                }>;
-              };
-              for (const item of data.items ?? []) {
-                if (!item.id) continue;
-                const rawPrivacy = item.status?.privacyStatus;
-                const privacy: ChannelPlaylistPrivacy = rawPrivacy === "unlisted" || rawPrivacy === "private"
-                  ? rawPrivacy
-                  : "public";
-                this.store.upsertChannelPlaylist({
-                  id: item.id,
-                  channelId: channel.id,
-                  title: item.snippet?.title?.trim() || "Playlist",
-                  privacy,
-                  itemCount: Number(item.contentDetails?.itemCount ?? 0),
-                  createdAt: item.snippet?.publishedAt
-                });
-              }
-              return this.store.listChannelPlaylists(channel.id);
-            }
+        let tokens = await this.resolveValidTokens(channel);
+        const fetchPlaylists = (accessToken: string) =>
+          this.transport(
+            "https://www.googleapis.com/youtube/v3/playlists?part=snippet,status,contentDetails&mine=true&maxResults=50",
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          );
+        let res = await fetchPlaylists(tokens.accessToken);
+        if (res.status === 401) {
+          tokens = await this.resolveValidTokens(channel, { forceRefresh: true });
+          res = await fetchPlaylists(tokens.accessToken);
+        }
+        if (res.ok) {
+          const data = await res.json() as {
+            items?: Array<{
+              id?: string;
+              snippet?: { title?: string; publishedAt?: string };
+              status?: { privacyStatus?: string };
+              contentDetails?: { itemCount?: number };
+            }>;
+          };
+          for (const item of data.items ?? []) {
+            if (!item.id) continue;
+            const rawPrivacy = item.status?.privacyStatus;
+            const privacy: ChannelPlaylistPrivacy = rawPrivacy === "unlisted" || rawPrivacy === "private"
+              ? rawPrivacy
+              : "public";
+            this.store.upsertChannelPlaylist({
+              id: item.id,
+              channelId: channel.id,
+              title: item.snippet?.title?.trim() || "Playlist",
+              privacy,
+              itemCount: Number(item.contentDetails?.itemCount ?? 0),
+              createdAt: item.snippet?.publishedAt
+            });
           }
+          return this.store.listChannelPlaylists(channel.id);
         }
       } catch {
         // Offline or unreachable — fall back gracefully to cached playlists.
@@ -1134,17 +1242,24 @@ export class YouTubeHubService {
     if (!channel.permissions.upload) throw new WorkspaceError(403, "missing_upload_permission");
 
     const language = this.store.getSettings().language;
-    let hasLiveToken = false;
-    if (channel.vaultRef && this.vault.status.available) {
-      try {
-        const raw = await this.vault.get(channel.vaultRef);
-        hasLiveToken = Boolean(raw);
-      } catch {
-        hasLiveToken = false;
-      }
-    }
+    try {
+      await this.resolveValidTokens(channel);
+    } catch (err) {
+      const code = err instanceof WorkspaceError ? err.code : "missing_oauth_token";
+      const isExpiredOrRefreshFailed =
+        code === "oauth_token_expired" || code === "oauth_token_refresh_failed";
+      const message = isExpiredOrRefreshFailed
+        ? (language === "tr"
+          ? "YouTube oturumu yenilenemedi (süresi dolmuş veya iptal edilmiş). Lütfen kanalı Yeniden Bağla ile yenileyin."
+          : "Could not refresh the YouTube session (expired or revoked). Please reconnect the channel.")
+        : code === "oauth_client_not_configured"
+          ? (language === "tr"
+            ? "Google OAuth istemcisi yapılandırılmamış. Lütfen Ayarlar'dan OAuth bilgilerini ekleyin."
+            : "Google OAuth client is not configured. Please add OAuth credentials in Settings.")
+          : (language === "tr"
+            ? "Canlı YouTube yüklemesi için geçerli OAuth oturumu gerekli. Lütfen kanalı yeniden bağlayın."
+            : "A live YouTube OAuth session is required to upload. Please reconnect your channel.");
 
-    if (!hasLiveToken || channel.status !== "connected") {
       return this.store.createJob({
         projectId,
         projectTitle: project.title,
@@ -1155,11 +1270,11 @@ export class YouTubeHubService {
         queueReason: null,
         status: "failed",
         progress: 0,
-        stage: language === "tr" ? "OAuth bağlantısı gerekli" : "OAuth connection required",
-        error: "missing_oauth_token",
-        message: language === "tr"
-          ? "Canlı YouTube yüklemesi için geçerli OAuth oturumu gerekli. Lütfen kanalı yeniden bağlayın."
-          : "A live YouTube OAuth session is required to upload. Please reconnect your channel."
+        stage: isExpiredOrRefreshFailed
+          ? (language === "tr" ? "OAuth oturumu yenilenemedi" : "OAuth session refresh failed")
+          : (language === "tr" ? "OAuth bağlantısı gerekli" : "OAuth connection required"),
+        error: code,
+        message
       });
     }
 
@@ -1183,6 +1298,25 @@ export class YouTubeHubService {
         message: language === "tr"
           ? "Yüklemeden önce Timeline adımından bir MP4 render alın."
           : "Render an MP4 export from the Timeline step before uploading."
+      });
+    }
+
+    if (!readyExport.filePath || !existsSync(readyExport.filePath)) {
+      return this.store.createJob({
+        projectId,
+        projectTitle: project.title,
+        channelId: channel.id,
+        kind: "publish",
+        resourceClass: "light",
+        conflictKey: `project:${projectId}:publish`,
+        queueReason: null,
+        status: "failed",
+        progress: 0,
+        stage: language === "tr" ? "Render dosyası bulunamadı" : "Export file not found",
+        error: "export_file_missing",
+        message: language === "tr"
+          ? "Seçilen MP4 dosyası diskte bulunamadı. Lütfen Timeline adımından yeniden render alın."
+          : "The selected MP4 export file was not found on disk. Please re-render from the Timeline step."
       });
     }
 

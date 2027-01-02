@@ -308,7 +308,7 @@ export async function handleV2Route(
       return true;
     }
     if (method === "PATCH") {
-      const input = updateProjectSchema.parse(await ctx.readJson(256 * 1024));
+      const input = updateProjectSchema.parse(await ctx.readJson(32 * 1024 * 1024));
       const existing = ctx.store.getProject(projectId);
       if (!existing) throw new WorkspaceError(404, "project_not_found");
       if (input.segments !== undefined) {
@@ -525,11 +525,52 @@ export async function handleV2Route(
     const mediaId = decodeURIComponent(deleteMediaMatch[2]!);
     const result = ctx.store.deleteMediaLifecycle(projectId, mediaId);
     if (!result) throw new WorkspaceError(404, "media_not_found");
+    const pathsToRemove = new Set<string>();
     for (const removed of result.deletedMedia) {
-      await ctx.workspace.removeMediaFile(removed.filePath);
-      await ctx.workspace.removeMediaFile(ctx.workspace.getThumbPath(projectId, removed.id));
+      if (removed.filePath) pathsToRemove.add(removed.filePath);
+      pathsToRemove.add(ctx.workspace.getThumbPath(projectId, removed.id));
     }
-    ctx.sendJson(200, { ok: true, deletedMediaIds: result.deletedMediaIds });
+    for (const exp of result.deletedExports) {
+      if (exp.filePath) pathsToRemove.add(exp.filePath);
+    }
+    const fileErrors: string[] = [];
+    for (const targetPath of pathsToRemove) {
+      const removedFile = await ctx.workspace.removeMediaFile(targetPath, { projectId });
+      if (removedFile.error) fileErrors.push(removedFile.error);
+    }
+    ctx.sendJson(200, {
+      ok: true,
+      deletedMediaId: mediaId,
+      deletedMediaIds: result.deletedMediaIds,
+      deletedExportIds: result.deletedExportIds,
+      fileErrors
+    });
+    return true;
+  }
+
+  const deleteExportMatch = /^\/api\/v2\/projects\/([^/]+)\/exports\/([^/]+)$/.exec(path);
+  if (deleteExportMatch && method === "DELETE") {
+    const projectId = decodeURIComponent(deleteExportMatch[1]!);
+    const exportId = decodeURIComponent(deleteExportMatch[2]!);
+    const result = ctx.store.deleteExportLifecycle(projectId, exportId);
+    if (!result) throw new WorkspaceError(404, "export_not_found");
+    const pathsToRemove = new Set<string>();
+    if (result.deletedExport.filePath) pathsToRemove.add(result.deletedExport.filePath);
+    for (const removed of result.deletedMedia) {
+      if (removed.filePath) pathsToRemove.add(removed.filePath);
+      pathsToRemove.add(ctx.workspace.getThumbPath(projectId, removed.id));
+    }
+    const fileErrors: string[] = [];
+    for (const targetPath of pathsToRemove) {
+      const removedFile = await ctx.workspace.removeMediaFile(targetPath, { projectId });
+      if (removedFile.error) fileErrors.push(removedFile.error);
+    }
+    ctx.sendJson(200, {
+      ok: true,
+      deletedExportId: exportId,
+      deletedMediaIds: result.deletedMediaIds,
+      fileErrors
+    });
     return true;
   }
 

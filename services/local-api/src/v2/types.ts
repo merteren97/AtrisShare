@@ -387,6 +387,13 @@ export const youtubePackageSchema = z.object({
   relatedVideoTitle: z.string().max(200).default("")
 }).strict();
 
+export const youtubePackagePatchSchema = youtubePackageSchema.extend({
+  thumbnailDataUrl: z.string().max(6_291_456).nullable().optional(),
+  thumbnailOptions: z.array(thumbnailOptionSchema).max(12).optional()
+}).strict();
+
+export type YouTubePackagePatch = z.infer<typeof youtubePackagePatchSchema>;
+
 export interface V2Media {
   id: string;
   projectId: string;
@@ -446,6 +453,7 @@ export interface V2Export {
   projectId: string;
   label: string;
   filePath: string;
+  fileExists?: boolean;
   aspectRatio: AspectRatio;
   bytes: number;
   durationSec: number;
@@ -575,7 +583,7 @@ export const updateProjectSchema = z.object({
   format: projectFormatSchema.optional(),
   aspectRatio: aspectRatioSchema.optional(),
   channelId: z.string().trim().min(1).max(120).nullable().optional(),
-  youtubePackage: youtubePackageSchema.optional(),
+  youtubePackage: youtubePackagePatchSchema.optional(),
   segments: z.array(segmentInputSchema).max(100).optional()
 }).strict();
 

@@ -35,6 +35,7 @@ import type {
   ThumbnailOption,
   TimelineLintResult,
   TimelineSegment,
+  UpdateProjectPatch,
   UpdateProgressPayload,
   V2Blueprint,
   V2Revision,
@@ -410,10 +411,11 @@ function normalizeSegment(
   };
 }
 
-function normalizeExport(raw: ExportItem & { bytes?: number }): ExportItem {
+function normalizeExport(raw: ExportItem & { bytes?: number; fileExists?: boolean }): ExportItem {
   return {
     ...raw,
-    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0)
+    sizeBytes: typeof raw.sizeBytes === "number" ? raw.sizeBytes : (raw.bytes ?? 0),
+    fileExists: typeof raw.fileExists === "boolean" ? raw.fileExists : true
   };
 }
 
@@ -723,15 +725,7 @@ export async function getProject(projectId: string): Promise<ProjectDetail> {
 
 export async function updateProject(
   projectId: string,
-  patch: Partial<{
-    title: string;
-    format: ProjectFormat;
-    pace: PaceMode;
-    targetClips: number;
-    channelId: string | null;
-    segments: TimelineSegment[];
-    youtubePackage: YouTubePackage;
-  }>
+  patch: UpdateProjectPatch
 ): Promise<ProjectDetail> {
   const wirePatch: Record<string, unknown> = {};
   if (patch.title !== undefined) wirePatch.title = patch.title;
@@ -766,6 +760,26 @@ export async function deleteProject(projectId: string): Promise<void> {
   await apiRequest<void>(`/api/v2/projects/${encodeURIComponent(projectId)}`, {
     method: "DELETE"
   });
+}
+
+export async function deleteExport(
+  projectId: string,
+  exportId: string
+): Promise<{
+  ok: boolean;
+  deletedExportId: string;
+  deletedMediaIds: string[];
+  fileErrors?: string[];
+}> {
+  return apiRequest<{
+    ok: boolean;
+    deletedExportId: string;
+    deletedMediaIds: string[];
+    fileErrors?: string[];
+  }>(
+    `/api/v2/projects/${encodeURIComponent(projectId)}/exports/${encodeURIComponent(exportId)}`,
+    { method: "DELETE" }
+  );
 }
 
 /* ── Media API ── */

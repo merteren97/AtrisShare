@@ -109,6 +109,9 @@ export interface Dictionary {
     draftsCount: string;
     lastChecked: string;
     checkConnection: string;
+    reconnectButton: string;
+    expiredHint: string;
+    missingPermissionsHint: string;
     disconnectChannel: string;
     deleteChannel: string;
     enterStudio: string;
@@ -626,6 +629,15 @@ export interface Dictionary {
       noChannelWarning: string;
       selectRenderWarning: string;
       pinnedCommentTitle: string;
+      deleteExport: string;
+      deleteExportConfirm: string;
+      exportDeleted: string;
+      fileMissing: string;
+      fileMissingHint: string;
+      checkChannelButton: string;
+      reconnectChannelButton: string;
+      channelExpiredNotice: string;
+      channelDisconnectedNotice: string;
     };
   };
   settings: {
@@ -823,6 +835,9 @@ const tr: Dictionary = {
     draftsCount: "taslak",
     lastChecked: "Son kontrol",
     checkConnection: "Kontrol Et",
+    reconnectButton: "Yeniden Bağla",
+    expiredHint: "Oturum süresi doldu. Yeniden bağlandığında projelerin ve blueprint'lerin korunur.",
+    missingPermissionsHint: "Bazı YouTube izinleri eksik. Yeniden bağlanarak izinleri güncelleyebilirsin.",
     disconnectChannel: "Bağlantıyı Kes",
     deleteChannel: "Kanalı Sil",
     enterStudio: "Stüdyoya Gir",
@@ -1339,7 +1354,16 @@ const tr: Dictionary = {
       noReceipts: "Henüz yayın kaydı yok.",
       noChannelWarning: "Yayınlamak için önce Kanal Merkezi'nden bir YouTube kanalı bağlayın.",
       selectRenderWarning: "En az bir MP4 çıktısı seçin.",
-      pinnedCommentTitle: "Sabit Yorum"
+      pinnedCommentTitle: "Sabit Yorum",
+      deleteExport: "Çıktıyı Sil",
+      deleteExportConfirm: "Bu üretilen video dosyası diskten ve yayın listenden kalıcı olarak silinecek. Devam edilsin mi?",
+      exportDeleted: "Üretilen video diskten ve listeden silindi.",
+      fileMissing: "Dosya bulunamadı",
+      fileMissingHint: "Bu çıktının video dosyası diskte bulunamadı; kaydı silebilirsin.",
+      checkChannelButton: "Oturumu Yenile",
+      reconnectChannelButton: "Yeniden Bağla",
+      channelExpiredNotice: "Bu kanalın YouTube oturumu süresi doldu. Önce Oturumu Yenile'yi dene veya Yeniden Bağla ile tekrar giriş yap.",
+      channelDisconnectedNotice: "Canlı yükleme için geçerli bir YouTube bağlantısı gerekli. Kanalı yeniden bağla."
     }
   },
   settings: {
@@ -1537,6 +1561,9 @@ const en: Dictionary = {
     draftsCount: "drafts",
     lastChecked: "Last checked",
     checkConnection: "Check",
+    reconnectButton: "Reconnect",
+    expiredHint: "Session expired. Reconnecting preserves all your projects and blueprints.",
+    missingPermissionsHint: "Some YouTube permissions are missing. Reconnect to update permissions.",
     disconnectChannel: "Disconnect",
     deleteChannel: "Delete Channel",
     enterStudio: "Enter Studio",
@@ -2053,7 +2080,16 @@ const en: Dictionary = {
       noReceipts: "No publish records yet.",
       noChannelWarning: "Connect a YouTube channel from the Channel Hub first.",
       selectRenderWarning: "Select at least one MP4 export.",
-      pinnedCommentTitle: "Pinned Comment"
+      pinnedCommentTitle: "Pinned Comment",
+      deleteExport: "Delete Output",
+      deleteExportConfirm: "This rendered video file will be permanently deleted from disk and the publish list. Continue?",
+      exportDeleted: "Rendered video deleted from disk and list.",
+      fileMissing: "File missing",
+      fileMissingHint: "This output's video file is missing on disk; you can delete this entry.",
+      checkChannelButton: "Refresh Session",
+      reconnectChannelButton: "Reconnect",
+      channelExpiredNotice: "This channel's YouTube session expired. Try Refresh Session or sign in again with Reconnect.",
+      channelDisconnectedNotice: "A valid YouTube connection is required for live upload. Reconnect the channel."
     }
   },
   settings: {

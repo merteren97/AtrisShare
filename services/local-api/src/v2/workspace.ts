@@ -4,7 +4,7 @@ import { createReadStream, createWriteStream, existsSync, readdirSync, statSync 
 import { copyFile, mkdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { basename, delimiter, extname, join, resolve } from "node:path";
+import { basename, delimiter, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { V2Store } from "./store.js";
@@ -669,12 +669,46 @@ export class WorkspaceManager {
     });
   }
 
-  async removeMediaFile(filePath: string): Promise<void> {
-    try {
-      if (existsSync(filePath)) await unlink(filePath);
-    } catch {
-      // Ignore missing/locked files on delete
+  isManagedProjectFile(projectId: string, filePath: string): boolean {
+    if (!filePath || !filePath.trim()) return false;
+    const dirs = this.getProjectDirs(projectId);
+    const normalize = (p: string) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
+    const root = normalize(dirs.root);
+    const target = normalize(filePath);
+    const rel = relative(root, target);
+    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  }
+
+  async removeMediaFile(
+    filePath: string,
+    options?: { projectId?: string }
+  ): Promise<{ deleted: boolean; skippedUnmanaged?: boolean; error?: string }> {
+    if (options?.projectId && !this.isManagedProjectFile(options.projectId, filePath)) {
+      return { deleted: false, skippedUnmanaged: true };
     }
+    if (!existsSync(filePath)) {
+      return { deleted: false };
+    }
+    const retryableCodes = new Set(["EBUSY", "EPERM", "EACCES"]);
+    const backoffs = [80, 160, 320];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        await unlink(filePath);
+        return { deleted: true };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === "ENOENT") {
+          return { deleted: false };
+        }
+        if (attempt < backoffs.length && code && retryableCodes.has(code)) {
+          await new Promise(resolveWait => setTimeout(resolveWait, backoffs[attempt]));
+          continue;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return { deleted: false, error: message };
+      }
+    }
+    return { deleted: false };
   }
 }
 

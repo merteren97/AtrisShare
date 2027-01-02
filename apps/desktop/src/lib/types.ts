@@ -295,6 +295,7 @@ export interface YouTubePackage {
 
 export interface ExportItem {
   hasTimeline?:boolean;
+  fileExists?: boolean;
   id: string;
   projectId: string;
   label: string;
@@ -350,6 +351,24 @@ export interface ProjectSummary {
   createdAt: string;
   updatedAt: string;
 }
+
+export type YouTubePackagePatch = Omit<
+  YouTubePackage,
+  "thumbnailDataUrl" | "thumbnailOptions"
+> & {
+  thumbnailDataUrl?: string | null;
+  thumbnailOptions?: ThumbnailOption[];
+};
+
+export type UpdateProjectPatch = Partial<{
+  title: string;
+  format: ProjectFormat;
+  pace: PaceMode;
+  targetClips: number;
+  channelId: string | null;
+  segments: TimelineSegment[];
+  youtubePackage: YouTubePackagePatch;
+}>;
 
 export interface ProjectDetail {
   id: string;

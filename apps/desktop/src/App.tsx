@@ -32,6 +32,7 @@ import {
   createLocalYouTubeChannel,
   createProject,
   createRevision,
+  deleteExport,
   deleteMedia,
   deleteProject,
   deleteRevision,
@@ -88,12 +89,11 @@ import type {
   StudioLayoutMode,
   StudioStep,
   ThemeMode,
-  TimelineSegment,
   ToastMessage,
+  UpdateProjectPatch,
   UpdateStatus,
   WhisperModelId,
-  YouTubeHubState,
-  YouTubePackage
+  YouTubeHubState
 } from "./lib/types.ts";
 
 function resolveTheme(mode: ThemeMode): "dark" | "light" {
@@ -1034,16 +1034,7 @@ export function App() {
     };
   }, [bootState, handleQuickImportFiles, importFilesIntoProject, importNativePathsFlow]);
 
-  const handleUpdateProject = async (
-    patch: Partial<{
-      title: string;
-      format: ProjectFormat;
-      pace: PaceMode;
-      targetClips: number;
-      segments: TimelineSegment[];
-      youtubePackage: YouTubePackage;
-    }>
-  ) => {
+  const handleUpdateProject = async (patch: UpdateProjectPatch) => {
     if (!activeProject) return;
     try {
       const updated = await updateProject(activeProject.id, patch);
@@ -1052,6 +1043,56 @@ export function App() {
       notify("success", dict.studio.saved);
     } catch (err) {
       notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleDeleteExport = async (exportId: string) => {
+    if (!activeProject) return;
+    try {
+      await deleteExport(activeProject.id, exportId);
+      const updated = await getProject(activeProject.id);
+      setActiveProject(updated);
+      await refreshProjects(selectedChannelId);
+      notify("success", dict.studio.step4.exportDeleted);
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    }
+  };
+
+  const handleCheckChannel = async (channelId: string) => {
+    setBusyAction("check");
+    try {
+      const updated = await checkYouTubeChannel(channelId);
+      setHub(updated);
+      void refreshQueue();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleConnectYouTube = async () => {
+    if (!hub?.clientConfigured) {
+      setOauthModalOpen(true);
+      return;
+    }
+    setBusyAction("connect");
+    const baselineHub = hub;
+    try {
+      const res = await connectYouTubeChannel();
+      if (res.authUrl) {
+        void openExternalUrl(res.authUrl);
+        notify("info", dict.oauth.connectWindowOpened);
+        startOAuthWatcher(baselineHub);
+      } else if (res.message) {
+        notify("info", res.message);
+      }
+      await refreshHub();
+    } catch (err) {
+      notify("error", err instanceof Error ? err.message : dict.errors.generic);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -1513,18 +1554,7 @@ export function App() {
                     projects={allProjects}
                     busyAction={busyAction}
                     onEnterChannel={(id) => void handleEnterChannel(id)}
-                    onCheckChannel={(id) => {
-                      setBusyAction("check");
-                      void checkYouTubeChannel(id)
-                        .then((updated) => {
-                          setHub(updated);
-                          void refreshQueue();
-                        })
-                        .catch((err) =>
-                          notify("error", err instanceof Error ? err.message : dict.errors.generic)
-                        )
-                        .finally(() => setBusyAction(null));
-                    }}
+                    onCheckChannel={(id) => void handleCheckChannel(id)}
                     onDeleteChannel={(id) => {
                       void disconnectYouTubeChannel(id)
                         .then((updated) => setHub(updated))
@@ -1533,29 +1563,7 @@ export function App() {
                         );
                     }}
                     onOpenLocalChannelModal={() => setLocalChannelModalOpen(true)}
-                    onConnectYouTube={() => {
-                      if (!hub?.clientConfigured) {
-                        setOauthModalOpen(true);
-                        return;
-                      }
-                      setBusyAction("connect");
-                      const baselineHub = hub;
-                      void connectYouTubeChannel()
-                        .then((res) => {
-                          if (res.authUrl) {
-                            void openExternalUrl(res.authUrl);
-                            notify("info", dict.oauth.connectWindowOpened);
-                            startOAuthWatcher(baselineHub);
-                          } else if (res.message) {
-                            notify("info", res.message);
-                          }
-                          return refreshHub();
-                        })
-                        .catch((err) =>
-                          notify("error", err instanceof Error ? err.message : dict.errors.generic)
-                        )
-                        .finally(() => setBusyAction(null));
-                    }}
+                    onConnectYouTube={() => void handleConnectYouTube()}
                     onOpenOAuthModal={() => setOauthModalOpen(true)}
                     onChangeWorkspace={() => void handleChangeWorkspace()}
                   />
@@ -1631,6 +1639,10 @@ export function App() {
                         notify("error", err instanceof Error ? err.message : dict.errors.generic);
                       }
                     }}
+                    onDeleteExport={handleDeleteExport}
+                    onCheckChannel={handleCheckChannel}
+                    onConnectYouTube={handleConnectYouTube}
+                    channelActionBusy={busyAction === "check" || busyAction === "connect"}
                     onGenerateAi={handleGenerateAi}
                     onGeneratePackagePart={handleGeneratePackagePart}
                     onRender={handleRender}

@@ -81,6 +81,7 @@ import type {
   AppSettings,
   AspectRatio,
   ChannelPlaylist,
+  ExportItem,
   JobItem,
   Language,
   MediaAnalysisResult,
@@ -101,9 +102,11 @@ import type {
   TimelineLintResult,
   TimelineSegment,
   ToastMessage,
+  UpdateProjectPatch,
   V2Blueprint,
   YouTubeChannel,
-  YouTubePackage
+  YouTubePackage,
+  YouTubePackagePatch
 } from "../lib/types.ts";
 
 const REVISION_PRESETS: RevisionPreset[] = [
@@ -151,20 +154,15 @@ interface StudioViewProps {
   layoutMode: StudioLayoutMode;
   busyAction: string | null;
   onStepChange: (step: StudioStep) => void;
-  onUpdateProject: (
-    patch: Partial<{
-      title: string;
-      format: ProjectFormat;
-      pace: PaceMode;
-      targetClips: number;
-      segments: TimelineSegment[];
-      youtubePackage: YouTubePackage;
-    }>
-  ) => Promise<void>;
+  onUpdateProject: (patch: UpdateProjectPatch) => Promise<void>;
   onProjectUpdated: (project: ProjectDetail) => void;
   onUploadFiles: (files: File[]) => Promise<void>;
   onPickVideos: () => Promise<void>;
   onDeleteMedia: (mediaId: string) => Promise<void>;
+  onDeleteExport: (exportId: string) => Promise<void>;
+  onCheckChannel: (channelId: string) => Promise<void>;
+  onConnectYouTube: () => Promise<void>;
+  channelActionBusy?: boolean;
   onGenerateAi: (payload: {
     format: ProjectFormat;
     targetClips: number;
@@ -213,6 +211,10 @@ export function StudioView({
   onUploadFiles,
   onPickVideos,
   onDeleteMedia,
+  onDeleteExport,
+  onCheckChannel,
+  onConnectYouTube,
+  channelActionBusy = false,
   onGenerateAi,
   onGeneratePackagePart,
   onRender,
@@ -298,6 +300,7 @@ export function StudioView({
 
   // Step 4 Publish state
   const [selectedExportIds, setSelectedExportIds] = useState<string[]>([]);
+  const [deletingExportId, setDeletingExportId] = useState<string | null>(null);
   const [approved, setApproved] = useState(false);
 
   // Revision / Versioning state
@@ -338,12 +341,31 @@ export function StudioView({
       prev && project.segments.some((s) => s.id === prev) ? prev : (project.segments[0]?.id ?? null)
     );
     setSelectedExportIds((prev) => {
-      const valid = prev.filter((id) => project.exports.some((e) => e.id === id));
+      const selectableIds = new Set(
+        project.exports
+          .filter((e) => e.status === "ready" && e.fileExists !== false)
+          .map((e) => e.id)
+      );
+      const valid = prev.filter((id) => selectableIds.has(id));
       if (valid.length > 0) return valid;
-      const latest = project.exports[0];
+      const latest = project.exports.find(
+        (e) => e.status === "ready" && e.fileExists !== false
+      );
       return latest ? [latest.id] : [];
     });
   }, [project.id, project.updatedAt]);
+
+  useEffect(() => {
+    const selectableIds = new Set(
+      project.exports
+        .filter((e) => e.status === "ready" && e.fileExists !== false)
+        .map((e) => e.id)
+    );
+    setSelectedExportIds((prev) => {
+      const next = prev.filter((id) => selectableIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [project.exports]);
 
   useEffect(() => {
     const el = videoRef.current;
@@ -438,7 +460,16 @@ export function StudioView({
     };
   }, [effectiveChannelId]);
 
-  const handleRequestDeleteMedia = (media: MediaItem) => {
+  const releaseWorkbenchVideoHandle = async () => {
+    const el = videoRef.current;
+    if (!el || (!el.getAttribute("src") && !el.currentSrc)) return;
+    el.pause();
+    el.removeAttribute("src");
+    el.load();
+    await new Promise((resolve) => window.setTimeout(resolve, 60));
+  };
+
+  const handleRequestDeleteMedia = async (media: MediaItem) => {
     const role = media.role ?? "raw";
     let confirmMsg = dict.studio.step2.confirmDeleteRaw;
     if (role === "raw") {
@@ -460,7 +491,19 @@ export function StudioView({
       confirmMsg = dict.studio.step2.confirmDeleteShort;
     }
     if (!window.confirm(confirmMsg)) return;
-    void onDeleteMedia(media.id);
+    await releaseWorkbenchVideoHandle();
+    await onDeleteMedia(media.id);
+  };
+
+  const handleRequestDeleteExport = async (exp: ExportItem) => {
+    if (!window.confirm(dict.studio.step4.deleteExportConfirm)) return;
+    setDeletingExportId(exp.id);
+    try {
+      await releaseWorkbenchVideoHandle();
+      await onDeleteExport(exp.id);
+    } finally {
+      setDeletingExportId((prev) => (prev === exp.id ? null : prev));
+    }
   };
 
   const selectedMedia: MediaItem | null =
@@ -1055,7 +1098,16 @@ export function StudioView({
   const descHasAngleBracket = /[<>]/.test(pkgDraft.description);
 
   const handleSavePackage = async () => {
-    await onUpdateProject({ youtubePackage: pkgDraft });
+    const {
+      thumbnailOptions: _omitThumbnailOptions,
+      thumbnailDataUrl,
+      ...restPkg
+    } = pkgDraft;
+    const patch: YouTubePackagePatch =
+      thumbnailDataUrl !== project.youtubePackage.thumbnailDataUrl
+        ? { ...restPkg, thumbnailDataUrl }
+        : restPkg;
+    await onUpdateProject({ youtubePackage: patch });
     setPkgDirty(false);
   };
 
@@ -1304,7 +1356,7 @@ export function StudioView({
                           </div>
                           <button
                             type="button"
-                            onClick={() => void onDeleteMedia(m.id)}
+                            onClick={() => void handleRequestDeleteMedia(m)}
                             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--text-muted)] hover:bg-red-500/10 hover:text-red-500"
                             title={dict.studio.step1.remove}
                           >
@@ -4268,25 +4320,37 @@ export function StudioView({
                 ) : (
                   <div className="space-y-2">
                     {project.exports.map((exp) => {
-                      const checked = selectedExportIds.includes(exp.id);
+                      const fileMissing = exp.fileExists === false;
+                      const isDeleting = deletingExportId === exp.id;
+                      const checked = !fileMissing && selectedExportIds.includes(exp.id);
                       return (
-                        <label
+                        <div
                           key={exp.id}
-                          className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border p-3 transition-colors ${
+                          className={`flex items-center justify-between gap-3 rounded-xl border p-3 transition-colors ${
                             checked
                               ? "border-[var(--accent)] bg-[var(--accent-soft)]"
                               : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 hover:border-[var(--border-strong)]"
                           }`}
                         >
-                          <div className="flex min-w-0 items-center gap-3">
+                          <label
+                            className={`flex min-w-0 flex-1 items-center gap-3 ${
+                              fileMissing || isDeleting
+                                ? "cursor-not-allowed opacity-65"
+                                : "cursor-pointer"
+                            }`}
+                          >
                             <input
                               type="checkbox"
                               checked={checked}
-                              onChange={() =>
+                              disabled={fileMissing || isDeleting}
+                              onChange={() => {
+                                if (fileMissing || isDeleting) return;
                                 setSelectedExportIds((prev) =>
-                                  prev.includes(exp.id) ? prev.filter((id) => id !== exp.id) : [...prev, exp.id]
-                                )
-                              }
+                                  prev.includes(exp.id)
+                                    ? prev.filter((id) => id !== exp.id)
+                                    : [...prev, exp.id]
+                                );
+                              }}
                               className="accent-check"
                             />
                             <div className="min-w-0">
@@ -4297,11 +4361,41 @@ export function StudioView({
                                 {exp.aspectRatio} • {formatDuration(exp.durationSec)} • {formatBytes(exp.sizeBytes)}
                               </p>
                             </div>
+                          </label>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {fileMissing ? (
+                              <span
+                                title={dict.studio.step4.fileMissingHint}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300"
+                              >
+                                <AlertTriangle className="h-3 w-3" />
+                                {dict.studio.step4.fileMissing}
+                              </span>
+                            ) : (
+                              <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                                {dict.status[exp.status] || exp.status}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isDeleting}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void handleRequestDeleteExport(exp);
+                              }}
+                              title={dict.studio.step4.deleteExport}
+                              aria-label={dict.studio.step4.deleteExport}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-500 disabled:opacity-50"
+                            >
+                              {isDeleting ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                            </button>
                           </div>
-                          <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
-                            {dict.status[exp.status] || exp.status}
-                          </span>
-                        </label>
+                        </div>
                       );
                     })}
                   </div>
@@ -4323,15 +4417,51 @@ export function StudioView({
                       <div className="flex items-center justify-between gap-2 text-[13px] font-medium">
                         <span className="truncate">{activeChannel.title}</span>
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                             activeChannel.status === "connected"
-                              ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                              : "bg-amber-500/10 text-amber-600 dark:text-amber-400"
+                              ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                              : activeChannel.status === "expired" ||
+                                  activeChannel.status === "missing_permissions"
+                                ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                                : "bg-rose-500/10 text-rose-700 dark:text-rose-400"
                           }`}
                         >
-                          {activeChannel.status === "connected" ? dict.status.connected : dict.status.disconnected}
+                          {dict.status[activeChannel.status] ?? dict.status.disconnected}
                         </span>
                       </div>
+                      {!activeChannel.isLocal && activeChannel.status !== "connected" && (
+                        <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3">
+                          <p className="text-[11.5px] leading-relaxed text-amber-800 dark:text-amber-200">
+                            {activeChannel.status === "expired"
+                              ? dict.studio.step4.channelExpiredNotice
+                              : dict.studio.step4.channelDisconnectedNotice}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={channelActionBusy}
+                              onClick={() => void onCheckChannel(activeChannel.id)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] disabled:opacity-60"
+                            >
+                              {channelActionBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              )}
+                              {dict.studio.step4.checkChannelButton}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={channelActionBusy}
+                              onClick={() => void onConnectYouTube()}
+                              className="btn-crimson inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-semibold disabled:opacity-60"
+                            >
+                              <Link2 className="h-3.5 w-3.5" />
+                              {dict.studio.step4.reconnectChannelButton}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                       <div className="flex flex-wrap gap-1.5">
                         {(
                           [

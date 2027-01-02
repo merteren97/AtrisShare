@@ -370,24 +370,51 @@ export function ChannelHubView({
                       </span>
                     </div>
                   )}
+
+                  {!isLocal &&
+                    (ch.status === "expired" || ch.status === "missing_permissions") && (
+                      <div className="mt-3 flex items-start gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] leading-snug text-amber-700 dark:text-amber-300">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        <span>
+                          {ch.status === "expired"
+                            ? dict.hub.expiredHint
+                            : dict.hub.missingPermissionsHint}
+                        </span>
+                      </div>
+                    )}
                 </div>
 
                 {/* Bottom Actions */}
-                <div className="mt-5 flex items-center gap-2 pt-3.5 border-t border-[var(--border-subtle)]">
+                <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-3.5">
                   <button
                     type="button"
                     disabled={busyAction === "check"}
                     onClick={() => onCheckChannel(ch.id)}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-60"
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-60"
                   >
                     <RefreshCw className={`h-3 w-3 ${busyAction === "check" ? "animate-spin" : ""}`} />
                     {dict.hub.checkConnection}
                   </button>
 
+                  {!isLocal &&
+                    (ch.status === "expired" ||
+                      ch.status === "missing_permissions" ||
+                      ch.status === "disconnected") && (
+                      <button
+                        type="button"
+                        disabled={busyAction === "connect" || busyAction === "check"}
+                        onClick={onConnectYouTube}
+                        className="flex items-center justify-center gap-1.5 rounded-xl border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-[12px] font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 disabled:opacity-60 dark:text-amber-300"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        {dict.hub.reconnectButton}
+                      </button>
+                    )}
+
                   <button
                     type="button"
                     onClick={() => onEnterChannel(ch.id)}
-                    className="btn-crimson flex flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-[12.5px] font-semibold"
+                    className="btn-crimson flex min-w-[120px] flex-1 items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-[12.5px] font-semibold"
                   >
                     {dict.hub.enterStudio}
                     <ArrowRight className="h-3.5 w-3.5" />

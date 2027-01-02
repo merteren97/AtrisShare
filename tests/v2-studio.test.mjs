@@ -2770,4 +2770,224 @@ describe("AtrisShare v2 backend API", () => {
     assert.ok(readyExport);
     assert.ok(readyExport.bytes > 1000);
   });
+
+  it("allows >300 KB youtubePackage PATCH and preserves thumbnails on lean PATCH", async () => {
+    const { origin, token } = await boot();
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Large Package Test",
+      format: "shorts"
+    })).json();
+
+    const largeThumbDataUrl = `data:image/png;base64,${"A".repeat(400_000)}`;
+    const thumbOption = {
+      id: "thumb-large-1",
+      label: "Large Option",
+      style: "custom",
+      dataUrl: largeThumbDataUrl
+    };
+
+    const bigPatchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      youtubePackage: {
+        title: "Large Thumb Title",
+        description: "desc",
+        tags: ["test"],
+        isShorts: true,
+        privacyStatus: "private",
+        publishAt: null,
+        categoryId: "22",
+        thumbnailDataUrl: largeThumbDataUrl,
+        thumbnailOptions: [thumbOption]
+      }
+    });
+    assert.equal(bigPatchRes.status, 200);
+    const afterBig = await bigPatchRes.json();
+    assert.equal(afterBig.youtubePackage.thumbnailDataUrl, largeThumbDataUrl);
+    assert.equal(afterBig.youtubePackage.thumbnailOptions.length, 1);
+    assert.equal(afterBig.youtubePackage.thumbnailOptions[0].id, "thumb-large-1");
+
+    // Lean PATCH omitting thumbnailOptions & thumbnailDataUrl must preserve existing thumbnails
+    const leanPatchRes = await request(origin, token, "PATCH", `/api/v2/projects/${project.id}`, {
+      youtubePackage: {
+        title: "Updated Title Only",
+        description: "updated desc",
+        tags: ["test", "lean"],
+        isShorts: true,
+        privacyStatus: "unlisted",
+        publishAt: null,
+        categoryId: "22"
+      }
+    });
+    assert.equal(leanPatchRes.status, 200);
+    const afterLean = await leanPatchRes.json();
+    assert.equal(afterLean.youtubePackage.title, "Updated Title Only");
+    assert.equal(afterLean.youtubePackage.privacyStatus, "unlisted");
+    assert.equal(afterLean.youtubePackage.thumbnailDataUrl, largeThumbDataUrl);
+    assert.equal(afterLean.youtubePackage.thumbnailOptions.length, 1);
+    assert.equal(afterLean.youtubePackage.thumbnailOptions[0].id, "thumb-large-1");
+  });
+
+  it("deletes matching export and managed mp4 when deleting produced media", async () => {
+    const { dir, origin, token } = await boot();
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Delete Produced Media Test",
+      format: "long"
+    })).json();
+
+    const dbPath = join(dir, "v2-studio.sqlite");
+    const store = new V2Store(dbPath, join(dir, "workspace"));
+    const workspace = new WorkspaceManager(store);
+    try {
+      const dirs = await workspace.ensureProjectDirs(project.id);
+      const exportFile = join(dirs.exports, "produced-video.mp4");
+      await writeFile(exportFile, Buffer.from("PRODUCED_VIDEO_BYTES"));
+
+      const produced = store.addMedia({
+        id: "media-produced-1",
+        projectId: project.id,
+        filename: "produced-video.mp4",
+        originalName: "produced-video.mp4",
+        filePath: exportFile,
+        mimeType: "video/mp4",
+        bytes: 20,
+        durationSec: 12,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        hasAudio: true,
+        role: "produced"
+      });
+
+      const exp = store.addExport({
+        id: "exp-produced-1",
+        projectId: project.id,
+        label: "Produced Export",
+        filePath: exportFile,
+        aspectRatio: "16:9",
+        bytes: 20,
+        durationSec: 12,
+        segmentIds: [],
+        status: "ready",
+        error: null
+      });
+
+      assert.equal(store.listExports(project.id)[0].fileExists, true);
+
+      const delRes = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/media/${produced.id}`);
+      assert.equal(delRes.status, 200);
+      const body = await delRes.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.deletedMediaId, produced.id);
+      assert.deepEqual(body.deletedExportIds, [exp.id]);
+      assert.deepEqual(body.fileErrors, []);
+
+      assert.equal(store.listExports(project.id).length, 0);
+      await assert.rejects(() => readFile(exportFile));
+    } finally {
+      store.close();
+    }
+  });
+
+  it("deletes export, matching produced media, and managed file via DELETE /exports/:id, and guards unmanaged files", async () => {
+    const { dir, origin, token } = await boot();
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Delete Export Endpoint Test",
+      format: "long"
+    })).json();
+
+    const dbPath = join(dir, "v2-studio.sqlite");
+    const store = new V2Store(dbPath, join(dir, "workspace"));
+    const workspace = new WorkspaceManager(store);
+    try {
+      const dirs = await workspace.ensureProjectDirs(project.id);
+      const managedFile = join(dirs.exports, "export-to-delete.mp4");
+      const unmanagedFile = join(dir, "external-keep.mp4");
+      await writeFile(managedFile, Buffer.from("MANAGED_EXPORT_BYTES"));
+      await writeFile(unmanagedFile, Buffer.from("KEEP_ME"));
+
+      assert.equal(workspace.isManagedProjectFile(project.id, managedFile), true);
+      assert.equal(workspace.isManagedProjectFile(project.id, unmanagedFile), false);
+
+      const skipRes = await workspace.removeMediaFile(unmanagedFile, { projectId: project.id });
+      assert.equal(skipRes.deleted, false);
+      assert.equal(skipRes.skippedUnmanaged, true);
+      assert.equal((await readFile(unmanagedFile)).toString(), "KEEP_ME");
+
+      const produced = store.addMedia({
+        id: "media-produced-exp",
+        projectId: project.id,
+        filename: "export-to-delete.mp4",
+        originalName: "export-to-delete.mp4",
+        filePath: managedFile,
+        mimeType: "video/mp4",
+        bytes: 20,
+        durationSec: 15,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        hasAudio: true,
+        role: "produced"
+      });
+
+      const exp = store.addExport({
+        id: "exp-delete-1",
+        projectId: project.id,
+        label: "Export 1",
+        filePath: managedFile,
+        aspectRatio: "16:9",
+        bytes: 20,
+        durationSec: 15,
+        segmentIds: [],
+        status: "ready",
+        error: null
+      });
+
+      const delRes = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/exports/${exp.id}`);
+      assert.equal(delRes.status, 200);
+      const body = await delRes.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.deletedExportId, exp.id);
+      assert.ok(body.deletedMediaIds.includes(produced.id));
+      assert.deepEqual(body.fileErrors, []);
+
+      assert.equal(store.listExports(project.id).length, 0);
+      assert.equal(store.getMedia(project.id, produced.id), null);
+      await assert.rejects(() => readFile(managedFile));
+
+      const missingDel = await request(origin, token, "DELETE", `/api/v2/projects/${project.id}/exports/nonexistent`);
+      assert.equal(missingDel.status, 404);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("reports fileExists: false in listExports when export file is missing from disk", async () => {
+    const { dir, origin, token } = await boot();
+    const project = await (await request(origin, token, "POST", "/api/v2/projects", {
+      title: "Missing Export File Test",
+      format: "shorts"
+    })).json();
+
+    const dbPath = join(dir, "v2-studio.sqlite");
+    const store = new V2Store(dbPath, join(dir, "workspace"));
+    try {
+      const missingPath = join(dir, "workspace", "projects", project.id, "exports", "gone.mp4");
+      store.addExport({
+        id: "exp-missing-1",
+        projectId: project.id,
+        label: "Gone Export",
+        filePath: missingPath,
+        aspectRatio: "9:16",
+        bytes: 123,
+        durationSec: 10,
+        segmentIds: [],
+        status: "ready",
+        error: null
+      });
+      const exportsList = store.listExports(project.id);
+      assert.equal(exportsList.length, 1);
+      assert.equal(exportsList[0].fileExists, false);
+    } finally {
+      store.close();
+    }
+  });
 });

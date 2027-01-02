@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   normalizeBlueprintBlock,
@@ -40,12 +40,18 @@ import {
   type V2YouTubeChannel,
   type WhisperModelId,
   type YouTubePackage,
+  type YouTubePackagePatch,
   type YouTubePermissions
 } from "./types.js";
 
 type Row = Record<string, string | number | null>;
 
 const now = () => new Date().toISOString();
+
+function normalizeFilePath(p: string): string {
+  const resolved = resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 function defaultYouTubePackage(title: string, isShorts: boolean): YouTubePackage {
   return {
@@ -1026,7 +1032,7 @@ export class V2Store {
     channelId?: string | null | undefined;
     format?: ProjectFormat | undefined;
     aspectRatio?: AspectRatio | undefined;
-    youtubePackage?: YouTubePackage | undefined;
+    youtubePackage?: YouTubePackage | YouTubePackagePatch | undefined;
   }): V2ProjectDetail | null {
     const existing = this.db.prepare("SELECT * FROM v2_projects WHERE id = ?").get(id) as Row | undefined;
     if (!existing) return null;
@@ -1034,7 +1040,23 @@ export class V2Store {
     const channelId = patch.channelId !== undefined ? patch.channelId : (existing.channel_id ? String(existing.channel_id) : null);
     const format = patch.format ?? (String(existing.format) as ProjectFormat);
     const aspectRatio = patch.aspectRatio ?? (String(existing.aspect_ratio) as AspectRatio);
-    const pkg = patch.youtubePackage ? JSON.stringify(patch.youtubePackage) : String(existing.youtube_package_json);
+    let pkg = String(existing.youtube_package_json);
+    if (patch.youtubePackage) {
+      const existingPkg = normalizeYouTubePackage(JSON.parse(pkg) as Partial<YouTubePackage>);
+      const mergedPkg: YouTubePackage = {
+        ...existingPkg,
+        ...patch.youtubePackage,
+        thumbnailOptions:
+          patch.youtubePackage.thumbnailOptions === undefined
+            ? existingPkg.thumbnailOptions
+            : patch.youtubePackage.thumbnailOptions,
+        thumbnailDataUrl:
+          patch.youtubePackage.thumbnailDataUrl === undefined
+            ? existingPkg.thumbnailDataUrl
+            : patch.youtubePackage.thumbnailDataUrl
+      };
+      pkg = JSON.stringify(mergedPkg);
+    }
     this.db.prepare(`
       UPDATE v2_projects SET title = ?, channel_id = ?, format = ?, aspect_ratio = ?, youtube_package_json = ?, updated_at = ? WHERE id = ?
     `).run(title, channelId, format, aspectRatio, pkg, now(), id);
@@ -1121,7 +1143,12 @@ export class V2Store {
     return result ? result.deletedMedia[0] ?? null : null;
   }
 
-  deleteMediaLifecycle(projectId: string, mediaId: string): { deletedMedia: V2Media[]; deletedMediaIds: string[] } | null {
+  deleteMediaLifecycle(projectId: string, mediaId: string): {
+    deletedMedia: V2Media[];
+    deletedMediaIds: string[];
+    deletedExports: V2Export[];
+    deletedExportIds: string[];
+  } | null {
     const existing = this.getMedia(projectId, mediaId);
     if (!existing) return null;
 
@@ -1133,8 +1160,35 @@ export class V2Store {
         .run(projectId, mediaId);
       this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
       this.touchProject(projectId);
-      return { deletedMedia: [existing], deletedMediaIds: [existing.id] };
+      return {
+        deletedMedia: [existing],
+        deletedMediaIds: [existing.id],
+        deletedExports: [],
+        deletedExportIds: []
+      };
     }
+
+    const deleteMatchingExports = (mediaList: V2Media[]): { deletedExports: V2Export[]; deletedExportIds: string[] } => {
+      const targetPaths = new Set(
+        mediaList
+          .filter(m => (m.role === "produced" || m.role === "short") && m.filePath)
+          .map(m => normalizeFilePath(m.filePath))
+      );
+      if (targetPaths.size === 0) return { deletedExports: [], deletedExportIds: [] };
+      const exportRows = this.db.prepare("SELECT * FROM v2_exports WHERE project_id = ?").all(projectId) as Row[];
+      const deletedExports: V2Export[] = [];
+      for (const row of exportRows) {
+        const expPath = row.file_path ? String(row.file_path) : "";
+        if (expPath && targetPaths.has(normalizeFilePath(expPath))) {
+          this.db.prepare("DELETE FROM v2_exports WHERE project_id = ? AND id = ?").run(projectId, String(row.id));
+          deletedExports.push(this.exportFromRow(row));
+        }
+      }
+      return {
+        deletedExports,
+        deletedExportIds: deletedExports.map(e => e.id)
+      };
+    };
 
     if (existing.role === "produced") {
       // Cascade delete child Shorts + segments referencing either the produced video or any child Short.
@@ -1154,16 +1208,56 @@ export class V2Store {
         this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, child.id);
       }
       this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
+      const { deletedExports, deletedExportIds } = deleteMatchingExports(allDeleted);
       this.touchProject(projectId);
-      return { deletedMedia: allDeleted, deletedMediaIds: allIds };
+      return { deletedMedia: allDeleted, deletedMediaIds: allIds, deletedExports, deletedExportIds };
     }
 
     // role === "short"
     this.db.prepare("DELETE FROM v2_segments WHERE project_id = ? AND (media_id = ? OR parent_media_id = ?)")
       .run(projectId, mediaId, mediaId);
     this.db.prepare("DELETE FROM v2_media WHERE project_id = ? AND id = ?").run(projectId, mediaId);
+    const { deletedExports, deletedExportIds } = deleteMatchingExports([existing]);
     this.touchProject(projectId);
-    return { deletedMedia: [existing], deletedMediaIds: [existing.id] };
+    return { deletedMedia: [existing], deletedMediaIds: [existing.id], deletedExports, deletedExportIds };
+  }
+
+  deleteExportLifecycle(projectId: string, exportId: string): {
+    deletedExport: V2Export;
+    deletedMedia: V2Media[];
+    deletedMediaIds: string[];
+  } | null {
+    const row = this.db.prepare("SELECT * FROM v2_exports WHERE id = ? AND project_id = ?").get(exportId, projectId) as Row | undefined;
+    if (!row) return null;
+    const deletedExport = this.exportFromRow(row);
+    this.db.prepare("DELETE FROM v2_exports WHERE id = ? AND project_id = ?").run(exportId, projectId);
+
+    const mediaById = new Map<string, V2Media>();
+    if (deletedExport.filePath) {
+      const targetNorm = normalizeFilePath(deletedExport.filePath);
+      const mediaRows = this.db.prepare(
+        "SELECT * FROM v2_media WHERE project_id = ? AND role IN ('produced', 'short')"
+      ).all(projectId) as Row[];
+      for (const mRow of mediaRows) {
+        const mPath = mRow.file_path ? String(mRow.file_path) : "";
+        if (!mPath || normalizeFilePath(mPath) !== targetNorm) continue;
+        const mId = String(mRow.id);
+        if (mediaById.has(mId)) continue;
+        const cascade = this.deleteMediaLifecycle(projectId, mId);
+        if (!cascade) continue;
+        for (const dm of cascade.deletedMedia) {
+          mediaById.set(dm.id, dm);
+        }
+      }
+    }
+
+    this.touchProject(projectId);
+    const deletedMedia = Array.from(mediaById.values());
+    return {
+      deletedExport,
+      deletedMedia,
+      deletedMediaIds: deletedMedia.map(m => m.id)
+    };
   }
 
   // ---- Segments ----
@@ -1421,22 +1515,28 @@ export class V2Store {
   }
 
   // ---- Exports ----
-  listExports(projectId: string): V2Export[] {
-    const rows = this.db.prepare("SELECT * FROM v2_exports WHERE project_id = ? ORDER BY created_at DESC").all(projectId) as Row[];
-    return rows.map(r => ({
+  private exportFromRow(r: Row): V2Export {
+    const filePath = String(r.file_path);
+    return {
       id: String(r.id),
       projectId: String(r.project_id),
       label: String(r.label),
-      filePath: String(r.file_path),
+      filePath,
+      fileExists: Boolean(filePath && existsSync(filePath)),
       aspectRatio: String(r.aspect_ratio) as AspectRatio,
       bytes: Number(r.bytes),
       durationSec: Number(r.duration_sec),
-      hasTimeline:Boolean(r.timeline_json),
+      hasTimeline: Boolean(r.timeline_json),
       segmentIds: JSON.parse(String(r.segment_ids_json)) as string[],
       status: String(r.status) as "ready" | "failed",
       error: r.error ? String(r.error) : null,
       createdAt: String(r.created_at)
-    }));
+    };
+  }
+
+  listExports(projectId: string): V2Export[] {
+    const rows = this.db.prepare("SELECT * FROM v2_exports WHERE project_id = ? ORDER BY created_at DESC").all(projectId) as Row[];
+    return rows.map(r => this.exportFromRow(r));
   }
 
   retentionLink(projectId:string, videoId:string, exportId?:string|null) {
