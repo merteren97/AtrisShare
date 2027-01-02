@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream, existsSync, readdirSync, statSync } from "node:fs";
-import { copyFile, mkdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { homedir } from "node:os";
 import { basename, delimiter, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -13,6 +13,7 @@ import { listInstalledWhisperModels } from "./media-analyzer.js";
 
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_CUSTOM_THUMB_BYTES = 4 * 1024 * 1024; // 4 MiB
+const YOUTUBE_THUMB_TARGET_BYTES = 1_900_000; // Safely under YouTube's 2 MiB (2_097_152) limit
 const CUSTOM_THUMB_DATA_URL_RE = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/;
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -359,17 +360,105 @@ export class WorkspaceManager {
     return this.store.updateProject(project.id, { youtubePackage: nextPkg })!;
   }
 
-  saveCustomThumbnail(
+  async compressThumbnailToLimit(
+    buf: Buffer,
+    workDir: string,
+    mimeExt = "jpeg"
+  ): Promise<{ buffer: Buffer; mime: string }> {
+    const normalizedExt = mimeExt.toLowerCase();
+    const originalMime =
+      normalizedExt === "png"
+        ? "image/png"
+        : normalizedExt === "webp"
+          ? "image/webp"
+          : normalizedExt === "svg+xml"
+            ? "image/svg+xml"
+            : "image/jpeg";
+
+    if (buf.length <= YOUTUBE_THUMB_TARGET_BYTES && normalizedExt !== "svg+xml") {
+      return { buffer: buf, mime: originalMime };
+    }
+
+    await mkdir(workDir, { recursive: true });
+    const fileExt =
+      normalizedExt === "png"
+        ? "png"
+        : normalizedExt === "webp"
+          ? "webp"
+          : normalizedExt === "svg+xml"
+            ? "svg"
+            : "jpg";
+    const stamp = randomUUID().slice(0, 8);
+    const inPath = join(workDir, `thumb-in-${stamp}.${fileExt}`);
+    const outPath = join(workDir, `thumb-out-${stamp}.jpg`);
+
+    try {
+      await writeFile(inPath, buf);
+      for (const quality of [3, 5, 7, 10, 14]) {
+        const ok = await new Promise<boolean>(resolveCompress => {
+          const args = [
+            "-y",
+            "-i", inPath,
+            "-vf", "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+            "-frames:v", "1",
+            "-q:v", String(quality),
+            outPath
+          ];
+          let child;
+          try {
+            child = spawn(this.getFfmpegBin(), args, { windowsHide: true, stdio: "ignore" });
+          } catch {
+            resolveCompress(false);
+            return;
+          }
+          const timer = setTimeout(() => {
+            child.kill();
+            resolveCompress(false);
+          }, 15_000);
+          child.on("error", () => {
+            clearTimeout(timer);
+            resolveCompress(false);
+          });
+          child.on("close", code => {
+            clearTimeout(timer);
+            if (code !== 0) {
+              resolveCompress(false);
+              return;
+            }
+            try {
+              resolveCompress(existsSync(outPath) && statSync(outPath).size > 0);
+            } catch {
+              resolveCompress(false);
+            }
+          });
+        });
+
+        if (!ok) {
+          break;
+        }
+        const compressed = await readFile(outPath);
+        if (compressed.length > 0 && compressed.length <= YOUTUBE_THUMB_TARGET_BYTES) {
+          return { buffer: compressed, mime: "image/jpeg" };
+        }
+      }
+      return { buffer: buf, mime: originalMime };
+    } finally {
+      await unlink(inPath).catch(() => undefined);
+      await unlink(outPath).catch(() => undefined);
+    }
+  }
+
+  async saveCustomThumbnail(
     projectId: string,
     dataUrl: string,
     label?: string
-  ): { thumbnail: ThumbnailOption; project: V2ProjectDetail } {
+  ): Promise<{ thumbnail: ThumbnailOption; project: V2ProjectDetail }> {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
 
     const trimmed = dataUrl.trim();
     const match = CUSTOM_THUMB_DATA_URL_RE.exec(trimmed);
-    if (!match || !match[2]) {
+    if (!match || !match[1] || !match[2]) {
       throw new WorkspaceError(400, "invalid_thumbnail_data_url");
     }
     const decoded = Buffer.from(match[2], "base64");
@@ -380,11 +469,20 @@ export class WorkspaceManager {
       throw new WorkspaceError(400, "thumbnail_too_large");
     }
 
+    let finalDataUrl = trimmed;
+    if (decoded.length > YOUTUBE_THUMB_TARGET_BYTES) {
+      const dirs = await this.ensureProjectDirs(projectId);
+      const compressed = await this.compressThumbnailToLimit(decoded, dirs.thumbs, match[1]);
+      if (compressed.buffer !== decoded) {
+        finalDataUrl = `data:${compressed.mime};base64,${compressed.buffer.toString("base64")}`;
+      }
+    }
+
     const thumbnail: ThumbnailOption = {
       id: `thumb-${randomUUID().slice(0, 8)}`,
       label: label?.trim().slice(0, 100) || "Custom Thumbnail",
       style: "custom",
-      dataUrl: trimmed
+      dataUrl: finalDataUrl
     };
 
     const updated = this.appendThumbnailOption(project, thumbnail);

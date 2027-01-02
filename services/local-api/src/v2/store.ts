@@ -13,6 +13,7 @@ import {
   type BlueprintSplitMode,
   type ChannelPlaylistPrivacy,
   type ChannelStatus,
+  type ChannelUploadDefaults,
   type ImportMode,
   type JobKind,
   type JobStatus,
@@ -150,6 +151,7 @@ export class V2Store {
         video_count INTEGER,
         status TEXT NOT NULL,
         permissions_json TEXT NOT NULL,
+        upload_defaults_json TEXT,
         vault_ref TEXT,
         last_checked_at TEXT,
         token_expires_at TEXT,
@@ -353,6 +355,7 @@ export class V2Store {
     this.ensureColumn("v2_settings", "update_mode", "TEXT NOT NULL DEFAULT 'notify'");
     this.ensureColumn("v2_settings", "max_heavy_jobs", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("v2_settings", "max_light_jobs", "INTEGER NOT NULL DEFAULT 4");
+    this.ensureColumn("v2_youtube_channels", "upload_defaults_json", "TEXT");
     this.ensureColumn("v2_projects", "channel_id", "TEXT");
     this.ensureColumn("v2_media", "thumb_path", "TEXT");
     this.ensureColumn("v2_media", "role", "TEXT NOT NULL DEFAULT 'raw'");
@@ -500,6 +503,36 @@ export class V2Store {
   }
 
   // ---- YouTube Channels ----
+  private parseUploadDefaults(raw: unknown): ChannelUploadDefaults | null {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<ChannelUploadDefaults> | null;
+      if (!parsed || typeof parsed !== "object") return null;
+      const privacy = parsed.privacyStatus;
+      const privacyStatus: ChannelUploadDefaults["privacyStatus"] =
+        privacy === "private" || privacy === "unlisted" || privacy === "public" || privacy === "scheduled"
+          ? privacy
+          : "private";
+      return {
+        categoryId: typeof parsed.categoryId === "string" && parsed.categoryId.trim() ? parsed.categoryId.trim() : "22",
+        defaultLanguage: typeof parsed.defaultLanguage === "string" && parsed.defaultLanguage.trim().length >= 2
+          ? parsed.defaultLanguage.trim()
+          : "tr",
+        privacyStatus,
+        madeForKids: Boolean(parsed.madeForKids),
+        containsSyntheticMedia: Boolean(parsed.containsSyntheticMedia),
+        defaultTags: Array.isArray(parsed.defaultTags)
+          ? parsed.defaultTags.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map(t => t.trim()).slice(0, 30)
+          : [],
+        defaultPlaylistIds: Array.isArray(parsed.defaultPlaylistIds)
+          ? parsed.defaultPlaylistIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).map(id => id.trim()).slice(0, 10)
+          : []
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private channelFromRow(r: Row): V2YouTubeChannel {
     return {
       id: String(r.id),
@@ -510,6 +543,7 @@ export class V2Store {
       videoCount: r.video_count !== null ? Number(r.video_count) : null,
       status: String(r.status) as ChannelStatus,
       permissions: JSON.parse(String(r.permissions_json)) as YouTubePermissions,
+      uploadDefaults: this.parseUploadDefaults(r.upload_defaults_json),
       lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
       tokenExpiresAt: r.token_expires_at ? String(r.token_expires_at) : null,
       createdAt: String(r.created_at)
@@ -536,6 +570,7 @@ export class V2Store {
     videoCount: number | null;
     status: ChannelStatus;
     permissions: YouTubePermissions;
+    uploadDefaults?: ChannelUploadDefaults | null | undefined;
     vaultRef: string | null;
     lastCheckedAt: string | null;
     tokenExpiresAt: string | null;
@@ -543,26 +578,49 @@ export class V2Store {
     const existing = this.db.prepare("SELECT id, created_at FROM v2_youtube_channels WHERE id = ?").get(input.id) as Row | undefined;
     const createdAt = existing ? String(existing.created_at) : now();
     if (existing) {
-      this.db.prepare(`
-        UPDATE v2_youtube_channels
-        SET title = ?, handle = ?, avatar_url = ?, subscriber_count = ?, video_count = ?,
-            status = ?, permissions_json = ?, vault_ref = ?, last_checked_at = ?, token_expires_at = ?
-        WHERE id = ?
-      `).run(
-        input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
-        input.status, JSON.stringify(input.permissions), input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, input.id
-      );
+      if (input.uploadDefaults === undefined) {
+        this.db.prepare(`
+          UPDATE v2_youtube_channels
+          SET title = ?, handle = ?, avatar_url = ?, subscriber_count = ?, video_count = ?,
+              status = ?, permissions_json = ?, vault_ref = ?, last_checked_at = ?, token_expires_at = ?
+          WHERE id = ?
+        `).run(
+          input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
+          input.status, JSON.stringify(input.permissions), input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, input.id
+        );
+      } else {
+        this.db.prepare(`
+          UPDATE v2_youtube_channels
+          SET title = ?, handle = ?, avatar_url = ?, subscriber_count = ?, video_count = ?,
+              status = ?, permissions_json = ?, upload_defaults_json = ?, vault_ref = ?, last_checked_at = ?, token_expires_at = ?
+          WHERE id = ?
+        `).run(
+          input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
+          input.status, JSON.stringify(input.permissions), input.uploadDefaults ? JSON.stringify(input.uploadDefaults) : null,
+          input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, input.id
+        );
+      }
     } else {
       this.db.prepare(`
         INSERT INTO v2_youtube_channels
-          (id, title, handle, avatar_url, subscriber_count, video_count, status, permissions_json, vault_ref, last_checked_at, token_expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, title, handle, avatar_url, subscriber_count, video_count, status, permissions_json, upload_defaults_json, vault_ref, last_checked_at, token_expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         input.id, input.title, input.handle, input.avatarUrl, input.subscriberCount, input.videoCount,
-        input.status, JSON.stringify(input.permissions), input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, createdAt
+        input.status, JSON.stringify(input.permissions), input.uploadDefaults ? JSON.stringify(input.uploadDefaults) : null,
+        input.vaultRef, input.lastCheckedAt, input.tokenExpiresAt, createdAt
       );
     }
     return this.getChannel(input.id)!;
+  }
+
+  updateChannelDefaults(channelId: string, defaults: ChannelUploadDefaults): V2YouTubeChannel | null {
+    const existing = this.db.prepare("SELECT id FROM v2_youtube_channels WHERE id = ?").get(channelId) as Row | undefined;
+    if (!existing) return null;
+    this.db.prepare("UPDATE v2_youtube_channels SET upload_defaults_json = ? WHERE id = ?")
+      .run(JSON.stringify(defaults), channelId);
+    const updated = this.db.prepare("SELECT * FROM v2_youtube_channels WHERE id = ?").get(channelId) as Row | undefined;
+    return updated ? this.channelFromRow(updated) : null;
   }
 
   deleteChannel(id: string): boolean {
@@ -996,6 +1054,18 @@ export class V2Store {
     const ts = now();
     const pkg = defaultYouTubePackage(input.title, aspectRatio === "9:16");
     const channelId = input.channelId !== undefined ? input.channelId : this.getSettings().activeChannelId;
+    if (channelId) {
+      const ch = this.getChannel(channelId);
+      if (ch?.uploadDefaults) {
+        pkg.categoryId = ch.uploadDefaults.categoryId;
+        pkg.defaultLanguage = ch.uploadDefaults.defaultLanguage;
+        pkg.privacyStatus = ch.uploadDefaults.privacyStatus;
+        pkg.madeForKids = ch.uploadDefaults.madeForKids;
+        pkg.containsSyntheticMedia = ch.uploadDefaults.containsSyntheticMedia;
+        pkg.tags = ch.uploadDefaults.defaultTags.length > 0 ? [...ch.uploadDefaults.defaultTags] : pkg.tags;
+        pkg.playlistIds = [...ch.uploadDefaults.defaultPlaylistIds];
+      }
+    }
     this.db.prepare(`
       INSERT INTO v2_projects (id, title, channel_id, format, aspect_ratio, youtube_package_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)

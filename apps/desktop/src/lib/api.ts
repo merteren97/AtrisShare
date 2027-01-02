@@ -12,6 +12,7 @@ import type {
   BlueprintSplitMode,
   ChannelAnalyticsResponse,
   ChannelPlaylist,
+  ChannelUploadDefaults,
   ChannelVideo,
   ExportItem,
   ImportMode,
@@ -40,6 +41,7 @@ import type {
   V2Blueprint,
   V2Revision,
   WhisperModelId,
+  YouTubeChannel,
   YouTubeHubState,
   YouTubePackage
 } from "./types.ts";
@@ -518,9 +520,24 @@ function normalizeProject(
   };
 }
 
+function normalizeChannel(raw: YouTubeChannel): YouTubeChannel {
+  return {
+    ...raw,
+    uploadDefaults: raw.uploadDefaults ?? null
+  };
+}
+
+function normalizeHub(raw: YouTubeHubState): YouTubeHubState {
+  return {
+    ...raw,
+    channels: Array.isArray(raw.channels) ? raw.channels.map(normalizeChannel) : []
+  };
+}
+
 /* ── YouTube Hub API ── */
 export async function getYouTubeHub(): Promise<YouTubeHubState> {
-  return apiRequest<YouTubeHubState>("/api/v2/youtube/hub");
+  const res = await apiRequest<YouTubeHubState>("/api/v2/youtube/hub");
+  return normalizeHub(res);
 }
 
 export async function saveYouTubeClientJson(clientJson: unknown): Promise<{ clientConfigured: boolean }> {
@@ -538,7 +555,7 @@ export async function createLocalYouTubeChannel(payload: {
     method: "POST",
     body: JSON.stringify(payload)
   });
-  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+  return Array.isArray(res?.channels) ? normalizeHub(res as YouTubeHubState) : getYouTubeHub();
 }
 
 export async function connectYouTubeChannel(): Promise<{ authUrl?: string; state?: string; message?: string }> {
@@ -553,7 +570,7 @@ export async function selectYouTubeChannel(channelId: string): Promise<YouTubeHu
     `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/select`,
     { method: "POST" }
   );
-  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+  return Array.isArray(res?.channels) ? normalizeHub(res as YouTubeHubState) : getYouTubeHub();
 }
 
 export async function checkYouTubeChannel(channelId: string): Promise<YouTubeHubState> {
@@ -561,7 +578,7 @@ export async function checkYouTubeChannel(channelId: string): Promise<YouTubeHub
     `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/check`,
     { method: "POST" }
   );
-  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+  return Array.isArray(res?.channels) ? normalizeHub(res as YouTubeHubState) : getYouTubeHub();
 }
 
 export async function disconnectYouTubeChannel(channelId: string): Promise<YouTubeHubState> {
@@ -569,7 +586,21 @@ export async function disconnectYouTubeChannel(channelId: string): Promise<YouTu
     `/api/v2/youtube/channels/${encodeURIComponent(channelId)}`,
     { method: "DELETE" }
   );
-  return Array.isArray(res?.channels) ? (res as YouTubeHubState) : getYouTubeHub();
+  return Array.isArray(res?.channels) ? normalizeHub(res as YouTubeHubState) : getYouTubeHub();
+}
+
+export async function updateChannelDefaults(
+  channelId: string,
+  defaults: ChannelUploadDefaults
+): Promise<YouTubeChannel> {
+  const res = await apiRequest<YouTubeChannel>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/defaults`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(defaults)
+    }
+  );
+  return normalizeChannel(res);
 }
 
 function normalizeChannelVideo(raw: Partial<ChannelVideo> & Record<string, unknown>): ChannelVideo {

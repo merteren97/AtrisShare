@@ -2655,7 +2655,7 @@ export class AiEngine {
               if (tags.length > 0) nextCliPkg.tags = tags;
               const pinnedVal = asNonEmptyString(p.pinnedComment)?.slice(0, 1000);
               if (pinnedVal) nextCliPkg.pinnedComment = pinnedVal;
-              const thumbBriefVal = asNonEmptyString(p.thumbnailBrief)?.slice(0, 500);
+              const thumbBriefVal = asNonEmptyString(p.thumbnailBrief)?.slice(0, 2000);
               if (thumbBriefVal) nextCliPkg.thumbnailBrief = thumbBriefVal;
               cliPkg = nextCliPkg;
             }
@@ -2805,9 +2805,19 @@ export class AiEngine {
       const applied = options.reviewFirst ? null : this.store.replaceSegments(projectId, generatedSegments);
       const generatedIds = applied?.map(segment => segment.id);
       const savedSegments = applied ?? generatedSegments;
+      const existingPkg = project.youtubePackage;
       const basePackage = buildYouTubePackage(project.title, effectiveFormat, savedSegments.length, language, strategy);
       const youtubePackage: YouTubePackage = {
         ...basePackage,
+        privacyStatus: existingPkg.privacyStatus,
+        publishAt: existingPkg.publishAt,
+        categoryId: existingPkg.categoryId,
+        playlistIds: existingPkg.playlistIds,
+        madeForKids: existingPkg.madeForKids,
+        containsSyntheticMedia: existingPkg.containsSyntheticMedia,
+        defaultLanguage: existingPkg.defaultLanguage,
+        relatedVideoId: existingPkg.relatedVideoId,
+        relatedVideoTitle: existingPkg.relatedVideoTitle,
         ...(cliPkg?.title ? { title: cliPkg.title } : {}),
         ...(cliPkg?.titleOptions ? { titleOptions: cliPkg.titleOptions } : {}),
         ...(cliPkg?.description ? { description: cliPkg.description } : {}),
@@ -3316,7 +3326,7 @@ export class AiEngine {
               }
             }
             if (target === "thumbnails" || target === "all") {
-              const thumbBrief = asNonEmptyString(p.thumbnailBrief)?.slice(0, 500);
+              const thumbBrief = asNonEmptyString(p.thumbnailBrief)?.slice(0, 2000);
               if (thumbBrief) {
                 nextPkg = { ...nextPkg, thumbnailBrief: thumbBrief };
                 usedEngine = cliRes.provider;
@@ -3350,13 +3360,18 @@ export class AiEngine {
       }
 
       if (target === "thumbnails" || target === "all") {
+        const YOUTUBE_THUMB_TARGET_BYTES = 1_900_000;
         const thumbTitle = nextPkg.title || project.title;
         const effectiveBrief = nextPkg.thumbnailBrief || brief;
         const dirs = await this.workspace.ensureProjectDirs(projectId);
         const isShorts = project.aspectRatio === "9:16";
         const scaleFilter = isShorts ? "scale=720:-2" : "scale=1280:-2";
+        const hasExistingFrame = current.thumbnailOptions.some(t => t.style === "frame");
+        // For `thumbnails`, extract at most 1 reference frame (only used as AI reference or fallback).
+        // For `all`, extract 1 reference frame if frame options already exist, otherwise up to 2.
+        const maxFrames = target === "thumbnails" || hasExistingFrame ? 1 : 2;
 
-        // Step A: Extract up to 2 real high-scoring non-lowMotion gameplay frames
+        // Step A: Extract real high-scoring non-lowMotion gameplay frame(s)
         const extractedFrames: Array<{ filePath: string; dataUrl: string; label: string }> = [];
         const candidateMedia = project.media.find(m => m.role === "raw" && existsSync(m.filePath))
           ?? project.media.find(m => existsSync(m.filePath));
@@ -3374,7 +3389,7 @@ export class AiEngine {
             const active = cachedAnalysis.moments.filter(m => !m.lowMotion);
             const pool = active.length > 0 ? active : cachedAnalysis.moments;
             for (const m of pool) {
-              if (timestamps.length >= 2) break;
+              if (timestamps.length >= maxFrames) break;
               const ts = Math.max(0, Math.min(dur - 0.5, m.peakSec));
               if (!timestamps.some(existing => Math.abs(existing - ts) < 8)) {
                 timestamps.push(ts);
@@ -3383,7 +3398,7 @@ export class AiEngine {
           }
           if (timestamps.length === 0) {
             timestamps.push(Math.max(0, Math.min(dur - 0.1, dur * 0.25)));
-            if (dur >= 4) {
+            if (maxFrames >= 2 && dur >= 4) {
               timestamps.push(Math.max(0, Math.min(dur - 0.1, dur * 0.6)));
             }
           }
@@ -3430,8 +3445,10 @@ export class AiEngine {
             stage: language === "tr" ? "AI kapak görseli üretiliyor" : "Generating AI thumbnail image"
           });
           const aiOutPath = join(dirs.thumbs, `ai-thumb-${randomUUID().slice(0, 8)}.png`);
+          const targetDims = isShorts ? "720x1280" : "1280x720";
           const imgPrompt = [
-            `Aspect ratio: ${project.aspectRatio}.`,
+            `Aspect ratio: ${project.aspectRatio} (target dimensions: ${targetDims}).`,
+            `YouTube strict file size limit: MUST be under 2 MB (target <= 1.8 MB JPEG/PNG, avoid oversized 4K textures).`,
             `Video title: "${thumbTitle}".`,
             effectiveBrief ? `Creative brief: "${effectiveBrief}".` : "",
             `Make it bold, high-contrast, expressive, clickable YouTube thumbnail style with readable text or punchy visual focus.`
@@ -3455,17 +3472,40 @@ export class AiEngine {
                 : "image/jpeg";
             try {
               const st = await stat(finalPath);
-              if (st.size > 3.5 * 1024 * 1024) {
-                const compressedPath = join(dirs.thumbs, `ai-thumb-opt-${randomUUID().slice(0, 8)}.jpg`);
-                const reEncFilter = isShorts ? "scale=720:1280:force_original_aspect_ratio=decrease" : "scale=1280:720:force_original_aspect_ratio=decrease";
-                const cCode = await this.runCommandAsync(
-                  this.workspace.getFfmpegBin(),
-                  ["-y", "-i", finalPath, "-vf", reEncFilter, "-q:v", "3", compressedPath],
-                  20_000,
-                  ctx.signal
-                );
-                if (cCode === 0 && existsSync(compressedPath)) {
-                  finalPath = compressedPath;
+              if (st.size > YOUTUBE_THUMB_TARGET_BYTES) {
+                const reEncFilter = isShorts
+                  ? "scale=720:1280:force_original_aspect_ratio=decrease"
+                  : "scale=1280:720:force_original_aspect_ratio=decrease";
+                let bestCompressedPath: string | null = null;
+                let bestCompressedSize = st.size;
+                for (const qv of ["3", "5", "7", "10", "14"]) {
+                  const compressedPath = join(dirs.thumbs, `ai-thumb-opt-${randomUUID().slice(0, 8)}.jpg`);
+                  const cCode = await this.runCommandAsync(
+                    this.workspace.getFfmpegBin(),
+                    ["-y", "-i", imgRes.filePath, "-vf", reEncFilter, "-q:v", qv, compressedPath],
+                    20_000,
+                    ctx.signal
+                  );
+                  if (cCode === 0 && existsSync(compressedPath)) {
+                    const cst = await stat(compressedPath).catch(() => null);
+                    if (cst && cst.size > 0 && cst.size < bestCompressedSize) {
+                      if (bestCompressedPath) {
+                        await unlink(bestCompressedPath).catch(() => undefined);
+                      }
+                      bestCompressedPath = compressedPath;
+                      bestCompressedSize = cst.size;
+                      if (cst.size <= YOUTUBE_THUMB_TARGET_BYTES) {
+                        break;
+                      }
+                    } else {
+                      await unlink(compressedPath).catch(() => undefined);
+                    }
+                  } else {
+                    await unlink(compressedPath).catch(() => undefined);
+                  }
+                }
+                if (bestCompressedPath) {
+                  finalPath = bestCompressedPath;
                   mime = "image/jpeg";
                 }
               }
@@ -3485,13 +3525,20 @@ export class AiEngine {
         }
 
         // Step C: Secondary — Real Gameplay Frames
-        for (const frame of extractedFrames) {
-          generatedOptions.push({
-            id: `thumb-${randomUUID().slice(0, 8)}`,
-            label: frame.label,
-            style: "frame",
-            dataUrl: frame.dataUrl
-          });
+        // For `thumbnails`, only fall back to extracted frames if AI image generation did not produce an image.
+        // For `all`, only append extracted frames if no `style === "frame"` option already exists.
+        const shouldAppendFrames = target === "thumbnails"
+          ? generatedOptions.length === 0
+          : !hasExistingFrame;
+        if (shouldAppendFrames) {
+          for (const frame of extractedFrames) {
+            generatedOptions.push({
+              id: `thumb-${randomUUID().slice(0, 8)}`,
+              label: frame.label,
+              style: "frame",
+              dataUrl: frame.dataUrl
+            });
+          }
         }
 
         // Preserve existing custom / frame / ai-generated thumbnails (deduped, max 12)

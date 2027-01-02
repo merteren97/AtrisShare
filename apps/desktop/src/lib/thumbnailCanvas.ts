@@ -299,5 +299,17 @@ export async function composeThumbnailWithText(
   }
   ctx.restore();
 
-  return canvas.toDataURL("image/jpeg", 0.92);
+  const maxBytes = 1_900_000;
+  const qualities = [0.92, 0.85, 0.78, 0.7, 0.6];
+  let result = "";
+  for (const quality of qualities) {
+    result = canvas.toDataURL("image/jpeg", quality);
+    const commaIdx = result.indexOf(",");
+    const b64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
+    const approxBytes = Math.floor(b64.length * 0.75);
+    if (approxBytes <= maxBytes) {
+      return result;
+    }
+  }
+  return result;
 }

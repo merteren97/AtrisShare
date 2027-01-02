@@ -845,4 +845,154 @@ describe("YouTubeHubService real resumable upload", () => {
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("auto-compresses a >2 MB thumbnail and uploads compressed image/jpeg with no warnings", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "atris-yt-upload-thumb-compress-"));
+    try {
+      const exportPath = join(tmpDir, "video.mp4");
+      writeFileSync(exportPath, Buffer.alloc(16, 0x45));
+
+      const futureAt = new Date(Date.now() + 3600_000).toISOString();
+      const channel = makeChannel({ id: "UC_UP_TCOMP", status: "connected", tokenExpiresAt: futureAt });
+      const oversizedPng = Buffer.alloc(2 * 1024 * 1024 + 128_000, 0x7a); // > 2 MB
+      const compressedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03, 0x04]);
+      const project = makeProject(exportPath, {
+        id: "proj-up-tcomp",
+        channelId: "UC_UP_TCOMP",
+        youtubePackage: {
+          title: "Oversized Thumb Test",
+          description: "",
+          tags: [],
+          privacyStatus: "private",
+          isShorts: false,
+          thumbnailDataUrl: `data:image/png;base64,${oversizedPng.toString("base64")}`,
+          playlistIds: []
+        }
+      });
+      const store = createFakeStore({ channels: [channel], projects: [project], language: "en" });
+      const vault = createFakeVault({
+        [CLIENT_REF]: JSON.stringify({ clientId: "cid-1", clientSecret: "csec-1" }),
+        [CHANNEL_VAULT_REF]: JSON.stringify({
+          accessToken: "token-tcomp",
+          refreshToken: "refresh-1",
+          expiresAt: futureAt,
+          scopes: VALID_SCOPES
+        })
+      });
+
+      const sessionUrl = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=sess-tcomp";
+      let compressorCalledWith = null;
+      let uploadedContentType = null;
+      let uploadedBodyBytes = null;
+
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        const h = new Headers(init?.headers);
+        if (u.startsWith("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=")) {
+          return new Response(null, { status: 200, headers: { Location: sessionUrl } });
+        }
+        if (u === sessionUrl && init?.method === "PUT") {
+          return jsonResponse({ id: "vid_thumb_compressed" }, 200);
+        }
+        if (u.includes("/thumbnails/set")) {
+          uploadedContentType = h.get("Content-Type");
+          uploadedBodyBytes = Buffer.from(init?.body);
+          return jsonResponse({ items: [] }, 200);
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      };
+
+      const hub = new YouTubeHubService(store, vault, fetch, {
+        uploadChunkBytes: 16,
+        thumbnailCompressor: async (buf, ext) => {
+          compressorCalledWith = { size: buf.length, ext };
+          return compressedJpeg;
+        }
+      });
+      const queued = await hub.publishProject(project.id, { approved: true, exportId: "exp-1", channelId: channel.id });
+      const settled = await waitForJobSettlement(store, queued.id);
+
+      assert.equal(settled.status, "completed");
+      assert.deepEqual(compressorCalledWith, { size: oversizedPng.length, ext: "png" });
+      assert.equal(uploadedContentType, "image/jpeg");
+      assert.deepEqual(uploadedBodyBytes, compressedJpeg);
+
+      const result = JSON.parse(settled.resultJson);
+      assert.equal(result.videoId, "vid_thumb_compressed");
+      assert.equal(result.thumbnailUploaded, true);
+      assert.deepEqual(result.warnings, []);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("skips oversized thumbnail with 2 MB warning without failing video upload when compression fails", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "atris-yt-upload-thumb-skip-"));
+    try {
+      const exportPath = join(tmpDir, "video.mp4");
+      writeFileSync(exportPath, Buffer.alloc(16, 0x46));
+
+      const futureAt = new Date(Date.now() + 3600_000).toISOString();
+      const channel = makeChannel({ id: "UC_UP_TSKIP", status: "connected", tokenExpiresAt: futureAt });
+      const oversizedPng = Buffer.alloc(2 * 1024 * 1024 + 64_000, 0x55);
+      const project = makeProject(exportPath, {
+        id: "proj-up-tskip",
+        channelId: "UC_UP_TSKIP",
+        youtubePackage: {
+          title: "Uncompressible Thumb Test",
+          description: "",
+          tags: [],
+          privacyStatus: "private",
+          isShorts: false,
+          thumbnailDataUrl: `data:image/png;base64,${oversizedPng.toString("base64")}`,
+          playlistIds: []
+        }
+      });
+      const store = createFakeStore({ channels: [channel], projects: [project], language: "en" });
+      const vault = createFakeVault({
+        [CLIENT_REF]: JSON.stringify({ clientId: "cid-1", clientSecret: "csec-1" }),
+        [CHANNEL_VAULT_REF]: JSON.stringify({
+          accessToken: "token-tskip",
+          refreshToken: "refresh-1",
+          expiresAt: futureAt,
+          scopes: VALID_SCOPES
+        })
+      });
+
+      const sessionUrl = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=sess-tskip";
+      let thumbnailEndpointCalled = false;
+
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=")) {
+          return new Response(null, { status: 200, headers: { Location: sessionUrl } });
+        }
+        if (u === sessionUrl && init?.method === "PUT") {
+          return jsonResponse({ id: "vid_thumb_skipped" }, 200);
+        }
+        if (u.includes("/thumbnails/set")) {
+          thumbnailEndpointCalled = true;
+          return jsonResponse({ items: [] }, 200);
+        }
+        throw new Error(`Unexpected fetch: ${u}`);
+      };
+
+      const hub = new YouTubeHubService(store, vault, fetch, {
+        uploadChunkBytes: 16,
+        thumbnailCompressor: async () => null
+      });
+      const queued = await hub.publishProject(project.id, { approved: true, exportId: "exp-1", channelId: channel.id });
+      const settled = await waitForJobSettlement(store, queued.id);
+
+      assert.equal(settled.status, "completed");
+      assert.equal(thumbnailEndpointCalled, false);
+      const result = JSON.parse(settled.resultJson);
+      assert.equal(result.videoId, "vid_thumb_skipped");
+      assert.equal(result.thumbnailUploaded, false);
+      assert.equal(result.warnings.length, 1);
+      assert.match(result.warnings[0], /2 MB/);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

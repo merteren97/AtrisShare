@@ -1,9 +1,13 @@
+import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { open, stat } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { CredentialVault } from "../../../../packages/storage/src/vault.js";
 import { getQueueForStore, type JobExecutionContext, type SmartJobQueue } from "./queue.js";
+import { resolveMediaToolBinary } from "./workspace.js";
 import {
   buildRetentionReportUrl,
   parseRetentionReport,
@@ -300,9 +304,86 @@ export function buildChannelAnalyticsResponse(videos: V2ChannelVideo[]): Channel
 
 const DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+const YOUTUBE_THUMB_COMPRESS_TARGET_BYTES = 1_950_000;
 const YOUTUBE_UPLOAD_SESSION_RE = /^https:\/\/(www|youtube)\.googleapis\.com\/upload\/youtube\/v3\/videos\?/;
 const THUMBNAIL_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i;
 const BCP47_LANG_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$/;
+
+export type ThumbnailCompressor = (buffer: Buffer, ext: string, signal: AbortSignal) => Promise<Buffer | null>;
+
+function runFfmpegOnce(bin: string, args: string[], timeoutMs: number, signal: AbortSignal): Promise<number> {
+  if (signal.aborted) return Promise.resolve(-1);
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ReturnType<typeof spawn> | null = null;
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      resolve(code);
+    };
+    const onAbort = () => {
+      try { child?.kill("SIGTERM"); } catch { /* ignore */ }
+      finish(-1);
+    };
+    const timer = setTimeout(() => {
+      try { child?.kill("SIGTERM"); } catch { /* ignore */ }
+      finish(-1);
+    }, timeoutMs);
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      child = spawn(bin, args, { windowsHide: true, stdio: "ignore" });
+      child.on("error", () => finish(-1));
+      child.on("close", (code) => finish(code ?? -1));
+    } catch {
+      finish(-1);
+    }
+  });
+}
+
+async function compressThumbnailForYouTube(
+  thumbBuf: Buffer,
+  ext: string,
+  ffmpegBin: string,
+  signal: AbortSignal
+): Promise<Buffer | null> {
+  if (signal.aborted) return null;
+  const safeExt = ext === "png" || ext === "webp" || ext === "jpeg" ? ext : "png";
+  const tmpDir = await mkdtemp(join(tmpdir(), "atris-yt-thumb-"));
+  try {
+    const inputPath = join(tmpDir, `input.${safeExt}`);
+    const outputPath = join(tmpDir, "output.jpg");
+    await writeFile(inputPath, thumbBuf);
+
+    for (const qv of ["3", "5", "8", "12"]) {
+      if (signal.aborted) return null;
+      const code = await runFfmpegOnce(
+        ffmpegBin,
+        [
+          "-y",
+          "-i", inputPath,
+          "-vf", "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease",
+          "-q:v", qv,
+          outputPath
+        ],
+        20_000,
+        signal
+      );
+      if (code === 0 && existsSync(outputPath)) {
+        const outBuf = await readFile(outputPath);
+        if (outBuf.length > 0 && outBuf.length <= YOUTUBE_THUMB_COMPRESS_TARGET_BYTES) {
+          return outBuf;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 
 function sanitizeYouTubeText(value: string | null | undefined, maxLen: number): string {
   if (!value) return "";
@@ -417,12 +498,16 @@ export class YouTubeHubService {
   private clientConfiguredCache: boolean | null = null;
   private readonly queue: SmartJobQueue;
   private readonly uploadChunkBytes: number;
+  private readonly thumbnailCompressor: ThumbnailCompressor | undefined;
 
   constructor(
     private readonly store: V2Store,
     private readonly vault: CredentialVault,
     private readonly transport: typeof fetch = fetch,
-    options?: { uploadChunkBytes?: number | undefined }
+    options?: {
+      uploadChunkBytes?: number | undefined;
+      thumbnailCompressor?: ThumbnailCompressor | undefined;
+    }
   ) {
     this.queue = getQueueForStore(store);
     const rawChunk = options?.uploadChunkBytes;
@@ -430,6 +515,7 @@ export class YouTubeHubService {
       typeof rawChunk === "number" && Number.isFinite(rawChunk) && rawChunk > 0
         ? Math.floor(rawChunk)
         : DEFAULT_UPLOAD_CHUNK_BYTES;
+    this.thumbnailCompressor = options?.thumbnailCompressor;
 
     this.queue.registerRetryFactory("publish", (job) => {
       if (!job.projectId || !job.payloadJson) return null;
@@ -1462,11 +1548,24 @@ export class YouTubeHubService {
         : {})
     };
 
-    const isScheduled =
+    const hasValidFuturePublishAt =
       typeof pkg.publishAt === "string" &&
       pkg.publishAt.length > 0 &&
       Number.isFinite(Date.parse(pkg.publishAt)) &&
       Date.parse(pkg.publishAt) > Date.now() + 60_000;
+
+    if (pkg.privacyStatus === "scheduled" && !hasValidFuturePublishAt) {
+      ctx.fail({
+        stage: language === "tr" ? "Yayın zamanı gerekli" : "Schedule time required",
+        error: "schedule_time_required",
+        message: language === "tr"
+          ? "Zamanlı yayın için gelecekte bir tarih ve saat seçin."
+          : "Choose a future date and time for scheduled publishing."
+      });
+      return;
+    }
+
+    const isScheduled = pkg.privacyStatus === "scheduled" && hasValidFuturePublishAt;
 
     const status: Record<string, unknown> = isScheduled
       ? {
@@ -1476,7 +1575,7 @@ export class YouTubeHubService {
           ...(pkg.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
         }
       : {
-          privacyStatus: pkg.privacyStatus,
+          privacyStatus: pkg.privacyStatus === "scheduled" ? "private" : pkg.privacyStatus,
           selfDeclaredMadeForKids: Boolean(pkg.madeForKids),
           ...(pkg.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
         };
@@ -1764,8 +1863,28 @@ export class YouTubeHubService {
     if (channel.permissions.thumbnails && pkg.thumbnailDataUrl) {
       const match = THUMBNAIL_DATA_URL_RE.exec(pkg.thumbnailDataUrl.trim());
       if (match?.[1] && match[2]) {
-        const ext = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
-        const thumbBuf = Buffer.from(match[2], "base64");
+        let ext = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+        let thumbBuf: Buffer = Buffer.from(match[2], "base64");
+        if (thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+          ctx.update({
+            progress: 86,
+            stage: language === "tr" ? "Kapak görseli 2 MB altına sıkıştırılıyor" : "Compressing thumbnail under 2 MB",
+            message: `${channel.title} • ${title}`
+          });
+          const dataDir = typeof this.store.getDataDirectory === "function"
+            ? this.store.getDataDirectory()
+            : "";
+          const ffmpegBin = dataDir
+            ? (resolveMediaToolBinary("ffmpeg", dataDir).path ?? "ffmpeg")
+            : "ffmpeg";
+          const compressed = this.thumbnailCompressor
+            ? await this.thumbnailCompressor(thumbBuf, ext, ctx.signal)
+            : await compressThumbnailForYouTube(thumbBuf, ext, ffmpegBin, ctx.signal);
+          if (compressed && compressed.length > 0 && compressed.length <= MAX_THUMBNAIL_BYTES) {
+            thumbBuf = compressed;
+            ext = "jpeg";
+          }
+        }
         if (thumbBuf.length > MAX_THUMBNAIL_BYTES) {
           warnings.push(
             language === "tr"

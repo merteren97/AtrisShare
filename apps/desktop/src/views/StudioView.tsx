@@ -83,6 +83,7 @@ import type {
   AppSettings,
   AspectRatio,
   ChannelPlaylist,
+  ChannelUploadDefaults,
   ExportItem,
   JobItem,
   Language,
@@ -110,6 +111,27 @@ import type {
   YouTubePackage,
   YouTubePackagePatch
 } from "../lib/types.ts";
+
+function toLocalDateTimeInputValue(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function defaultTomorrowEveningIso(): string {
+  const d = new Date();
+  d.setDate(d.getDate() + 1);
+  d.setHours(19, 0, 0, 0);
+  return d.toISOString();
+}
+
+function plusHoursIso(hours: number): string {
+  const d = new Date(Date.now() + hours * 3600_000);
+  d.setSeconds(0, 0);
+  return d.toISOString();
+}
 
 const REVISION_PRESETS: RevisionPreset[] = [
   "tighter_hook",
@@ -164,6 +186,11 @@ interface StudioViewProps {
   onDeleteExport: (exportId: string) => Promise<void>;
   onCheckChannel: (channelId: string) => Promise<void>;
   onConnectYouTube: () => Promise<void>;
+  onSaveChannelDefaults: (
+    channelId: string,
+    defaults: ChannelUploadDefaults,
+    options?: { silent?: boolean }
+  ) => Promise<void>;
   channelActionBusy?: boolean;
   onGenerateAi: (payload: {
     format: ProjectFormat;
@@ -216,6 +243,7 @@ export function StudioView({
   onDeleteExport,
   onCheckChannel,
   onConnectYouTube,
+  onSaveChannelDefaults,
   channelActionBusy = false,
   onGenerateAi,
   onGeneratePackagePart,
@@ -299,6 +327,8 @@ export function StudioView({
   const [newPlaylistTitle, setNewPlaylistTitle] = useState("");
   const [newPlaylistPrivacy, setNewPlaylistPrivacy] = useState<"public" | "unlisted" | "private">("public");
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
+  const [saveAsChannelDefaults, setSaveAsChannelDefaults] = useState(true);
+  const [savingChannelDefaults, setSavingChannelDefaults] = useState(false);
 
   // Step 4 Publish state
   const [selectedExportIds, setSelectedExportIds] = useState<string[]>([]);
@@ -1099,6 +1129,16 @@ export function StudioView({
   const titleHasAngleBracket = /[<>]/.test(pkgDraft.title);
   const descHasAngleBracket = /[<>]/.test(pkgDraft.description);
 
+  const buildChannelDefaultsFromDraft = (): ChannelUploadDefaults => ({
+    categoryId: pkgDraft.categoryId || "22",
+    defaultLanguage: pkgDraft.defaultLanguage || "tr",
+    privacyStatus: pkgDraft.privacyStatus,
+    madeForKids: Boolean(pkgDraft.madeForKids),
+    containsSyntheticMedia: Boolean(pkgDraft.containsSyntheticMedia),
+    defaultTags: pkgDraft.tags,
+    defaultPlaylistIds: pkgDraft.playlistIds
+  });
+
   const handleSavePackage = async () => {
     const {
       thumbnailOptions: _omitThumbnailOptions,
@@ -1111,6 +1151,15 @@ export function StudioView({
         : restPkg;
     await onUpdateProject({ youtubePackage: patch });
     setPkgDirty(false);
+    if (saveAsChannelDefaults && activeChannel) {
+      try {
+        await onSaveChannelDefaults(activeChannel.id, buildChannelDefaultsFromDraft(), {
+          silent: true
+        });
+      } catch {
+        // non-blocking auto-save for channel defaults
+      }
+    }
   };
 
   const togglePlaylistSelection = (playlistId: string) => {
@@ -3693,7 +3742,17 @@ export function StudioView({
                     <select
                       value={pkgDraft.privacyStatus}
                       onChange={(e) => {
-                        setPkgDraft((p) => ({ ...p, privacyStatus: e.target.value as PrivacyStatus }));
+                        const nextPrivacy = e.target.value as PrivacyStatus;
+                        setPkgDraft((p) => ({
+                          ...p,
+                          privacyStatus: nextPrivacy,
+                          publishAt:
+                            nextPrivacy === "scheduled"
+                              ? p.publishAt && Date.parse(p.publishAt) > Date.now() + 60_000
+                                ? p.publishAt
+                                : defaultTomorrowEveningIso()
+                              : null
+                        }));
                         setPkgDirty(true);
                       }}
                       className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
@@ -3713,7 +3772,8 @@ export function StudioView({
                     </label>
                     <input
                       type="datetime-local"
-                      value={pkgDraft.publishAt ? pkgDraft.publishAt.slice(0, 16) : ""}
+                      min={toLocalDateTimeInputValue(new Date(Date.now() + 5 * 60_000).toISOString())}
+                      value={toLocalDateTimeInputValue(pkgDraft.publishAt)}
                       onChange={(e) => {
                         setPkgDraft((p) => ({
                           ...p,
@@ -3723,6 +3783,79 @@ export function StudioView({
                       }}
                       className="mt-1.5 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-3 py-2 text-[12.5px] focus:border-[var(--accent)] focus:outline-none"
                     />
+                  </div>
+                )}
+
+                {activeChannel && (
+                  <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/55 p-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                        <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        {dict.studio.step3.channelDefaultsTitle}
+                      </span>
+                      <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                        {activeChannel.title}
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                      {dict.studio.step3.channelDefaultsHint}
+                    </p>
+                    <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--text-primary)]">
+                      <input
+                        type="checkbox"
+                        checked={saveAsChannelDefaults}
+                        onChange={(e) => setSaveAsChannelDefaults(e.target.checked)}
+                        className="accent-check"
+                      />
+                      <span>{dict.studio.step3.channelDefaultsAutoSave}</span>
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={savingChannelDefaults}
+                        onClick={() => {
+                          setSavingChannelDefaults(true);
+                          void onSaveChannelDefaults(
+                            activeChannel.id,
+                            buildChannelDefaultsFromDraft()
+                          ).finally(() => setSavingChannelDefaults(false));
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3 py-1.5 text-[11.5px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                      >
+                        {savingChannelDefaults ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Save className="h-3.5 w-3.5" />
+                        )}
+                        {dict.studio.step3.channelDefaultsSaveBtn}
+                      </button>
+                      {activeChannel.uploadDefaults && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const defs = activeChannel.uploadDefaults!;
+                            setPkgDraft((p) => ({
+                              ...p,
+                              categoryId: defs.categoryId || p.categoryId,
+                              defaultLanguage: defs.defaultLanguage || p.defaultLanguage,
+                              privacyStatus: defs.privacyStatus || p.privacyStatus,
+                              madeForKids: Boolean(defs.madeForKids),
+                              containsSyntheticMedia: Boolean(defs.containsSyntheticMedia),
+                              ...(defs.defaultTags.length > 0 ? { tags: [...defs.defaultTags] } : {}),
+                              ...(defs.defaultPlaylistIds.length > 0
+                                ? { playlistIds: [...defs.defaultPlaylistIds] }
+                                : {})
+                            }));
+                            setPkgDirty(true);
+                            onNotify("success", dict.studio.step3.channelDefaultsApplied);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)]"
+                        >
+                          <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          {dict.studio.step3.channelDefaultsApplyBtn}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
                 </div>
@@ -3865,6 +3998,7 @@ export function StudioView({
                   <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"
+                      maxLength={2000}
                       value={pkgDraft.thumbnailBrief ?? ""}
                       onChange={(e) => {
                         setPkgDraft((p) => ({ ...p, thumbnailBrief: e.target.value }));
@@ -3932,6 +4066,9 @@ export function StudioView({
                       {dict.studio.step3.captureFrame}
                     </button>
                   </div>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {dict.studio.step3.thumbnailLimitHint}
+                  </p>
 
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-4">
                     {/* Extracted video frames */}
@@ -4302,8 +4439,184 @@ export function StudioView({
             </div>
 
             <div className="publish-split flex-1 min-h-0 overflow-hidden">
-              {/* Left: Export Queue */}
+              {/* Left: Package Summary + Export Queue */}
               <div className="flex flex-col gap-3 overflow-y-auto pr-1">
+                {/* Package Summary Preview Card */}
+                {(() => {
+                  const categoryEntry = YOUTUBE_CATEGORIES.find((c) => c.id === pkgDraft.categoryId);
+                  const categoryLabel = categoryEntry
+                    ? language === "tr"
+                      ? categoryEntry.tr
+                      : categoryEntry.en
+                    : pkgDraft.categoryId || "22";
+                  const langEntry = VIDEO_LANGUAGES.find((l) => l.code === pkgDraft.defaultLanguage);
+                  const langLabel = langEntry ? langEntry.label : pkgDraft.defaultLanguage || "tr";
+                  const privacyLabel =
+                    pkgDraft.privacyStatus === "public"
+                      ? dict.studio.step3.privacyPublic
+                      : pkgDraft.privacyStatus === "unlisted"
+                        ? dict.studio.step3.privacyUnlisted
+                        : pkgDraft.privacyStatus === "scheduled"
+                          ? dict.studio.step3.privacyScheduled
+                          : dict.studio.step3.privacyPrivate;
+                  const scheduledDate =
+                    pkgDraft.privacyStatus === "scheduled" && pkgDraft.publishAt
+                      ? (() => {
+                          const d = new Date(pkgDraft.publishAt);
+                          return Number.isNaN(d.getTime())
+                            ? null
+                            : d.toLocaleString(language === "tr" ? "tr-TR" : "en-US", {
+                                dateStyle: "short",
+                                timeStyle: "short"
+                              });
+                        })()
+                      : null;
+                  const summaryPlaylists =
+                    selectedPlaylists.length > 0
+                      ? selectedPlaylists
+                      : selectedPlaylistIds.map((id) => ({ id, title: id }));
+                  const visibleTags = pkgDraft.tags.slice(0, 5);
+                  const extraTagCount = Math.max(0, pkgDraft.tags.length - visibleTags.length);
+
+                  return (
+                    <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--text-primary)]">
+                          <CheckCircle2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          {dict.studio.step4.packageSummaryTitle}
+                        </h3>
+                        <button
+                          type="button"
+                          onClick={() => onStepChange(3)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+                        >
+                          {dict.studio.step4.packageSummaryEdit}
+                        </button>
+                      </div>
+
+                      {pkgDirty && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
+                          <span className="flex items-center gap-1.5">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                            {dict.studio.step4.packageUnsavedWarning}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleSavePackage()}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition-colors hover:bg-amber-500/25 dark:text-amber-100"
+                          >
+                            <Save className="h-3 w-3" />
+                            {dict.studio.step4.packageSaveNow}
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="flex items-start gap-3">
+                        <div
+                          className={`relative shrink-0 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] ${
+                            pkgDraft.isShorts ? "aspect-[9/16] w-20" : "aspect-video w-40"
+                          }`}
+                        >
+                          {pkgDraft.thumbnailDataUrl ? (
+                            <>
+                              <img
+                                src={pkgDraft.thumbnailDataUrl}
+                                alt=""
+                                className="h-full w-full object-cover"
+                              />
+                              <span className="absolute bottom-1 left-1 rounded-full bg-emerald-600/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-white shadow-sm">
+                                {dict.studio.step4.packageThumbReady}
+                              </span>
+                            </>
+                          ) : (
+                            <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-1.5 text-center text-[10px] text-[var(--text-muted)]">
+                              <ImagePlus className="h-4 w-4 opacity-70" />
+                              <span className="leading-tight">
+                                {dict.studio.step4.packageNoThumb}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <p className="line-clamp-2 text-[13.5px] font-semibold leading-snug text-[var(--text-primary)]">
+                            {pkgDraft.title.trim() || dict.studio.step4.packageNoTitle}
+                          </p>
+                          <p className="line-clamp-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                            {pkgDraft.description.trim() || dict.studio.step4.packageNoDescription}
+                          </p>
+
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)]">
+                              {privacyLabel}
+                              {scheduledDate ? ` · ${scheduledDate}` : ""}
+                            </span>
+                            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                              {categoryLabel}
+                            </span>
+                            <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
+                              {langLabel}
+                            </span>
+                            {pkgDraft.isShorts && (
+                              <span className="rounded-full border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--accent)]">
+                                9:16 Shorts
+                              </span>
+                            )}
+                            {pkgDraft.madeForKids && (
+                              <span className="rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
+                                {dict.studio.step3.madeForKids}
+                              </span>
+                            )}
+                            {pkgDraft.containsSyntheticMedia && (
+                              <span className="rounded-full border border-violet-500/30 bg-violet-500/10 px-2 py-0.5 text-[10.5px] font-medium text-violet-700 dark:text-violet-300">
+                                {dict.studio.step3.containsSyntheticMedia}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-[10.5px]">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <ListVideo className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                              {summaryPlaylists.length > 0 ? (
+                                summaryPlaylists.map((pl) => (
+                                  <span
+                                    key={pl.id}
+                                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-medium text-[var(--text-primary)]"
+                                  >
+                                    {pl.title}
+                                  </span>
+                                ))
+                              ) : (
+                                <span className="text-[var(--text-muted)]">
+                                  {dict.studio.step4.packageNoPlaylists}
+                                </span>
+                              )}
+                            </div>
+
+                            {visibleTags.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {visibleTags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]"
+                                  >
+                                    #{tag}
+                                  </span>
+                                ))}
+                                {extraTagCount > 0 && (
+                                  <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--text-primary)]">
+                                    +{extraTagCount}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <h3 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                   {dict.studio.step4.rendersTitle}
                 </h3>
@@ -4494,46 +4807,185 @@ export function StudioView({
                     </p>
                   )}
 
-                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[12px]">
-                    <input
-                      type="checkbox"
-                      checked={approved}
-                      onChange={(e) => setApproved(e.target.checked)}
-                      className="accent-check mt-0.5"
-                    />
-                    <span className="text-[var(--text-secondary)]">{dict.studio.step4.approvalLabel}</span>
-                  </label>
+                  {/* YouTube-style Visibility & Schedule Picker right inside Step 4 */}
+                  {(() => {
+                    const isScheduledMode = pkgDraft.privacyStatus === "scheduled";
+                    const hasValidFutureSchedule =
+                      Boolean(pkgDraft.publishAt) &&
+                      Number.isFinite(Date.parse(pkgDraft.publishAt!)) &&
+                      Date.parse(pkgDraft.publishAt!) > Date.now() + 60_000;
+                    const scheduleInvalid = isScheduledMode && !hasValidFutureSchedule;
+                    const visibilityOptions: Array<{
+                      value: PrivacyStatus;
+                      label: string;
+                      desc: string;
+                    }> = [
+                      {
+                        value: "private",
+                        label: dict.studio.step3.privacyPrivate,
+                        desc: dict.studio.step4.visibilityPrivateDesc
+                      },
+                      {
+                        value: "unlisted",
+                        label: dict.studio.step3.privacyUnlisted,
+                        desc: dict.studio.step4.visibilityUnlistedDesc
+                      },
+                      {
+                        value: "public",
+                        label: dict.studio.step3.privacyPublic,
+                        desc: dict.studio.step4.visibilityPublicDesc
+                      },
+                      {
+                        value: "scheduled",
+                        label: dict.studio.step3.privacyScheduled,
+                        desc: dict.studio.step4.visibilityScheduledDesc
+                      }
+                    ];
+                    return (
+                      <>
+                        <div className="space-y-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+                              <Clock className="h-3.5 w-3.5 text-[var(--accent)]" />
+                              {dict.studio.step4.visibilityTitle}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {visibilityOptions.map((opt) => {
+                              const active = pkgDraft.privacyStatus === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  onClick={() => {
+                                    setPkgDraft((p) => ({
+                                      ...p,
+                                      privacyStatus: opt.value,
+                                      publishAt:
+                                        opt.value === "scheduled"
+                                          ? p.publishAt && Date.parse(p.publishAt) > Date.now() + 60_000
+                                            ? p.publishAt
+                                            : defaultTomorrowEveningIso()
+                                          : null
+                                    }));
+                                    setPkgDirty(true);
+                                  }}
+                                  className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                                    active
+                                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/70 text-[var(--text-primary)]"
+                                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between gap-1 text-[11.5px] font-semibold text-[var(--text-primary)]">
+                                    <span>{opt.label}</span>
+                                    {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent)]" />}
+                                  </div>
+                                  <p className="mt-0.5 line-clamp-2 text-[10px] leading-snug text-[var(--text-muted)]">
+                                    {opt.desc}
+                                  </p>
+                                </button>
+                              );
+                            })}
+                          </div>
 
-                  <button
-                    type="button"
-                    disabled={
-                      !approved ||
-                      !activeChannel ||
-                      selectedExportIds.length === 0 ||
-                      busyAction === "publish" ||
-                      Boolean(activePublishJob)
-                    }
-                    onClick={() => {
-                      if (!activeChannel) return;
-                      void onPublish({
-                        exportIds: selectedExportIds,
-                        channelId: activeChannel.id,
-                        approved
-                      });
-                    }}
-                    className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
-                  >
-                    {busyAction === "publish" || activePublishJob ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Youtube className="h-4 w-4" />
-                    )}
-                    {activePublishJob
-                      ? `${dict.studio.step4.uploadingProgress} %${activePublishJob.progress}`
-                      : busyAction === "publish"
-                        ? dict.studio.step4.publishing
-                        : dict.studio.step4.publishButton}
-                  </button>
+                          {isScheduledMode && (
+                            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <label className="text-[11px] font-semibold text-[var(--text-primary)]">
+                                  {dict.studio.step4.scheduleTimeLabel}
+                                </label>
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPkgDraft((p) => ({ ...p, publishAt: plusHoursIso(2) }));
+                                      setPkgDirty(true);
+                                    }}
+                                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  >
+                                    {dict.studio.step4.scheduleQuickPlus2h}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setPkgDraft((p) => ({ ...p, publishAt: defaultTomorrowEveningIso() }));
+                                      setPkgDirty(true);
+                                    }}
+                                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  >
+                                    {dict.studio.step4.scheduleQuickTomorrow}
+                                  </button>
+                                </div>
+                              </div>
+                              <input
+                                type="datetime-local"
+                                min={toLocalDateTimeInputValue(new Date(Date.now() + 5 * 60_000).toISOString())}
+                                value={toLocalDateTimeInputValue(pkgDraft.publishAt)}
+                                onChange={(e) => {
+                                  setPkgDraft((p) => ({
+                                    ...p,
+                                    publishAt: e.target.value ? new Date(e.target.value).toISOString() : null
+                                  }));
+                                  setPkgDirty(true);
+                                }}
+                                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[12px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                              />
+                              {scheduleInvalid && (
+                                <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                  {dict.studio.step4.scheduleFutureRequired}
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[12px]">
+                          <input
+                            type="checkbox"
+                            checked={approved}
+                            onChange={(e) => setApproved(e.target.checked)}
+                            className="accent-check mt-0.5"
+                          />
+                          <span className="text-[var(--text-secondary)]">{dict.studio.step4.approvalLabel}</span>
+                        </label>
+
+                        <button
+                          type="button"
+                          disabled={
+                            !approved ||
+                            !activeChannel ||
+                            selectedExportIds.length === 0 ||
+                            scheduleInvalid ||
+                            busyAction === "publish" ||
+                            Boolean(activePublishJob)
+                          }
+                          onClick={async () => {
+                            if (!activeChannel || scheduleInvalid) return;
+                            if (pkgDirty) {
+                              await handleSavePackage();
+                            }
+                            await onPublish({
+                              exportIds: selectedExportIds,
+                              channelId: activeChannel.id,
+                              approved
+                            });
+                          }}
+                          className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
+                        >
+                          {busyAction === "publish" || activePublishJob ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Youtube className="h-4 w-4" />
+                          )}
+                          {activePublishJob
+                            ? `${dict.studio.step4.uploadingProgress} %${activePublishJob.progress}`
+                            : busyAction === "publish"
+                              ? dict.studio.step4.publishing
+                              : dict.studio.step4.publishButton}
+                        </button>
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Compact Read-Only Pinned Comment + Copy on Step 4 */}

@@ -135,6 +135,16 @@ export interface ChannelPermissions {
   thumbnails: boolean;
 }
 
+export interface ChannelUploadDefaults {
+  categoryId: string;
+  defaultLanguage: string;
+  privacyStatus: PrivacyStatus;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  defaultTags: string[];
+  defaultPlaylistIds: string[];
+}
+
 export interface YouTubeChannel {
   id: string;
   title: string;
@@ -147,6 +157,7 @@ export interface YouTubeChannel {
   lastCheckedAt: string | null;
   tokenExpiresAt: string | null;
   isLocal?: boolean;
+  uploadDefaults?: ChannelUploadDefaults | null;
 }
 
 export interface YouTubeHubState {

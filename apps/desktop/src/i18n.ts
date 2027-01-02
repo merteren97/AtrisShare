@@ -612,6 +612,14 @@ export interface Dictionary {
       savePackage: string;
       goPublish: string;
       aiQueued: string;
+      channelDefaultsTitle: string;
+      channelDefaultsHint: string;
+      channelDefaultsAutoSave: string;
+      channelDefaultsSaveBtn: string;
+      channelDefaultsApplyBtn: string;
+      channelDefaultsSaved: string;
+      channelDefaultsApplied: string;
+      thumbnailLimitHint: string;
     };
     step4: {
       title: string;
@@ -647,6 +655,24 @@ export interface Dictionary {
       jobQueued: string;
       jobRunning: string;
       uploadWarnings: string;
+      packageSummaryTitle: string;
+      packageSummaryEdit: string;
+      packageUnsavedWarning: string;
+      packageSaveNow: string;
+      packageNoTitle: string;
+      packageNoDescription: string;
+      packageNoPlaylists: string;
+      packageThumbReady: string;
+      packageNoThumb: string;
+      visibilityTitle: string;
+      visibilityPrivateDesc: string;
+      visibilityUnlistedDesc: string;
+      visibilityPublicDesc: string;
+      visibilityScheduledDesc: string;
+      scheduleTimeLabel: string;
+      scheduleFutureRequired: string;
+      scheduleQuickTomorrow: string;
+      scheduleQuickPlus2h: string;
     };
   };
   settings: {
@@ -1346,7 +1372,15 @@ const tr: Dictionary = {
       approvalHint: "Başlık, açıklama ve görünürlük ayarları kaydedildiğinde yayın adımında kullanılır.",
       savePackage: "Paketi Kaydet",
       goPublish: "Yayınlamaya Geç",
-      aiQueued: "AI paket üretimi kuyruğa alındı."
+      aiQueued: "AI paket üretimi kuyruğa alındı.",
+      channelDefaultsTitle: "Kanal Varsayılan Ayarları",
+      channelDefaultsHint: "Kategori, dil, görünürlük, çocuk/AI ve etiket ayarlarını bu kanaldaki tüm yeni videolara otomatik uygula.",
+      channelDefaultsAutoSave: "Paketi kaydederken bu ayarları kanalın varsayılanı olarak sakla",
+      channelDefaultsSaveBtn: "Kanal Varsayılanı Yap",
+      channelDefaultsApplyBtn: "Kanal Varsayılanlarını Uygula",
+      channelDefaultsSaved: "Kanal varsayılan ayarları kaydedildi; yeni videolara otomatik uygulanacak.",
+      channelDefaultsApplied: "Kanal varsayılan ayarları bu videoya uygulandı.",
+      thumbnailLimitHint: "YouTube kapak sınırı: maks. 2 MB (AI ve yüklenen görseller otomatik optimize edilir)"
     },
     step4: {
       title: "Onayla & Yayınla",
@@ -1381,7 +1415,25 @@ const tr: Dictionary = {
       jobFailed: "Başarısız",
       jobQueued: "Sırada",
       jobRunning: "Çalışıyor",
-      uploadWarnings: "Uyarı"
+      uploadWarnings: "Uyarı",
+      packageSummaryTitle: "Yayınlanacak Paket Özeti",
+      packageSummaryEdit: "3. Adımda Düzenle",
+      packageUnsavedWarning: "3. adımda kaydedilmemiş değişikliklerin var. Yüklemeden önce paketi kaydet.",
+      packageSaveNow: "Paketi Şimdi Kaydet",
+      packageNoTitle: "Başlık girilmedi",
+      packageNoDescription: "Açıklama girilmedi",
+      packageNoPlaylists: "Oynatma listesi seçilmedi",
+      packageThumbReady: "Kapak hazır",
+      packageNoThumb: "Kapak seçilmedi",
+      visibilityTitle: "Yayın Görünürlüğü & Zamanlama",
+      visibilityPrivateDesc: "Yalnızca sen ve seçtiğin kişiler görebilir.",
+      visibilityUnlistedDesc: "Bağlantıya sahip herkes izleyebilir.",
+      visibilityPublicDesc: "Herkes videoyu hemen izleyebilir.",
+      visibilityScheduledDesc: "Seçtiğin tarih ve saatte otomatik yayınlanır.",
+      scheduleTimeLabel: "Yayın Tarihi ve Saati",
+      scheduleFutureRequired: "Zamanlı yayın için gelecekte bir tarih ve saat seçmelisin.",
+      scheduleQuickTomorrow: "Yarın 19:00",
+      scheduleQuickPlus2h: "+2 Saat"
     }
   },
   settings: {
@@ -2081,7 +2133,15 @@ const en: Dictionary = {
       approvalHint: "Saved metadata is used when publishing to YouTube.",
       savePackage: "Save Package",
       goPublish: "Go to Publish",
-      aiQueued: "AI package generation queued."
+      aiQueued: "AI package generation queued.",
+      channelDefaultsTitle: "Channel Default Settings",
+      channelDefaultsHint: "Automatically apply category, language, visibility, kids/AI and tag settings to all new videos in this channel.",
+      channelDefaultsAutoSave: "Save these settings as channel defaults when saving the package",
+      channelDefaultsSaveBtn: "Save as Channel Default",
+      channelDefaultsApplyBtn: "Apply Channel Defaults",
+      channelDefaultsSaved: "Channel defaults saved; they will apply automatically to new videos.",
+      channelDefaultsApplied: "Channel defaults applied to this video.",
+      thumbnailLimitHint: "YouTube thumbnail limit: max 2 MB (AI & uploaded images are auto-optimized)"
     },
     step4: {
       title: "Approve & Publish",
@@ -2116,7 +2176,25 @@ const en: Dictionary = {
       jobFailed: "Failed",
       jobQueued: "Queued",
       jobRunning: "Running",
-      uploadWarnings: "Note"
+      uploadWarnings: "Note",
+      packageSummaryTitle: "Package Summary to Publish",
+      packageSummaryEdit: "Edit in Step 3",
+      packageUnsavedWarning: "You have unsaved changes from Step 3. Save the package before uploading.",
+      packageSaveNow: "Save Package Now",
+      packageNoTitle: "No title set",
+      packageNoDescription: "No description set",
+      packageNoPlaylists: "No playlist selected",
+      packageThumbReady: "Thumbnail ready",
+      packageNoThumb: "No thumbnail",
+      visibilityTitle: "Visibility & Schedule",
+      visibilityPrivateDesc: "Only you and people you choose can watch.",
+      visibilityUnlistedDesc: "Anyone with the video link can watch.",
+      visibilityPublicDesc: "Everyone can watch your video immediately.",
+      visibilityScheduledDesc: "Automatically goes public at your selected date & time.",
+      scheduleTimeLabel: "Publish Date & Time",
+      scheduleFutureRequired: "Please select a future date and time for scheduled publishing.",
+      scheduleQuickTomorrow: "Tomorrow 19:00",
+      scheduleQuickPlus2h: "+2 Hours"
     }
   },
   settings: {

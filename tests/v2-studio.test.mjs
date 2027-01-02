@@ -2990,4 +2990,83 @@ describe("AtrisShare v2 backend API", () => {
       store.close();
     }
   });
+
+  it("saves per-channel uploadDefaults, inherits them on new projects, preserves them on upsertChannel, and exposes them in /youtube/hub", async () => {
+    const { dir, origin, token } = await boot();
+
+    const chRes = await request(origin, token, "POST", "/api/v2/youtube/channels/local", {
+      title: "Oynexa",
+      handle: "@oynexa"
+    });
+    assert.equal(chRes.status, 201);
+    const channel = await chRes.json();
+
+    const missingDefaultsRes = await request(origin, token, "PATCH", "/api/v2/youtube/channels/missing-channel-id/defaults", {
+      categoryId: "20"
+    });
+    assert.equal(missingDefaultsRes.status, 404);
+
+    const defaultsPayload = {
+      categoryId: "20",
+      defaultLanguage: "tr",
+      privacyStatus: "unlisted",
+      madeForKids: false,
+      containsSyntheticMedia: true,
+      defaultTags: ["Oynexa", "PlateUp"],
+      defaultPlaylistIds: ["pl_1"]
+    };
+
+    const patchRes = await request(origin, token, "PATCH", `/api/v2/youtube/channels/${channel.id}/defaults`, defaultsPayload);
+    assert.equal(patchRes.status, 200);
+    const updatedChannel = await patchRes.json();
+    assert.equal("vaultRef" in updatedChannel, false);
+    assert.deepEqual(updatedChannel.uploadDefaults, defaultsPayload);
+
+    // GET /api/v2/youtube/hub returns uploadDefaults on the channel
+    const hubRes = await request(origin, token, "GET", "/api/v2/youtube/hub");
+    assert.equal(hubRes.status, 200);
+    const hub = await hubRes.json();
+    const hubChannel = hub.channels.find(c => c.id === channel.id);
+    assert.ok(hubChannel);
+    assert.deepEqual(hubChannel.uploadDefaults, defaultsPayload);
+
+    // Creating a NEW project under that channel inherits all saved uploadDefaults
+    const projRes = await request(origin, token, "POST", "/api/v2/projects", {
+      title: "PlateUp Episode 1",
+      format: "long",
+      channelId: channel.id
+    });
+    assert.equal(projRes.status, 201);
+    const proj = await projRes.json();
+    assert.equal(proj.youtubePackage.categoryId, "20");
+    assert.equal(proj.youtubePackage.defaultLanguage, "tr");
+    assert.equal(proj.youtubePackage.privacyStatus, "unlisted");
+    assert.equal(proj.youtubePackage.madeForKids, false);
+    assert.equal(proj.youtubePackage.containsSyntheticMedia, true);
+    assert.deepEqual(proj.youtubePackage.tags, ["Oynexa", "PlateUp"]);
+    assert.deepEqual(proj.youtubePackage.playlistIds, ["pl_1"]);
+
+    // upsertChannel (without uploadDefaults) preserves existing uploadDefaults
+    const dbPath = join(dir, "v2-studio.sqlite");
+    const store = new V2Store(dbPath, join(dir, "workspace"));
+    try {
+      const refreshed = store.upsertChannel({
+        id: channel.id,
+        title: "Oynexa Refreshed",
+        handle: "@oynexa",
+        avatarUrl: null,
+        subscriberCount: 4200,
+        videoCount: 50,
+        status: "connected",
+        permissions: updatedChannel.permissions,
+        vaultRef: null,
+        lastCheckedAt: new Date().toISOString(),
+        tokenExpiresAt: null
+      });
+      assert.equal(refreshed.title, "Oynexa Refreshed");
+      assert.deepEqual(refreshed.uploadDefaults, defaultsPayload);
+    } finally {
+      store.close();
+    }
+  });
 });

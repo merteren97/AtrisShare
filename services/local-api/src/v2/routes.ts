@@ -9,6 +9,7 @@ import type { V2Store } from "./store.js";
 import {
   aiGenerateSchema,
   analyzeMediaRequestSchema,
+  channelUploadDefaultsSchema,
   createBlueprintSchema,
   createLocalChannelSchema,
   createPlaylistSchema,
@@ -194,6 +195,16 @@ export async function handleV2Route(
   const selectChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/select$/.exec(path);
   if (selectChannelMatch && method === "POST") {
     ctx.sendJson(200, ctx.youtubeHub.selectChannel(decodeURIComponent(selectChannelMatch[1]!)));
+    return true;
+  }
+  const channelDefaultsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/defaults$/.exec(path);
+  if (channelDefaultsMatch && method === "PATCH") {
+    const channelId = decodeURIComponent(channelDefaultsMatch[1]!);
+    const input = channelUploadDefaultsSchema.parse(await ctx.readJson());
+    const updated = ctx.store.updateChannelDefaults(channelId, input);
+    if (!updated) throw new WorkspaceError(404, "channel_not_found");
+    const { vaultRef: _vaultRef, ...pub } = updated as typeof updated & { vaultRef?: string | null };
+    ctx.sendJson(200, pub);
     return true;
   }
   const checkChannelMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/check$/.exec(path);
@@ -642,7 +653,7 @@ export async function handleV2Route(
   if (thumbUploadMatch && method === "POST") {
     const projectId = decodeURIComponent(thumbUploadMatch[1]!);
     const input = thumbnailUploadSchema.parse(await ctx.readJson(8 * 1024 * 1024));
-    const result = ctx.workspace.saveCustomThumbnail(projectId, input.dataUrl, input.label);
+    const result = await ctx.workspace.saveCustomThumbnail(projectId, input.dataUrl, input.label);
     ctx.sendJson(201, result);
     return true;
   }

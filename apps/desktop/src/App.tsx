@@ -62,6 +62,7 @@ import {
   retryQueueJob,
   saveYouTubeClientJson,
   selectYouTubeChannel,
+  updateChannelDefaults,
   updateProject,
   updateQueueLimits,
   updateSettings,
@@ -74,6 +75,7 @@ import type {
   AppStage,
   AspectRatio,
   ChannelStrategyProfile,
+  ChannelUploadDefaults,
   DraftFilter,
   ImportProgressState,
   JobItem,
@@ -1072,6 +1074,31 @@ export function App() {
     }
   };
 
+  const handleSaveChannelDefaults = async (
+    channelId: string,
+    defaults: ChannelUploadDefaults,
+    options?: { silent?: boolean }
+  ) => {
+    try {
+      const updatedChannel = await updateChannelDefaults(channelId, defaults);
+      setHub((prev) =>
+        prev
+          ? {
+              ...prev,
+              channels: prev.channels.map((c) => (c.id === channelId ? updatedChannel : c))
+            }
+          : prev
+      );
+      if (!options?.silent) {
+        notify("success", dict.studio.step3.channelDefaultsSaved);
+      }
+    } catch (err) {
+      if (!options?.silent) {
+        notify("error", err instanceof Error ? err.message : dict.errors.generic);
+      }
+    }
+  };
+
   const handleConnectYouTube = async () => {
     if (!hub?.clientConfigured) {
       setOauthModalOpen(true);
@@ -1648,6 +1675,7 @@ export function App() {
                     onDeleteExport={handleDeleteExport}
                     onCheckChannel={handleCheckChannel}
                     onConnectYouTube={handleConnectYouTube}
+                    onSaveChannelDefaults={handleSaveChannelDefaults}
                     channelActionBusy={busyAction === "check" || busyAction === "connect"}
                     onGenerateAi={handleGenerateAi}
                     onGeneratePackagePart={handleGeneratePackagePart}

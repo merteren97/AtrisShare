@@ -224,6 +224,26 @@ export interface YouTubePermissions {
   thumbnails: boolean;
 }
 
+export interface ChannelUploadDefaults {
+  categoryId: string;
+  defaultLanguage: string;
+  privacyStatus: PrivacyStatus;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  defaultTags: string[];
+  defaultPlaylistIds: string[];
+}
+
+export const channelUploadDefaultsSchema = z.object({
+  categoryId: z.string().min(1).max(16).default("22"),
+  defaultLanguage: z.string().trim().min(2).max(16).default("tr"),
+  privacyStatus: privacyStatusSchema.default("private"),
+  madeForKids: z.boolean().default(false),
+  containsSyntheticMedia: z.boolean().default(false),
+  defaultTags: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
+  defaultPlaylistIds: z.array(z.string().trim().min(1).max(120)).max(10).default([])
+}).strict();
+
 export interface V2YouTubeChannel {
   id: string;
   title: string;
@@ -233,6 +253,7 @@ export interface V2YouTubeChannel {
   videoCount: number | null;
   status: ChannelStatus;
   permissions: YouTubePermissions;
+  uploadDefaults?: ChannelUploadDefaults | null;
   lastCheckedAt: string | null;
   tokenExpiresAt: string | null;
   createdAt: string;
@@ -325,7 +346,7 @@ export type PackageGenerateTarget = z.infer<typeof packageGenerateTargetSchema>;
 
 export const packageGenerateRequestSchema = z.object({
   target: packageGenerateTargetSchema,
-  brief: z.string().trim().max(500).optional()
+  brief: z.string().trim().max(2000).optional()
 }).strict();
 
 export const playlistPrivacySchema = z.enum(["public", "unlisted", "private"]);
@@ -382,7 +403,7 @@ export const youtubePackageSchema = z.object({
   madeForKids: z.boolean().default(false),
   containsSyntheticMedia: z.boolean().default(false),
   defaultLanguage: z.string().trim().min(2).max(16).default("tr"),
-  thumbnailBrief: z.string().max(500).default(""),
+  thumbnailBrief: z.string().max(2000).default(""),
   relatedVideoId: z.string().trim().min(1).max(120).nullable().default(null),
   relatedVideoTitle: z.string().max(200).default("")
 }).strict();
