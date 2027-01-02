@@ -17,12 +17,15 @@ import type {
   ExportItem,
   ImportMode,
   JobItem,
+  LiveVideoAiSuggestResponse,
+  LiveYouTubeVideoDetail,
   MediaAnalysisResult,
   MediaItem,
   MediaRole,
   PaceMode,
   PackageAiTarget,
   PrepareNativeUpdateResult,
+  PrivacyStatus,
   ProjectDetail,
   ProjectFormat,
   ProjectSummary,
@@ -36,6 +39,7 @@ import type {
   ThumbnailOption,
   TimelineLintResult,
   TimelineSegment,
+  UpdateLiveVideoPayload,
   UpdateProjectPatch,
   UpdateProgressPayload,
   V2Blueprint,
@@ -613,6 +617,8 @@ function normalizeChannelVideo(raw: Partial<ChannelVideo> & Record<string, unkno
     publishedAt: (raw.publishedAt ?? raw.published_at ?? null) as string | null,
     durationSec: Number(raw.durationSec ?? raw.duration_sec ?? 0),
     isShort: Boolean(raw.isShort ?? raw.is_short),
+    privacyStatus: (raw.privacyStatus ?? raw.privacy_status ?? null) as PrivacyStatus | null,
+    publishAt: (raw.publishAt ?? raw.publish_at ?? null) as string | null,
     views: Number(raw.views ?? 0),
     likes: Number(raw.likes ?? 0),
     comments: Number(raw.comments ?? 0),
@@ -673,6 +679,61 @@ export async function syncChannelAnalytics(channelId: string): Promise<{ job: Jo
   );
   const job = "job" in res ? res.job : res;
   return { job: normalizeJob(job) };
+}
+
+export async function getLiveYouTubeVideo(
+  channelId: string,
+  videoId: string
+): Promise<LiveYouTubeVideoDetail> {
+  return apiRequest<LiveYouTubeVideoDetail>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/videos/${encodeURIComponent(videoId)}`
+  );
+}
+
+export async function updateLiveYouTubeVideo(
+  channelId: string,
+  videoId: string,
+  payload: UpdateLiveVideoPayload
+): Promise<{
+  ok: boolean;
+  video: LiveYouTubeVideoDetail;
+  thumbnailUploaded: boolean;
+  warnings: string[];
+}> {
+  return apiRequest<{
+    ok: boolean;
+    video: LiveYouTubeVideoDetail;
+    thumbnailUploaded: boolean;
+    warnings: string[];
+  }>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/videos/${encodeURIComponent(videoId)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }
+  );
+}
+
+export async function suggestLiveYouTubeVideoAi(
+  channelId: string,
+  videoId: string,
+  payload: {
+    target: "titles" | "description" | "thumbnail" | "all";
+    currentTitle: string;
+    currentDescription: string;
+    currentTags: string[];
+    brief?: string;
+    referenceThumbnailUrl?: string | null;
+    isShort?: boolean;
+  }
+): Promise<LiveVideoAiSuggestResponse> {
+  return apiRequest<LiveVideoAiSuggestResponse>(
+    `/api/v2/youtube/channels/${encodeURIComponent(channelId)}/videos/${encodeURIComponent(videoId)}/ai-suggest`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }
+  );
 }
 
 /* ── Smart Queue API ── */

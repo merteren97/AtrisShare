@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const APP_VERSION = "1.1.3";
+export const APP_VERSION = "1.1.4";
 export const idSchema = z.uuid();
 export const platformSchema = z.enum(["youtube", "x", "tiktok", "linkedin", "local"]);
 const nameSchema = z.string().trim().min(1).max(100);

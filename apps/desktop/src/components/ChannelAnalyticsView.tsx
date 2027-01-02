@@ -11,6 +11,7 @@ import {
   Hash,
   Heart,
   Loader2,
+  Pencil,
   RefreshCw,
   Scissors,
   Sparkles,
@@ -25,8 +26,10 @@ import type {
   ChannelStrategyProfile,
   ChannelVideo,
   Language,
+  LiveYouTubeVideoDetail,
   YouTubeChannel
 } from "../lib/types.ts";
+import { ChannelVideoEditorModal } from "./ChannelVideoEditorModal.tsx";
 
 interface ChannelAnalyticsViewProps {
   dict: Dictionary;
@@ -38,7 +41,7 @@ interface ChannelAnalyticsViewProps {
   onNotify: (kind: "info" | "success" | "error", text: string) => void;
 }
 
-type VideoFilter = "all" | "shorts" | "longform";
+type VideoFilter = "all" | "shorts" | "longform" | "unlisted_private";
 type VideoSort = "views" | "retention" | "date";
 
 function computeEngagementPct(video: ChannelVideo): number {
@@ -60,6 +63,7 @@ export function ChannelAnalyticsView({
   const [syncRequesting, setSyncRequesting] = useState(false);
   const [videoFilter, setVideoFilter] = useState<VideoFilter>("all");
   const [videoSort, setVideoSort] = useState<VideoSort>("views");
+  const [editingVideo, setEditingVideo] = useState<ChannelVideo | null>(null);
   const prevSyncActiveRef = useRef(false);
 
   const loadAnalytics = useCallback(async () => {
@@ -113,6 +117,13 @@ export function ChannelAnalyticsView({
     const byType = list.filter((v) => {
       if (videoFilter === "shorts") return v.isShort;
       if (videoFilter === "longform") return !v.isShort;
+      if (videoFilter === "unlisted_private") {
+        return (
+          v.privacyStatus === "unlisted" ||
+          v.privacyStatus === "private" ||
+          v.privacyStatus === "scheduled"
+        );
+      }
       return true;
     });
     return [...byType].sort((a, b) => {
@@ -134,6 +145,26 @@ export function ChannelAnalyticsView({
     const sorted = [...list].map((v) => v.views).sort((a, b) => b - a);
     return sorted[Math.max(0, Math.floor(sorted.length * 0.25) - 1)] ?? Infinity;
   }, [data?.videos]);
+
+  const handleVideoSaved = useCallback((updated: LiveYouTubeVideoDetail) => {
+    setData((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        videos: prev.videos.map((v) =>
+          v.youtubeVideoId === updated.youtubeVideoId
+            ? {
+                ...v,
+                title: updated.title,
+                privacyStatus: updated.privacyStatus,
+                publishAt: updated.publishAt,
+                thumbnailUrl: updated.thumbnailUrl ?? v.thumbnailUrl
+              }
+            : v
+        )
+      };
+    });
+  }, []);
 
   if (!channel) {
     return (
@@ -459,7 +490,8 @@ export function ChannelAnalyticsView({
                       [
                         ["all", dict.analytics.filterAll],
                         ["shorts", dict.analytics.filterShorts],
-                        ["longform", dict.analytics.filterLongform]
+                        ["longform", dict.analytics.filterLongform],
+                        ["unlisted_private", dict.analytics.filterUnlistedPrivate]
                       ] as const
                     ).map(([id, label]) => {
                       const active = videoFilter === id;
@@ -541,6 +573,21 @@ export function ChannelAnalyticsView({
                             >
                               {video.isShort ? dict.analytics.badgeShort : dict.analytics.badgeLongform}
                             </span>
+                            {video.privacyStatus === "unlisted" && (
+                              <span className="rounded-md border border-amber-400/40 bg-amber-500/90 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                                {dict.analytics.privacyUnlisted}
+                              </span>
+                            )}
+                            {video.privacyStatus === "private" && (
+                              <span className="rounded-md border border-zinc-400/40 bg-zinc-700/90 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                                {dict.analytics.privacyPrivate}
+                              </span>
+                            )}
+                            {video.privacyStatus === "scheduled" && (
+                              <span className="rounded-md border border-sky-400/40 bg-sky-600/90 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
+                                {dict.analytics.privacyScheduled}
+                              </span>
+                            )}
                             {topPerformer && (
                               <span className="rounded-md border border-amber-400/40 bg-amber-500/85 px-2 py-0.5 text-[10px] font-semibold text-white backdrop-blur-md">
                                 {dict.analytics.badgeTopPerformer}
@@ -563,11 +610,23 @@ export function ChannelAnalyticsView({
                             <h4 className="line-clamp-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
                               {video.title}
                             </h4>
-                            <p className="mt-1 text-[11px] text-[var(--text-muted)]">
-                              {video.publishedAt
-                                ? formatRelativeDate(video.publishedAt, language)
-                                : "—"}
-                            </p>
+                            <div className="mt-1 flex items-center justify-between gap-2">
+                              <p className="text-[11px] text-[var(--text-muted)]">
+                                {video.publishedAt
+                                  ? formatRelativeDate(video.publishedAt, language)
+                                  : "—"}
+                              </p>
+                              {!channel.isLocal && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingVideo(video)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  {dict.analytics.editVideoButton}
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           <div className="mt-3 grid grid-cols-3 gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-center tabular-nums">
@@ -608,6 +667,17 @@ export function ChannelAnalyticsView({
           </>
         )}
       </div>
+
+      <ChannelVideoEditorModal
+        open={Boolean(editingVideo)}
+        channel={channel}
+        video={editingVideo}
+        dict={dict}
+        language={language}
+        onClose={() => setEditingVideo(null)}
+        onSaved={handleVideoSaved}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

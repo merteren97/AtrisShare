@@ -17,6 +17,7 @@ const VALID_SCOPES = [
 function createFakeStore({ channels = [], projects = [], language = "tr" } = {}) {
   const channelMap = new Map(channels.map(c => [c.id, { ...c }]));
   const projectMap = new Map(projects.map(p => [p.id, structuredClone(p)]));
+  const channelVideoMap = new Map();
   const playlistMap = new Map();
   const retentionLinks = new Map();
   const jobs = [];
@@ -32,7 +33,26 @@ function createFakeStore({ channels = [], projects = [], language = "tr" } = {})
     },
     getProject: (id) => projectMap.get(id) ?? null,
     listProjects: () => [...projectMap.values()],
-    listChannelVideos: () => [],
+    listChannelVideos: (channelId) => [...(channelVideoMap.get(channelId) ?? [])],
+    upsertChannelVideos: (channelId, videos) => {
+      const existing = channelVideoMap.get(channelId) ?? [];
+      const byId = new Map(existing.map(v => [v.youtubeVideoId, v]));
+      for (const v of videos) {
+        const prev = byId.get(v.youtubeVideoId) ?? {};
+        byId.set(v.youtubeVideoId, { ...prev, id: `${channelId}:${v.youtubeVideoId}`, channelId, ...v });
+      }
+      channelVideoMap.set(channelId, [...byId.values()]);
+    },
+    updateChannelVideoMetadata: (channelId, youtubeVideoId, patch) => {
+      const list = channelVideoMap.get(channelId) ?? [];
+      const idx = list.findIndex(v => v.youtubeVideoId === youtubeVideoId);
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...patch };
+        channelVideoMap.set(channelId, list);
+        return list[idx];
+      }
+      return null;
+    },
     listChannelPlaylists: (channelId) => playlistMap.get(channelId) ?? [],
     upsertChannelPlaylist: (pl) => {
       const list = playlistMap.get(pl.channelId) ?? [];
@@ -994,5 +1014,316 @@ describe("YouTubeHubService real resumable upload", () => {
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("YouTubeHubService live video editing & sync status", () => {
+  it("syncChannelAnalytics saves privacyStatus (unlisted, scheduled, public) and publishAt from status part", async () => {
+    const futureAt = new Date(Date.now() + 3600_000).toISOString();
+    const publishAt = new Date(Date.now() + 48 * 3600_000).toISOString();
+    const channel = makeChannel({ id: "UC_SYNC_1", status: "connected", tokenExpiresAt: futureAt });
+    const store = createFakeStore({ channels: [channel], language: "en" });
+    const vault = createFakeVault({
+      [CLIENT_REF]: JSON.stringify({ clientId: "cid-1", clientSecret: "csec-1" }),
+      [CHANNEL_VAULT_REF]: JSON.stringify({
+        accessToken: "sync-token-1",
+        refreshToken: "refresh-1",
+        expiresAt: futureAt,
+        scopes: VALID_SCOPES
+      })
+    });
+
+    let videosUrl = "";
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith("https://www.googleapis.com/youtube/v3/channels?")) {
+        return jsonResponse({
+          items: [{
+            id: "UC_SYNC_1",
+            contentDetails: { relatedPlaylists: { uploads: "UU_SYNC_1" } },
+            statistics: { subscriberCount: "100", videoCount: "3" }
+          }]
+        });
+      }
+      if (u.startsWith("https://www.googleapis.com/youtube/v3/playlistItems?")) {
+        return jsonResponse({
+          items: [
+            { contentDetails: { videoId: "vid_public_1" } },
+            { contentDetails: { videoId: "vid_unlist_2" } },
+            { contentDetails: { videoId: "vid_sched_3" } }
+          ]
+        });
+      }
+      if (u.startsWith("https://www.googleapis.com/youtube/v3/videos?")) {
+        videosUrl = u;
+        return jsonResponse({
+          items: [
+            {
+              id: "vid_public_1",
+              snippet: { title: "Public Video", publishedAt: "2026-01-01T00:00:00Z", thumbnails: { medium: { url: "https://i.ytimg.com/vi/vid_public_1/mqdefault.jpg" } } },
+              contentDetails: { duration: "PT3M10S" },
+              statistics: { viewCount: "50", likeCount: "5", commentCount: "1" },
+              status: { privacyStatus: "public" }
+            },
+            {
+              id: "vid_unlist_2",
+              snippet: { title: "Unlisted Video", publishedAt: "2026-01-02T00:00:00Z" },
+              contentDetails: { duration: "PT1M05S" },
+              statistics: { viewCount: "12", likeCount: "1", commentCount: "0" },
+              status: { privacyStatus: "unlisted" }
+            },
+            {
+              id: "vid_sched_3",
+              snippet: { title: "Scheduled Video", publishedAt: "2026-01-03T00:00:00Z" },
+              contentDetails: { duration: "PT0M45S" },
+              statistics: { viewCount: "0", likeCount: "0", commentCount: "0" },
+              status: { privacyStatus: "private", publishAt }
+            }
+          ]
+        });
+      }
+      if (u.startsWith("https://youtubeanalytics.googleapis.com/")) {
+        return jsonResponse({ columnHeaders: [], rows: [] });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+
+    const hub = new YouTubeHubService(store, vault);
+    const job = hub.syncChannelAnalytics(channel.id);
+    const settled = await waitForJobSettlement(store, job.id);
+    assert.equal(settled.status, "completed");
+    assert.match(videosUrl, /part=snippet,contentDetails,statistics,status/);
+
+    const videos = store.listChannelVideos(channel.id);
+    assert.equal(videos.length, 3);
+    const byId = new Map(videos.map(v => [v.youtubeVideoId, v]));
+    assert.equal(byId.get("vid_public_1")?.privacyStatus, "public");
+    assert.equal(byId.get("vid_public_1")?.publishAt, null);
+    assert.equal(byId.get("vid_unlist_2")?.privacyStatus, "unlisted");
+    assert.equal(byId.get("vid_unlist_2")?.publishAt, null);
+    assert.equal(byId.get("vid_sched_3")?.privacyStatus, "scheduled");
+    assert.equal(byId.get("vid_sched_3")?.publishAt, publishAt);
+  });
+
+  it("getLiveVideoDetails fetches live metadata/status/thumbnail and rejects video_channel_mismatch (403)", async () => {
+    const futureAt = new Date(Date.now() + 3600_000).toISOString();
+    const publishAt = new Date(Date.now() + 72 * 3600_000).toISOString();
+    const channel = makeChannel({ id: "UC_LIVE_1", status: "connected", tokenExpiresAt: futureAt });
+    const store = createFakeStore({ channels: [channel], language: "en" });
+    const vault = createFakeVault({
+      [CLIENT_REF]: JSON.stringify({ clientId: "cid-1", clientSecret: "csec-1" }),
+      [CHANNEL_VAULT_REF]: JSON.stringify({
+        accessToken: "live-token-1",
+        refreshToken: "refresh-1",
+        expiresAt: futureAt,
+        scopes: VALID_SCOPES
+      })
+    });
+
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("id=dQw4w9WgXcQ")) {
+        return jsonResponse({
+          items: [{
+            id: "dQw4w9WgXcQ",
+            snippet: {
+              channelId: "UC_LIVE_1",
+              title: "My Live Video",
+              description: "Live description",
+              tags: ["gaming", "tips"],
+              categoryId: "20",
+              defaultLanguage: "en",
+              publishedAt: "2026-02-01T12:00:00Z",
+              thumbnails: {
+                medium: { url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg" },
+                maxres: { url: "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg" }
+              }
+            },
+            contentDetails: { duration: "PT5M30S" },
+            statistics: { viewCount: "1234", likeCount: "99", commentCount: "14" },
+            status: {
+              privacyStatus: "private",
+              publishAt,
+              selfDeclaredMadeForKids: false,
+              containsSyntheticMedia: true
+            }
+          }]
+        });
+      }
+      if (u.includes("id=OTHER_VID_1")) {
+        return jsonResponse({
+          items: [{
+            id: "OTHER_VID_1",
+            snippet: { channelId: "UC_SOMEONE_ELSE", title: "Not Mine" }
+          }]
+        });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+
+    const hub = new YouTubeHubService(store, vault);
+    const detail = await hub.getLiveVideoDetails("UC_LIVE_1", "dQw4w9WgXcQ");
+    assert.equal(detail.youtubeVideoId, "dQw4w9WgXcQ");
+    assert.equal(detail.title, "My Live Video");
+    assert.equal(detail.description, "Live description");
+    assert.deepEqual(detail.tags, ["gaming", "tips"]);
+    assert.equal(detail.categoryId, "20");
+    assert.equal(detail.defaultLanguage, "en");
+    assert.equal(detail.privacyStatus, "scheduled");
+    assert.equal(detail.publishAt, publishAt);
+    assert.equal(detail.containsSyntheticMedia, true);
+    assert.equal(detail.thumbnailUrl, "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg");
+    assert.equal(detail.durationSec, 330);
+    assert.equal(detail.isShort, false);
+    assert.equal(detail.views, 1234);
+    assert.equal(detail.watchUrl, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.equal(detail.studioUrl, "https://studio.youtube.com/video/dQw4w9WgXcQ/edit");
+
+    await assert.rejects(
+      () => hub.getLiveVideoDetails("UC_LIVE_1", "OTHER_VID_1"),
+      (err) => err?.status === 403 && err?.code === "video_channel_mismatch"
+    );
+  });
+
+  it("updateLiveVideo requires approval, validates schedule, sends PUT videos, compresses >2 MB thumbnail, and updates cache", async () => {
+    const futureAt = new Date(Date.now() + 3600_000).toISOString();
+    const publishAt = new Date(Date.now() + 24 * 3600_000).toISOString();
+    const channel = makeChannel({ id: "UC_EDIT_1", status: "connected", tokenExpiresAt: futureAt });
+    const store = createFakeStore({ channels: [channel], language: "en" });
+    store.upsertChannelVideos("UC_EDIT_1", [{
+      youtubeVideoId: "editVid12345",
+      title: "Old Title",
+      thumbnailUrl: "https://i.ytimg.com/vi/editVid12345/default.jpg",
+      publishedAt: "2026-01-10T00:00:00Z",
+      privacyStatus: "unlisted",
+      publishAt: null,
+      durationSec: 180,
+      isShort: false,
+      views: 420,
+      likes: 18,
+      comments: 3,
+      shares: 0,
+      avgViewDurationSec: null,
+      avgViewPercentage: null,
+      subscribersGained: 0,
+      syncedAt: new Date().toISOString()
+    }]);
+
+    const vault = createFakeVault({
+      [CLIENT_REF]: JSON.stringify({ clientId: "cid-1", clientSecret: "csec-1" }),
+      [CHANNEL_VAULT_REF]: JSON.stringify({
+        accessToken: "edit-token-1",
+        refreshToken: "refresh-1",
+        expiresAt: futureAt,
+        scopes: VALID_SCOPES
+      })
+    });
+
+    const oversizedPng = Buffer.alloc(2 * 1024 * 1024 + 64_000, 0x33);
+    const compressedJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]);
+    let putBody = null;
+    let thumbUploadedType = null;
+    let compressorCalled = false;
+
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const h = new Headers(init?.headers);
+      if (u === "https://www.googleapis.com/youtube/v3/videos?part=snippet,status") {
+        assert.equal(init?.method, "PUT");
+        assert.equal(h.get("Authorization"), "Bearer edit-token-1");
+        putBody = JSON.parse(String(init?.body));
+        return jsonResponse({
+          id: "editVid12345",
+          snippet: { ...putBody.snippet },
+          status: { ...putBody.status }
+        });
+      }
+      if (u === "https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=editVid12345&uploadType=media") {
+        assert.equal(init?.method, "POST");
+        thumbUploadedType = h.get("Content-Type");
+        return jsonResponse({
+          items: [{ high: { url: "https://i.ytimg.com/vi/editVid12345/hqdefault_new.jpg" } }]
+        });
+      }
+      throw new Error(`Unexpected fetch: ${u}`);
+    };
+
+    const hub = new YouTubeHubService(store, vault, fetch, {
+      thumbnailCompressor: async () => {
+        compressorCalled = true;
+        return compressedJpeg;
+      }
+    });
+
+    // Requires approved: true
+    await assert.rejects(
+      () => hub.updateLiveVideo("UC_EDIT_1", "editVid12345", {
+        approved: false,
+        title: "Nope",
+        description: "",
+        tags: [],
+        categoryId: "22",
+        defaultLanguage: "en",
+        privacyStatus: "public",
+        madeForKids: false,
+        containsSyntheticMedia: false
+      }),
+      (err) => err?.status === 400 && err?.code === "approval_required"
+    );
+
+    // Rejects scheduled with past publishAt
+    await assert.rejects(
+      () => hub.updateLiveVideo("UC_EDIT_1", "editVid12345", {
+        approved: true,
+        title: "Past Schedule",
+        description: "",
+        tags: [],
+        categoryId: "22",
+        defaultLanguage: "en",
+        privacyStatus: "scheduled",
+        publishAt: new Date(Date.now() - 60_000).toISOString(),
+        madeForKids: false,
+        containsSyntheticMedia: false
+      }),
+      (err) => err?.status === 400 && err?.code === "schedule_time_required"
+    );
+
+    // Valid scheduled update with >2 MB custom thumbnail
+    const res = await hub.updateLiveVideo("UC_EDIT_1", "editVid12345", {
+      approved: true,
+      title: "New <Awesome> Title",
+      description: "Updated desc",
+      tags: ["new", "<tag>"],
+      categoryId: "28",
+      defaultLanguage: "en-US",
+      privacyStatus: "scheduled",
+      publishAt,
+      madeForKids: false,
+      containsSyntheticMedia: true,
+      thumbnailDataUrl: `data:image/png;base64,${oversizedPng.toString("base64")}`
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.thumbnailUploaded, true);
+    assert.deepEqual(res.warnings, []);
+    assert.equal(compressorCalled, true);
+    assert.equal(thumbUploadedType, "image/jpeg");
+    assert.equal(putBody.id, "editVid12345");
+    assert.equal(putBody.snippet.title, "New Awesome Title");
+    assert.deepEqual(putBody.snippet.tags, ["new", "tag"]);
+    assert.equal(putBody.status.privacyStatus, "private");
+    assert.equal(putBody.status.publishAt, publishAt);
+    assert.equal(putBody.status.containsSyntheticMedia, true);
+
+    assert.equal(res.video.title, "New Awesome Title");
+    assert.equal(res.video.privacyStatus, "scheduled");
+    assert.equal(res.video.publishAt, publishAt);
+    assert.equal(res.video.thumbnailUrl, "https://i.ytimg.com/vi/editVid12345/hqdefault_new.jpg");
+
+    const cached = store.listChannelVideos("UC_EDIT_1").find(v => v.youtubeVideoId === "editVid12345");
+    assert.equal(cached?.title, "New Awesome Title");
+    assert.equal(cached?.privacyStatus, "scheduled");
+    assert.equal(cached?.publishAt, publishAt);
+    assert.equal(cached?.thumbnailUrl, "https://i.ytimg.com/vi/editVid12345/hqdefault_new.jpg");
   });
 });

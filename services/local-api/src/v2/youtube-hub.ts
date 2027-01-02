@@ -22,7 +22,10 @@ import type {
   ChannelPlaylistPrivacy,
   ChannelStrategyInsight,
   ChannelStrategyProfile,
+  LiveYouTubeVideoDetail,
   Pacing,
+  PrivacyStatus,
+  UpdateLiveVideoInput,
   V2ChannelPlaylist,
   V2ChannelVideo,
   V2Job,
@@ -308,6 +311,40 @@ const YOUTUBE_THUMB_COMPRESS_TARGET_BYTES = 1_950_000;
 const YOUTUBE_UPLOAD_SESSION_RE = /^https:\/\/(www|youtube)\.googleapis\.com\/upload\/youtube\/v3\/videos\?/;
 const THUMBNAIL_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i;
 const BCP47_LANG_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$/;
+const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
+
+function parseYouTubeVideoStatus(
+  status?: { privacyStatus?: string; publishAt?: string } | null
+): { privacyStatus: PrivacyStatus | undefined; publishAt: string | null } {
+  if (status?.publishAt && status?.privacyStatus === "private") {
+    return { privacyStatus: "scheduled", publishAt: status.publishAt };
+  }
+  if (
+    status?.privacyStatus === "public" ||
+    status?.privacyStatus === "unlisted" ||
+    status?.privacyStatus === "private"
+  ) {
+    return { privacyStatus: status.privacyStatus, publishAt: null };
+  }
+  return { privacyStatus: undefined, publishAt: null };
+}
+
+function pickBestYouTubeThumbnail(
+  thumbs?: {
+    maxres?: { url?: string };
+    standard?: { url?: string };
+    high?: { url?: string };
+    medium?: { url?: string };
+    default?: { url?: string };
+  } | null
+): string | null {
+  return thumbs?.maxres?.url
+    ?? thumbs?.standard?.url
+    ?? thumbs?.high?.url
+    ?? thumbs?.medium?.url
+    ?? thumbs?.default?.url
+    ?? null;
+}
 
 export type ThumbnailCompressor = (buffer: Buffer, ext: string, signal: AbortSignal) => Promise<Buffer | null>;
 
@@ -1180,7 +1217,7 @@ export class YouTubeHubService {
     }
 
     onProgress?.(65, language === "tr" ? "Video detayları alınıyor" : "Fetching video details");
-    const vidsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${encodeURIComponent(videoIds.join(","))}`;
+    const vidsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics,status&id=${encodeURIComponent(videoIds.join(","))}`;
     const vidsRes = await this.transport(vidsUrl, { headers: authHeader });
     if (!vidsRes.ok) {
       throw new WorkspaceError(502, "youtube_videos_fetch_failed");
@@ -1200,6 +1237,7 @@ export class YouTubeHubService {
         };
         contentDetails?: { duration?: string };
         statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+        status?: { privacyStatus?: string; publishAt?: string };
       }>;
     };
 
@@ -1264,6 +1302,7 @@ export class YouTubeHubService {
         const isShort = (durationSec > 0 && durationSec <= 65) || /#shorts/i.test(`${title} ${description}`);
         const metric = analyticsByVideo.get(item.id);
         const apiViews = Number(item.statistics?.viewCount ?? 0);
+        const parsedStatus = parseYouTubeVideoStatus(item.status);
         return {
           youtubeVideoId: item.id,
           title,
@@ -1272,6 +1311,8 @@ export class YouTubeHubService {
             ?? item.snippet?.thumbnails?.default?.url
             ?? null,
           publishedAt: item.snippet?.publishedAt ?? null,
+          ...(parsedStatus.privacyStatus ? { privacyStatus: parsedStatus.privacyStatus } : {}),
+          publishAt: parsedStatus.publishAt,
           durationSec,
           isShort,
           views: Math.max(apiViews, metric?.views ?? 0),
@@ -1298,6 +1339,365 @@ export class YouTubeHubService {
     if (!channel) throw new WorkspaceError(404, "channel_not_found");
     const videos = this.store.listChannelVideos(channelId);
     return buildChannelAnalyticsResponse(videos);
+  }
+
+  async getLiveVideoDetails(channelId: string, videoId: string): Promise<LiveYouTubeVideoDetail> {
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+
+    const cleanVideoId = typeof videoId === "string" ? videoId.trim() : "";
+    if (!YOUTUBE_VIDEO_ID_RE.test(cleanVideoId)) {
+      throw new WorkspaceError(400, "invalid_video_id");
+    }
+
+    if (channel.id.startsWith("local:")) {
+      const cached = this.store
+        .listChannelVideos(channelId)
+        .find(v => v.youtubeVideoId === cleanVideoId);
+      if (!cached) throw new WorkspaceError(404, "video_not_found");
+      return {
+        youtubeVideoId: cached.youtubeVideoId,
+        channelId: channel.id,
+        title: cached.title,
+        description: "",
+        tags: [],
+        categoryId: "22",
+        defaultLanguage: this.store.getSettings().language,
+        privacyStatus: cached.privacyStatus ?? "private",
+        publishAt: cached.publishAt ?? null,
+        madeForKids: false,
+        containsSyntheticMedia: false,
+        thumbnailUrl: cached.thumbnailUrl,
+        durationSec: cached.durationSec,
+        isShort: cached.isShort,
+        views: cached.views,
+        likes: cached.likes,
+        comments: cached.comments,
+        publishedAt: cached.publishedAt,
+        watchUrl: `https://www.youtube.com/watch?v=${cached.youtubeVideoId}`,
+        studioUrl: `https://studio.youtube.com/video/${cached.youtubeVideoId}/edit`
+      };
+    }
+
+    let tokens = await this.resolveValidTokens(channel);
+    const fetchVideo = (accessToken: string) =>
+      this.transport(
+        `https://www.googleapis.com/youtube/v3/videos?part=snippet,status,statistics,contentDetails&id=${encodeURIComponent(cleanVideoId)}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+
+    let res = await fetchVideo(tokens.accessToken);
+    if (res.status === 401) {
+      tokens = await this.resolveValidTokens(channel, { forceRefresh: true });
+      res = await fetchVideo(tokens.accessToken);
+    }
+    if (!res.ok) {
+      throw new WorkspaceError(502, "youtube_video_fetch_failed");
+    }
+
+    const data = (await res.json()) as {
+      items?: Array<{
+        id?: string;
+        snippet?: {
+          channelId?: string;
+          title?: string;
+          description?: string;
+          tags?: string[];
+          categoryId?: string;
+          defaultLanguage?: string;
+          publishedAt?: string;
+          thumbnails?: {
+            maxres?: { url?: string };
+            standard?: { url?: string };
+            high?: { url?: string };
+            medium?: { url?: string };
+            default?: { url?: string };
+          };
+        };
+        contentDetails?: { duration?: string };
+        statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
+        status?: {
+          privacyStatus?: string;
+          publishAt?: string;
+          selfDeclaredMadeForKids?: boolean;
+          containsSyntheticMedia?: boolean;
+        };
+      }>;
+    };
+
+    const item = data.items?.[0];
+    if (!item) throw new WorkspaceError(404, "video_not_found");
+    if (item.snippet?.channelId !== channelId) {
+      throw new WorkspaceError(403, "video_channel_mismatch");
+    }
+
+    const title = item.snippet?.title?.trim() || "Untitled";
+    const description = item.snippet?.description ?? "";
+    const durationSec = parseIsoDurationSec(item.contentDetails?.duration);
+    const isShort = (durationSec > 0 && durationSec <= 65) || /#shorts/i.test(`${title} ${description}`);
+    const parsedStatus = parseYouTubeVideoStatus(item.status);
+    const resolvedId = item.id || cleanVideoId;
+
+    return {
+      youtubeVideoId: resolvedId,
+      channelId,
+      title,
+      description,
+      tags: Array.isArray(item.snippet?.tags) ? item.snippet.tags.filter((t): t is string => typeof t === "string") : [],
+      categoryId: item.snippet?.categoryId || "22",
+      defaultLanguage: item.snippet?.defaultLanguage || "tr",
+      privacyStatus: parsedStatus.privacyStatus ?? "private",
+      publishAt: parsedStatus.publishAt,
+      madeForKids: Boolean(item.status?.selfDeclaredMadeForKids),
+      containsSyntheticMedia: Boolean(item.status?.containsSyntheticMedia),
+      thumbnailUrl: pickBestYouTubeThumbnail(item.snippet?.thumbnails),
+      durationSec,
+      isShort,
+      views: Number(item.statistics?.viewCount ?? 0),
+      likes: Number(item.statistics?.likeCount ?? 0),
+      comments: Number(item.statistics?.commentCount ?? 0),
+      publishedAt: item.snippet?.publishedAt ?? null,
+      watchUrl: `https://www.youtube.com/watch?v=${resolvedId}`,
+      studioUrl: `https://studio.youtube.com/video/${resolvedId}/edit`
+    };
+  }
+
+  async updateLiveVideo(
+    channelId: string,
+    videoId: string,
+    input: UpdateLiveVideoInput
+  ): Promise<{ ok: true; video: LiveYouTubeVideoDetail; thumbnailUploaded: boolean; warnings: string[] }> {
+    if (!input.approved) {
+      throw new WorkspaceError(400, "approval_required");
+    }
+    const channel = this.store.getChannel(channelId);
+    if (!channel) throw new WorkspaceError(404, "channel_not_found");
+    if (!channel.permissions.upload) throw new WorkspaceError(403, "missing_upload_permission");
+
+    const cleanVideoId = typeof videoId === "string" ? videoId.trim() : "";
+    if (!YOUTUBE_VIDEO_ID_RE.test(cleanVideoId)) {
+      throw new WorkspaceError(400, "invalid_video_id");
+    }
+
+    const isScheduled = input.privacyStatus === "scheduled";
+    if (
+      isScheduled &&
+      (!input.publishAt || !Number.isFinite(Date.parse(input.publishAt)) || Date.parse(input.publishAt) <= Date.now() + 60_000)
+    ) {
+      throw new WorkspaceError(400, "schedule_time_required");
+    }
+
+    const language = this.store.getSettings().language;
+    let tokens = await this.resolveValidTokens(channel);
+
+    const title = sanitizeYouTubeText(input.title, 100) || "Untitled Video";
+    const description = sanitizeYouTubeText(input.description, 5000);
+    const tags = sanitizeYouTubeTags(input.tags);
+    const categoryId = (input.categoryId || "22").trim() || "22";
+    const defaultLanguage = (input.defaultLanguage || "").trim();
+
+    const putPayload = {
+      id: cleanVideoId,
+      snippet: {
+        title,
+        description,
+        tags,
+        categoryId,
+        ...(BCP47_LANG_RE.test(defaultLanguage) ? { defaultLanguage } : {})
+      },
+      status: isScheduled
+        ? {
+            privacyStatus: "private",
+            publishAt: input.publishAt,
+            selfDeclaredMadeForKids: Boolean(input.madeForKids),
+            ...(input.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
+          }
+        : {
+            privacyStatus: input.privacyStatus,
+            selfDeclaredMadeForKids: Boolean(input.madeForKids),
+            ...(input.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
+          }
+    };
+    const putBody = JSON.stringify(putPayload);
+
+    const doPut = (accessToken: string) =>
+      this.transport("https://www.googleapis.com/youtube/v3/videos?part=snippet,status", {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8"
+        },
+        body: putBody
+      });
+
+    let res = await doPut(tokens.accessToken);
+    if (res.status === 401) {
+      tokens = await this.resolveValidTokens(channel, { forceRefresh: true });
+      res = await doPut(tokens.accessToken);
+    }
+    if (!res.ok) {
+      const parsed = await parseGoogleUploadError(res, language);
+      throw new WorkspaceError(res.status === 403 ? 403 : 502, parsed.code);
+    }
+
+    const updatedData = (await res.json()) as {
+      id?: string;
+      snippet?: {
+        title?: string;
+        description?: string;
+        tags?: string[];
+        categoryId?: string;
+        defaultLanguage?: string;
+        publishedAt?: string;
+        thumbnails?: {
+          maxres?: { url?: string };
+          standard?: { url?: string };
+          high?: { url?: string };
+          medium?: { url?: string };
+          default?: { url?: string };
+        };
+      };
+      status?: {
+        privacyStatus?: string;
+        publishAt?: string;
+        selfDeclaredMadeForKids?: boolean;
+        containsSyntheticMedia?: boolean;
+      };
+    };
+
+    // Optional Custom / AI Thumbnail Upload (non-fatal)
+    const warnings: string[] = [];
+    let thumbnailUploaded = false;
+    let updatedThumbUrl: string | null = null;
+    if (input.thumbnailDataUrl && channel.permissions.thumbnails) {
+      const match = THUMBNAIL_DATA_URL_RE.exec(input.thumbnailDataUrl.trim());
+      if (match?.[1] && match[2]) {
+        let ext = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+        let thumbBuf: Buffer = Buffer.from(match[2], "base64");
+        if (thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+          const abortCtrl = new AbortController();
+          const dataDir = typeof this.store.getDataDirectory === "function"
+            ? this.store.getDataDirectory()
+            : "";
+          const ffmpegBin = dataDir
+            ? (resolveMediaToolBinary("ffmpeg", dataDir).path ?? "ffmpeg")
+            : "ffmpeg";
+          const compressed = this.thumbnailCompressor
+            ? await this.thumbnailCompressor(thumbBuf, ext, abortCtrl.signal)
+            : await compressThumbnailForYouTube(thumbBuf, ext, ffmpegBin, abortCtrl.signal);
+          if (compressed && compressed.length > 0 && compressed.length <= MAX_THUMBNAIL_BYTES) {
+            thumbBuf = compressed;
+            ext = "jpeg";
+          }
+        }
+        if (thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+          warnings.push(
+            language === "tr"
+              ? "Kapak görseli 2 MB sınırını aştığı için atlandı (video bilgileri güncellendi)."
+              : "Thumbnail skipped because it exceeds YouTube's 2 MB limit (video metadata updated)."
+          );
+        } else {
+          try {
+            const thumbRes = await this.transport(
+              `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(cleanVideoId)}&uploadType=media`,
+              {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${tokens.accessToken}`,
+                  "Content-Type": `image/${ext}`
+                },
+                body: new Uint8Array(thumbBuf)
+              }
+            );
+            if (thumbRes.ok) {
+              thumbnailUploaded = true;
+              try {
+                const thumbData = (await thumbRes.json()) as {
+                  items?: Array<{
+                    high?: { url?: string };
+                    medium?: { url?: string };
+                    default?: { url?: string };
+                  }>;
+                };
+                const tItem = thumbData.items?.[0];
+                updatedThumbUrl = tItem?.high?.url ?? tItem?.medium?.url ?? tItem?.default?.url ?? null;
+              } catch {
+                // ignore unparseable thumbnail response body
+              }
+            } else {
+              warnings.push(
+                language === "tr"
+                  ? `Kapak görseli yüklenemedi (HTTP ${thumbRes.status}). Kanal doğrulanmamış olabilir.`
+                  : `Custom thumbnail could not be uploaded (HTTP ${thumbRes.status}). Channel may need verification.`
+              );
+            }
+          } catch {
+            warnings.push(
+              language === "tr"
+                ? "Kapak görseli yüklenirken bağlantı hatası oluştu (video bilgileri güncellendi)."
+                : "Network error while uploading thumbnail (video metadata updated)."
+            );
+          }
+        }
+      }
+    }
+
+    const effectivePrivacy: PrivacyStatus = isScheduled ? "scheduled" : input.privacyStatus;
+    const effectivePublishAt = isScheduled ? (input.publishAt ?? null) : null;
+    const mergedTitle = updatedData.snippet?.title?.trim() || title;
+    const mergedDesc = updatedData.snippet?.description ?? description;
+    const mergedTags = Array.isArray(updatedData.snippet?.tags)
+      ? updatedData.snippet.tags.filter((t): t is string => typeof t === "string")
+      : tags;
+    const parsedResponseStatus = parseYouTubeVideoStatus(updatedData.status);
+    const mergedPrivacy = parsedResponseStatus.privacyStatus ?? effectivePrivacy;
+    const mergedPublishAt = parsedResponseStatus.privacyStatus
+      ? parsedResponseStatus.publishAt
+      : effectivePublishAt;
+
+    if (typeof this.store.updateChannelVideoMetadata === "function") {
+      this.store.updateChannelVideoMetadata(channelId, cleanVideoId, {
+        title: mergedTitle,
+        privacyStatus: mergedPrivacy,
+        publishAt: mergedPublishAt,
+        ...(updatedThumbUrl ? { thumbnailUrl: updatedThumbUrl } : {})
+      });
+    }
+
+    const cached = this.store
+      .listChannelVideos(channelId)
+      .find(v => v.youtubeVideoId === cleanVideoId);
+    const finalThumbUrl = updatedThumbUrl
+      ?? pickBestYouTubeThumbnail(updatedData.snippet?.thumbnails)
+      ?? cached?.thumbnailUrl
+      ?? null;
+    const durationSec = cached?.durationSec ?? 0;
+    const isShort = cached?.isShort ?? ((durationSec > 0 && durationSec <= 65) || /#shorts/i.test(`${mergedTitle} ${mergedDesc}`));
+
+    const video: LiveYouTubeVideoDetail = {
+      youtubeVideoId: updatedData.id || cleanVideoId,
+      channelId,
+      title: mergedTitle,
+      description: mergedDesc,
+      tags: mergedTags,
+      categoryId: updatedData.snippet?.categoryId || categoryId,
+      defaultLanguage: updatedData.snippet?.defaultLanguage || (defaultLanguage || "tr"),
+      privacyStatus: mergedPrivacy,
+      publishAt: mergedPublishAt,
+      madeForKids: updatedData.status?.selfDeclaredMadeForKids ?? Boolean(input.madeForKids),
+      containsSyntheticMedia: updatedData.status?.containsSyntheticMedia ?? Boolean(input.containsSyntheticMedia),
+      thumbnailUrl: finalThumbUrl,
+      durationSec,
+      isShort,
+      views: cached?.views ?? 0,
+      likes: cached?.likes ?? 0,
+      comments: cached?.comments ?? 0,
+      publishedAt: updatedData.snippet?.publishedAt ?? cached?.publishedAt ?? null,
+      watchUrl: `https://www.youtube.com/watch?v=${cleanVideoId}`,
+      studioUrl: `https://studio.youtube.com/video/${cleanVideoId}/edit`
+    };
+
+    return { ok: true, video, thumbnailUploaded, warnings };
   }
 
   async getRetention(channelId: string, videoId: string): Promise<YouTubeRetentionCurve> {

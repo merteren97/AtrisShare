@@ -250,6 +250,26 @@ export interface Dictionary {
     filterAll: string;
     filterShorts: string;
     filterLongform: string;
+    filterUnlistedPrivate: string;
+    editVideoButton: string;
+    privacyPublic: string;
+    privacyUnlisted: string;
+    privacyPrivate: string;
+    privacyScheduled: string;
+    liveEditorTitle: string;
+    liveEditorSubtitle: string;
+    liveEditorLoading: string;
+    liveEditorApproval: string;
+    liveEditorSaveButton: string;
+    liveEditorSaving: string;
+    liveEditorSaved: string;
+    liveEditorAiAll: string;
+    liveEditorAiTitles: string;
+    liveEditorAiDesc: string;
+    liveEditorAiThumb: string;
+    liveEditorUploadThumb: string;
+    liveEditorThumbText: string;
+    liveEditorClose: string;
     sortViews: string;
     sortRetention: string;
     sortDate: string;
@@ -1011,6 +1031,26 @@ const tr: Dictionary = {
     filterAll: "Tümü",
     filterShorts: "Shorts",
     filterLongform: "Normal Videolar",
+    filterUnlistedPrivate: "Liste Dışı / Gizli",
+    editVideoButton: "Düzenle",
+    privacyPublic: "Herkese Açık",
+    privacyUnlisted: "Liste Dışı",
+    privacyPrivate: "Gizli",
+    privacyScheduled: "Zamanlanmış",
+    liveEditorTitle: "Canlı YouTube Video Düzenleyici",
+    liveEditorSubtitle: "Mevcut veya liste dışı videonun başlığını, kapağını, açıklamasını ve görünürlüğünü YouTube'da doğrudan güncelle.",
+    liveEditorLoading: "YouTube'dan canlı video bilgileri alınıyor...",
+    liveEditorApproval: "Değişiklikleri kontrol ettim; bu YouTube videosunu canlı olarak güncellemeyi onaylıyorum.",
+    liveEditorSaveButton: "YouTube'da Güncelle",
+    liveEditorSaving: "YouTube'da güncelleniyor...",
+    liveEditorSaved: "YouTube videosu başarıyla güncellendi!",
+    liveEditorAiAll: "AI ile Yenile",
+    liveEditorAiTitles: "AI Başlıklar",
+    liveEditorAiDesc: "AI Açıklama",
+    liveEditorAiThumb: "AI Kapak Üret",
+    liveEditorUploadThumb: "Görsel Yükle",
+    liveEditorThumbText: "Kapağa Yazı Ekle",
+    liveEditorClose: "Kapat",
     sortViews: "İzlenme",
     sortRetention: "Tutma %",
     sortDate: "Tarih",
@@ -1772,6 +1812,26 @@ const en: Dictionary = {
     filterAll: "All",
     filterShorts: "Shorts",
     filterLongform: "Normal Videos",
+    filterUnlistedPrivate: "Unlisted / Private",
+    editVideoButton: "Edit",
+    privacyPublic: "Public",
+    privacyUnlisted: "Unlisted",
+    privacyPrivate: "Private",
+    privacyScheduled: "Scheduled",
+    liveEditorTitle: "Live YouTube Video Editor",
+    liveEditorSubtitle: "Update title, thumbnail, description, and visibility directly on YouTube.",
+    liveEditorLoading: "Loading live video details from YouTube...",
+    liveEditorApproval: "I reviewed the changes and approve updating this video live on YouTube.",
+    liveEditorSaveButton: "Update on YouTube",
+    liveEditorSaving: "Updating on YouTube...",
+    liveEditorSaved: "YouTube video updated successfully!",
+    liveEditorAiAll: "AI Refresh",
+    liveEditorAiTitles: "AI Titles",
+    liveEditorAiDesc: "AI Description",
+    liveEditorAiThumb: "AI Thumbnail",
+    liveEditorUploadThumb: "Upload Image",
+    liveEditorThumbText: "Add Cover Text",
+    liveEditorClose: "Close",
     sortViews: "Views",
     sortRetention: "Retention %",
     sortDate: "Date",

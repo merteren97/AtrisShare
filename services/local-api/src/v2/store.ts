@@ -19,6 +19,7 @@ import {
   type JobStatus,
   type Language,
   type MediaRole,
+  type PrivacyStatus,
   type ProjectFormat,
   type QueueLimits,
   type QueueReason,
@@ -356,6 +357,8 @@ export class V2Store {
     this.ensureColumn("v2_settings", "max_heavy_jobs", "INTEGER NOT NULL DEFAULT 1");
     this.ensureColumn("v2_settings", "max_light_jobs", "INTEGER NOT NULL DEFAULT 4");
     this.ensureColumn("v2_youtube_channels", "upload_defaults_json", "TEXT");
+    this.ensureColumn("v2_channel_videos", "privacy_status", "TEXT");
+    this.ensureColumn("v2_channel_videos", "publish_at", "TEXT");
     this.ensureColumn("v2_projects", "channel_id", "TEXT");
     this.ensureColumn("v2_media", "thumb_path", "TEXT");
     this.ensureColumn("v2_media", "role", "TEXT NOT NULL DEFAULT 'raw'");
@@ -830,6 +833,8 @@ export class V2Store {
       avgViewDurationSec: r.avg_view_duration_sec !== null ? Number(r.avg_view_duration_sec) : null,
       avgViewPercentage: r.avg_view_percentage !== null ? Number(r.avg_view_percentage) : null,
       subscribersGained: Number(r.subscribers_gained ?? 0),
+      privacyStatus: r.privacy_status ? (String(r.privacy_status) as PrivacyStatus) : null,
+      publishAt: r.publish_at ? String(r.publish_at) : null,
       syncedAt: String(r.synced_at)
     };
   }
@@ -899,8 +904,8 @@ export class V2Store {
       INSERT INTO v2_channel_videos (
         id, channel_id, youtube_video_id, title, thumbnail_url, published_at,
         duration_sec, is_short, views, likes, comments, shares,
-        avg_view_duration_sec, avg_view_percentage, subscribers_gained, synced_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        avg_view_duration_sec, avg_view_percentage, subscribers_gained, privacy_status, publish_at, synced_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(channel_id, youtube_video_id) DO UPDATE SET
         title = excluded.title,
         thumbnail_url = excluded.thumbnail_url,
@@ -914,10 +919,14 @@ export class V2Store {
         avg_view_duration_sec = excluded.avg_view_duration_sec,
         avg_view_percentage = excluded.avg_view_percentage,
         subscribers_gained = excluded.subscribers_gained,
+        privacy_status = CASE WHEN ? = 1 THEN excluded.privacy_status ELSE v2_channel_videos.privacy_status END,
+        publish_at = CASE WHEN ? = 1 THEN excluded.publish_at ELSE v2_channel_videos.publish_at END,
         synced_at = excluded.synced_at
     `);
     for (const video of videos) {
       const id = video.id ?? `vid:${randomUUID().slice(0, 12)}`;
+      const hasPrivacyStatus = video.privacyStatus !== undefined ? 1 : 0;
+      const hasPublishAt = video.publishAt !== undefined ? 1 : 0;
       stmt.run(
         id,
         channelId,
@@ -938,10 +947,53 @@ export class V2Store {
           ? Math.max(0, Number(video.avgViewPercentage))
           : null,
         Math.max(0, Math.trunc(Number(video.subscribersGained) || 0)),
-        video.syncedAt ?? syncedAtFallback
+        video.privacyStatus ?? null,
+        video.publishAt ?? null,
+        video.syncedAt ?? syncedAtFallback,
+        hasPrivacyStatus,
+        hasPublishAt
       );
     }
     return this.listChannelVideos(channelId);
+  }
+
+  updateChannelVideoMetadata(
+    channelId: string,
+    youtubeVideoId: string,
+    patch: {
+      title?: string | undefined;
+      privacyStatus?: PrivacyStatus | null | undefined;
+      publishAt?: string | null | undefined;
+      thumbnailUrl?: string | null | undefined;
+    }
+  ): V2ChannelVideo | null {
+    const sets: string[] = [];
+    const params: Array<string | null> = [];
+    if (patch.title !== undefined) {
+      sets.push("title = ?");
+      params.push(patch.title);
+    }
+    if (patch.privacyStatus !== undefined) {
+      sets.push("privacy_status = ?");
+      params.push(patch.privacyStatus ?? null);
+    }
+    if (patch.publishAt !== undefined) {
+      sets.push("publish_at = ?");
+      params.push(patch.publishAt ?? null);
+    }
+    if (patch.thumbnailUrl !== undefined) {
+      sets.push("thumbnail_url = ?");
+      params.push(patch.thumbnailUrl ?? null);
+    }
+    if (sets.length > 0) {
+      this.db.prepare(
+        `UPDATE v2_channel_videos SET ${sets.join(", ")} WHERE channel_id = ? AND youtube_video_id = ?`
+      ).run(...params, channelId, youtubeVideoId);
+    }
+    const row = this.db.prepare(
+      "SELECT * FROM v2_channel_videos WHERE channel_id = ? AND youtube_video_id = ?"
+    ).get(channelId, youtubeVideoId) as Row | undefined;
+    return row ? this.channelVideoFromRow(row) : null;
   }
 
   // ---- Channel Playlists ----

@@ -18,6 +18,7 @@ import {
   generateBlueprintSchema,
   importPathsSchema,
   installToolSchema,
+  liveVideoAiSuggestSchema,
   packageGenerateRequestSchema,
   publishRequestSchema,
   qcMediaRequestSchema,
@@ -25,6 +26,7 @@ import {
   thumbnailCaptureSchema,
   thumbnailUploadSchema,
   updateBlueprintSchema,
+  updateLiveVideoSchema,
   updateProjectSchema,
   updateQueueLimitsSchema,
   updateSettingsSchema,
@@ -224,6 +226,37 @@ export async function handleV2Route(
     const analytics = ctx.youtubeHub.getChannelAnalytics(id);
     ctx.sendJson(200, { ...analytics, editHistory: ctx.store.editHistory(id) });
     return true;
+  }
+  const liveVideoAiSuggestMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/videos\/([^/]+)\/ai-suggest$/.exec(path);
+  if (liveVideoAiSuggestMatch && method === "POST") {
+    const channelId = decodeURIComponent(liveVideoAiSuggestMatch[1]!);
+    const videoId = decodeURIComponent(liveVideoAiSuggestMatch[2]!);
+    const input = liveVideoAiSuggestSchema.parse(await ctx.readJson(256 * 1024));
+    const result = await ctx.aiEngine.suggestLiveVideoPackage(
+      channelId,
+      videoId,
+      input,
+      ctx.youtubeHub.getChannelAnalytics(channelId)
+    );
+    ctx.sendJson(200, result);
+    return true;
+  }
+  const liveVideoMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/videos\/([^/]+)$/.exec(path);
+  if (liveVideoMatch) {
+    const channelId = decodeURIComponent(liveVideoMatch[1]!);
+    const videoId = decodeURIComponent(liveVideoMatch[2]!);
+    if (method === "GET") {
+      const detail = await ctx.youtubeHub.getLiveVideoDetails(channelId, videoId);
+      ctx.sendJson(200, detail);
+      return true;
+    }
+    if (method === "PATCH") {
+      const input = updateLiveVideoSchema.parse(await ctx.readJson(12 * 1024 * 1024));
+      const result = await ctx.youtubeHub.updateLiveVideo(channelId, videoId, input);
+      ctx.sendJson(200, result);
+      return true;
+    }
+    throw new WorkspaceError(405, "method_not_allowed");
   }
   const channelPlaylistsMatch = /^\/api\/v2\/youtube\/channels\/([^/]+)\/playlists$/.exec(path);
   if (channelPlaylistsMatch) {

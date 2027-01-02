@@ -7,8 +7,8 @@ import { resolveWhisperModelPath } from "./media-analyzer.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createWriteStream, existsSync } from "node:fs";
-import { mkdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -52,6 +52,7 @@ import type {
   ChannelStrategyProfile,
   InstallToolTarget,
   Language,
+  LiveVideoAiSuggestInput,
   Pacing,
   PackageGenerateTarget,
   ProjectFormat,
@@ -4135,5 +4136,267 @@ export class AiEngine {
         await unlink(tmp).catch(() => undefined);
       }
     }
+  }
+
+  async suggestLiveVideoPackage(
+    _channelId: string,
+    _videoId: string,
+    input: LiveVideoAiSuggestInput,
+    analytics?: { strategy?: ChannelStrategyProfile | null } | null
+  ): Promise<{
+    titleOptions: string[];
+    description?: string;
+    tags?: string[];
+    thumbnailBrief?: string;
+    thumbnailDataUrl?: string | null;
+    engine: string;
+    warnings: string[];
+  }> {
+    const settings = this.store.getSettings();
+    const language = settings.language;
+    const warnings: string[] = [];
+    const target = input.target ?? "all";
+    const wantText = target === "titles" || target === "description" || target === "all";
+    const wantThumb = target === "thumbnail" || target === "all";
+    const isShort = Boolean(input.isShort);
+    const currentTitle = (input.currentTitle || "").trim();
+    const currentDescription = (input.currentDescription || "").trim();
+    const brief = (input.brief || "").trim();
+    const strategy = analytics?.strategy ?? null;
+
+    const detectedClis = settings.aiProvider === "local" || process.env.ATRIS_V2_DISABLE_CLI === "1"
+      ? []
+      : await detectLocalAiClis();
+    const effectiveCli = process.env.ATRIS_V2_DISABLE_CLI === "1"
+      ? null
+      : resolveEffectiveCliProvider(settings.aiProvider, detectedClis);
+
+    let titleOptions: string[] = [];
+    let description: string | undefined;
+    let tags: string[] | undefined;
+    let thumbnailBrief: string | undefined;
+    let thumbnailDataUrl: string | null = null;
+    let engine = "local-deterministic";
+
+    if (wantText && effectiveCli && !this.closed) {
+      const prompt = [
+        `You are a creative YouTube strategist refreshing an existing live YouTube video's packaging (${target}).`,
+        `Return ONLY valid JSON matching: { "titleOptions": string[4], "description": string, "tags": string[], "thumbnailBrief": string }`,
+        `Language: ${language === "tr" ? "Turkish (tr)" : "English (en)"}.`,
+        `Current title: "${currentTitle}"`,
+        `Format: ${isShort ? "YouTube Short (9:16)" : "Standard Video (16:9)"}.`,
+        currentDescription ? `Current description:\n${currentDescription.slice(0, 1200)}` : "",
+        brief ? `Creative brief / instructions: "${brief}"` : "",
+        strategy?.topKeywords?.length ? `Channel top keywords: [${strategy.topKeywords.slice(0, 8).join(", ")}]` : "",
+        `Constraints: 4-5 catchy titles <= 95 chars each; engaging SEO description <= 1800 chars; 8-15 clean tags; punchy ${isShort ? "9:16" : "16:9"} thumbnail brief <= 400 chars.`
+      ].filter(Boolean).join("\n\n");
+
+      const cliRes = await invokeAiCli({
+        provider: effectiveCli,
+        model: settings.aiModel,
+        prompt,
+        cwd: settings.workspaceRoot,
+        timeoutMs: 60_000
+      });
+
+      if (cliRes.ok) {
+        const parsed = extractJsonObject(cliRes.text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const p = parsed as Record<string, unknown>;
+          if (target === "titles" || target === "all") {
+            const parsedTitles = Array.isArray(p.titleOptions)
+              ? p.titleOptions.map(x => asNonEmptyString(x)?.slice(0, 95)).filter((x): x is string => Boolean(x)).slice(0, 5)
+              : [];
+            if (parsedTitles.length > 0) {
+              titleOptions = parsedTitles;
+              engine = cliRes.provider;
+            }
+          }
+          if (target === "description" || target === "all") {
+            const desc = asNonEmptyString(p.description)?.slice(0, 1800);
+            const parsedTags = Array.isArray(p.tags)
+              ? p.tags.map(x => asNonEmptyString(x)?.slice(0, 60)).filter((x): x is string => Boolean(x)).slice(0, 15)
+              : [];
+            if (desc) {
+              description = desc;
+              engine = cliRes.provider;
+            }
+            if (parsedTags.length > 0) {
+              tags = parsedTags;
+              engine = cliRes.provider;
+            }
+          }
+          const tBrief = asNonEmptyString(p.thumbnailBrief)?.slice(0, 400);
+          if (tBrief) {
+            thumbnailBrief = tBrief;
+            engine = cliRes.provider;
+          }
+        }
+      } else {
+        warnings.push(
+          language === "tr"
+            ? "AI metin önerisi CLI üzerinden alınamadı; yerel öneriler kullanıldı."
+            : "AI text suggestion failed via CLI; fell back to local deterministic suggestions."
+        );
+      }
+    }
+
+    if (wantText) {
+      const format: ProjectFormat = isShort ? "shorts" : "long";
+      if ((target === "titles" || target === "all") && titleOptions.length === 0) {
+        titleOptions = generateTitleOptions(currentTitle, format, language, brief || undefined, strategy);
+      }
+      if (target === "description" || target === "all") {
+        if (!description || !tags || tags.length === 0) {
+          const meta = generateDescriptionAndMeta(currentTitle, format, [], language, brief || undefined, strategy);
+          if (!description) description = meta.description.slice(0, 1800);
+          if (!tags || tags.length === 0) tags = meta.tags;
+        }
+      }
+      if (!thumbnailBrief) {
+        const aspect = isShort ? "9:16" : "16:9";
+        thumbnailBrief = language === "tr"
+          ? `${aspect} yüksek kontrastlı kapak: "${(currentTitle || "Video").slice(0, 60)}" odak noktası, net tipografi ve güçlü renk ayrımı.${brief ? ` Not: ${brief.slice(0, 120)}` : ""}`
+          : `${aspect} high-contrast thumbnail: bold focal subject for "${(currentTitle || "Video").slice(0, 60)}", crisp typography, strong color separation.${brief ? ` Note: ${brief.slice(0, 120)}` : ""}`;
+      }
+    }
+
+    if (wantThumb) {
+      const YOUTUBE_THUMB_TARGET_BYTES = 1_900_000;
+      const tmpDir = await mkdtemp(join(tmpdir(), "atris-live-thumb-"));
+      try {
+        let referenceImagePath: string | null = null;
+        if (input.referenceThumbnailUrl) {
+          try {
+            const parsedUrl = new URL(input.referenceThumbnailUrl);
+            const host = parsedUrl.hostname.toLowerCase();
+            if (
+              parsedUrl.protocol === "https:" &&
+              (host === "img.youtube.com" || host === "ytimg.com" || host.endsWith(".ytimg.com"))
+            ) {
+              const abortCtrl = new AbortController();
+              const timer = setTimeout(() => abortCtrl.abort(), 8_000);
+              try {
+                const refRes = await fetch(parsedUrl.toString(), { signal: abortCtrl.signal });
+                if (refRes.ok) {
+                  const arrBuf = await refRes.arrayBuffer();
+                  if (arrBuf.byteLength > 0 && arrBuf.byteLength <= 5 * 1024 * 1024) {
+                    const refPath = join(tmpDir, "ref.jpg");
+                    await writeFile(refPath, Buffer.from(arrBuf));
+                    referenceImagePath = refPath;
+                  }
+                }
+              } finally {
+                clearTimeout(timer);
+              }
+            }
+          } catch {
+            // Non-fatal: continue without reference image
+          }
+        }
+
+        if (effectiveCli && process.env.ATRIS_V2_DISABLE_CLI !== "1" && !this.closed) {
+          const targetDims = isShort ? "720x1280" : "1280x720";
+          const aspect = isShort ? "9:16" : "16:9";
+          const aiOutPath = join(tmpDir, "ai-live-thumb.png");
+          const imgPrompt = [
+            `Aspect ratio: ${aspect} (target dimensions: ${targetDims}).`,
+            `YouTube strict file size limit: MUST be under 2 MB (target <= 1.8 MB JPEG/PNG, avoid oversized 4K textures).`,
+            currentTitle ? `Video title: "${currentTitle}".` : "",
+            (thumbnailBrief || brief) ? `Creative brief: "${thumbnailBrief || brief}".` : "",
+            `Make it bold, high-contrast, expressive, clickable YouTube thumbnail style with readable text or punchy visual focus.`
+          ].filter(Boolean).join(" ");
+
+          const imgRes = await invokeAiCliImage({
+            provider: effectiveCli,
+            model: settings.aiModel,
+            prompt: imgPrompt,
+            outputPath: aiOutPath,
+            referenceImagePath,
+            cwd: settings.workspaceRoot,
+            timeoutMs: 180_000
+          });
+
+          if (imgRes.ok) {
+            let finalPath = imgRes.filePath;
+            let mime = finalPath.toLowerCase().endsWith(".png")
+              ? "image/png"
+              : finalPath.toLowerCase().endsWith(".webp")
+                ? "image/webp"
+                : "image/jpeg";
+            try {
+              const st = await stat(finalPath);
+              if (st.size > YOUTUBE_THUMB_TARGET_BYTES) {
+                const reEncFilter = isShort
+                  ? "scale=720:1280:force_original_aspect_ratio=decrease"
+                  : "scale=1280:720:force_original_aspect_ratio=decrease";
+                let bestPath: string | null = null;
+                let bestSize = st.size;
+                for (const qv of ["3", "5", "7", "10", "14"]) {
+                  const compressedPath = join(tmpDir, `ai-live-thumb-${qv}.jpg`);
+                  const code = await this.runCommandAsync(
+                    this.workspace.getFfmpegBin(),
+                    ["-y", "-i", imgRes.filePath, "-vf", reEncFilter, "-q:v", qv, compressedPath],
+                    20_000
+                  );
+                  if (code === 0 && existsSync(compressedPath)) {
+                    const cst = await stat(compressedPath).catch(() => null);
+                    if (cst && cst.size > 0 && cst.size < bestSize) {
+                      if (bestPath) await unlink(bestPath).catch(() => undefined);
+                      bestPath = compressedPath;
+                      bestSize = cst.size;
+                      if (cst.size <= YOUTUBE_THUMB_TARGET_BYTES) break;
+                    } else {
+                      await unlink(compressedPath).catch(() => undefined);
+                    }
+                  } else {
+                    await unlink(compressedPath).catch(() => undefined);
+                  }
+                }
+                if (bestPath) {
+                  finalPath = bestPath;
+                  mime = "image/jpeg";
+                }
+              }
+              const imgBuf = await readFile(finalPath);
+              if (imgBuf.length > 0 && imgBuf.length <= 4 * 1024 * 1024) {
+                thumbnailDataUrl = `data:${mime};base64,${imgBuf.toString("base64")}`;
+                engine = imgRes.provider;
+              }
+            } catch {
+              warnings.push(
+                language === "tr"
+                  ? "AI kapak görseli okunamadı; manuel görsel yükleyebilirsiniz."
+                  : "Generated AI thumbnail could not be read; you can upload a custom image."
+              );
+            }
+          } else {
+            warnings.push(
+              language === "tr"
+                ? "AI kapak üretimi için AGY görsel sağlayıcısı gerekli veya üretilemedi; görsel yükleyip yazı ekleyebilirsiniz."
+                : "AI thumbnail generation requires AGY image provider or failed; you can upload a custom image and add text."
+            );
+          }
+        } else {
+          warnings.push(
+            language === "tr"
+              ? "AI kapak üretimi için AGY görsel sağlayıcısı gerekli; görsel yükleyip yazı ekleyebilirsiniz."
+              : "AI thumbnail generation requires an active AI image provider; you can upload a custom image and add text."
+          );
+        }
+      } finally {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+
+    return {
+      titleOptions,
+      ...(description !== undefined ? { description } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+      ...(thumbnailBrief !== undefined ? { thumbnailBrief } : {}),
+      ...(wantThumb ? { thumbnailDataUrl } : {}),
+      engine,
+      warnings
+    };
   }
 }

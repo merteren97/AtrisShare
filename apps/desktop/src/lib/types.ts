@@ -436,6 +436,8 @@ export interface ChannelVideo {
   publishedAt: string | null;
   durationSec: number;
   isShort: boolean;
+  privacyStatus?: PrivacyStatus | null;
+  publishAt?: string | null;
   views: number;
   likes: number;
   comments: number;
@@ -444,6 +446,53 @@ export interface ChannelVideo {
   avgViewPercentage: number | null;
   subscribersGained: number;
   syncedAt: string;
+}
+
+export interface LiveYouTubeVideoDetail {
+  youtubeVideoId: string;
+  channelId: string;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  defaultLanguage: string;
+  privacyStatus: PrivacyStatus;
+  publishAt: string | null;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  thumbnailUrl: string | null;
+  durationSec: number;
+  isShort: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  publishedAt: string | null;
+  watchUrl: string;
+  studioUrl: string;
+}
+
+export interface UpdateLiveVideoPayload {
+  approved: boolean;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  defaultLanguage: string;
+  privacyStatus: PrivacyStatus;
+  publishAt: string | null;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  thumbnailDataUrl?: string | null;
+}
+
+export interface LiveVideoAiSuggestResponse {
+  titleOptions: string[];
+  description?: string;
+  tags?: string[];
+  thumbnailBrief?: string;
+  thumbnailDataUrl?: string | null;
+  engine: string;
+  warnings: string[];
 }
 
 export interface ChannelAnalyticsSummary {

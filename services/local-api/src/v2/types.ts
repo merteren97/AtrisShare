@@ -281,6 +281,8 @@ export interface V2ChannelVideo {
   avgViewDurationSec: number | null;
   avgViewPercentage: number | null;
   subscribersGained: number;
+  privacyStatus?: PrivacyStatus | null;
+  publishAt?: string | null;
   syncedAt: string;
 }
 
@@ -660,3 +662,52 @@ export const youtubeClientPayloadSchema = z.union([
     }).passthrough()
   }).passthrough()
 ]);
+
+export interface LiveYouTubeVideoDetail {
+  youtubeVideoId: string;
+  channelId: string;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  defaultLanguage: string;
+  privacyStatus: PrivacyStatus;
+  publishAt: string | null;
+  madeForKids: boolean;
+  containsSyntheticMedia: boolean;
+  thumbnailUrl: string | null;
+  durationSec: number;
+  isShort: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  publishedAt: string | null;
+  watchUrl: string;
+  studioUrl: string;
+}
+
+export const updateLiveVideoSchema = z.object({
+  approved: z.boolean(),
+  title: z.string().trim().min(1).max(100),
+  description: z.string().max(5000).default(""),
+  tags: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
+  categoryId: z.string().min(1).max(16).default("22"),
+  defaultLanguage: z.string().trim().min(2).max(16).default("tr"),
+  privacyStatus: privacyStatusSchema,
+  publishAt: z.string().datetime().nullable().default(null),
+  madeForKids: z.boolean().default(false),
+  containsSyntheticMedia: z.boolean().default(false),
+  thumbnailDataUrl: z.string().max(6_291_456).nullable().optional()
+}).strict();
+export type UpdateLiveVideoInput = z.infer<typeof updateLiveVideoSchema>;
+
+export const liveVideoAiSuggestSchema = z.object({
+  target: z.enum(["titles", "description", "thumbnail", "all"]),
+  currentTitle: z.string().max(200).default(""),
+  currentDescription: z.string().max(5000).default(""),
+  currentTags: z.array(z.string().max(60)).max(30).default([]),
+  brief: z.string().trim().max(2000).optional(),
+  referenceThumbnailUrl: z.string().max(2048).nullable().optional(),
+  isShort: z.boolean().optional()
+}).strict();
+export type LiveVideoAiSuggestInput = z.infer<typeof liveVideoAiSuggestSchema>;
