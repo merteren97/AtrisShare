@@ -27,7 +27,7 @@ async function fixture(t) {
   w.studio.addArtifact(artifact);
   const draft = () => w.studio.create({ context: c, artifactId: artifact.id, title: "Review me", description: "", visibility: "private", madeForKids: false, notifySubscribers: false }, a.destinationId);
   const create = (r = rule("2027-01-01T09:00")) => queue.create({ context: c, name: "Daily owned video", kind: "youtube", draftId: draft().id, rule: r });
-  t.after(async () => { db.close(); w.close(); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => { db.close(); w.close(); await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); });
   return { w, db, path, queue, c, a, b, artifact, draft, create, now: () => now, setNow: value => { now = typeof value === "number" ? value : at(value); } };
 }
 
