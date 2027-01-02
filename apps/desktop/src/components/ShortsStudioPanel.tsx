@@ -8,19 +8,19 @@ import {
   Film,
   Layers,
   Loader2,
+  MessageSquare,
   Monitor,
   Plus,
   Save,
-  Scissors,
+  Send,
   SlidersHorizontal,
   Snowflake,
   Sparkles,
   Trash2,
   Type,
-  Volume2,
   Wand2,
   XCircle,
-  ZoomIn
+  Zap
 } from "lucide-react";
 import type { Dictionary } from "../i18n.ts";
 import {
@@ -39,10 +39,7 @@ import {
   clampShortsCount,
   clampZoomStrength,
   DEFAULT_SHORTS_COUNT,
-  DEFAULT_ZOOM_STRENGTH,
-  MAX_SHORTS_COUNT,
   MAX_ZOOM_STRENGTH,
-  MIN_SHORTS_COUNT,
   MIN_ZOOM_STRENGTH,
   parseEditPreferences
 } from "../lib/editPreferences.ts";
@@ -87,39 +84,29 @@ export interface ShortsStudioPanelProps {
   onPreviewVideoUrl?: (preview: { shortId: string; url: string; startSec: number; endSec: number } | null) => void;
 }
 
-interface SoundItem {
+interface ChatEntry {
   id: string;
-  name: string;
+  role: "user" | "ai";
+  text: string;
 }
 
-interface OverlayItem {
-  id: string;
-  name: string;
-}
+interface SoundItem { id: string; name: string; }
+interface OverlayItem { id: string; name: string; }
 
-const SIMPLE_COUNTS = [1, 3, 5, 8] as const;
-const ALL_COUNTS = [1, 3, 5, 8, 10] as const;
+const COUNT_CHOICES = [1, 3, 5, 8] as const;
 
-const SHORTS_PRESETS: readonly ShortsStylePreset[] = [
-  "auto",
-  "komedi",
-  "komik_aksiyon",
-  "olay_arki",
-  "ani_hata",
-  "tepki"
-];
-
-const SIMPLE_FRAMING_MODES: readonly VerticalFramingMode[] = [
-  "roomy_crop",
-  "blur_bg",
-  "action_crop",
-  "smart_follow"
+const DIRECTOR_STYLES: readonly { id: ShortsStylePreset; labelTr: string; labelEn: string }[] = [
+  { id: "auto", labelTr: "AI Otomatik", labelEn: "AI Auto" },
+  { id: "komedi", labelTr: "Komik Anlar", labelEn: "Comedy" },
+  { id: "komik_aksiyon", labelTr: "Komik Aksiyon", labelEn: "Funny Action" },
+  { id: "olay_arki", labelTr: "Mini Hikâye (50sn)", labelEn: "Story Arc (50s)" },
+  { id: "tepki", labelTr: "Büyük Tepkiler", labelEn: "Big Reactions" }
 ];
 
 const ALL_FRAMING_MODES: readonly VerticalFramingMode[] = [
+  "action_crop",
   "roomy_crop",
   "blur_bg",
-  "action_crop",
   "smart_follow",
   "center_crop",
   "full_fit",
@@ -134,7 +121,7 @@ const CAPTION_THEMES: readonly { id: CaptionTheme; labelTr: string; labelEn: str
 ];
 
 const CAPTION_Y_PRESETS: readonly { value: number; labelTr: string; labelEn: string }[] = [
-  { value: 0.76, labelTr: "Alt Bant (Önerilen)", labelEn: "Lower Shelf (Rec.)" },
+  { value: 0.76, labelTr: "Alt Bant", labelEn: "Lower Shelf" },
   { value: 0.68, labelTr: "Oyun Altı", labelEn: "Bottom Edge" },
   { value: 0.56, labelTr: "Orta", labelEn: "Center" }
 ];
@@ -147,34 +134,19 @@ const FREEZE_MODES: readonly { id: FreezeEffectMode; labelTr: string; labelEn: s
 
 const HUD_PIP_PRESETS: readonly { id: string; labelTr: string; labelEn: string; config: HudPipConfig | null }[] = [
   { id: "off", labelTr: "Kapalı", labelEn: "Off", config: null },
-  { id: "bl", labelTr: "Sol Alt HUD", labelEn: "Bottom-Left HUD", config: { enabled: true, srcX: 0.02, srcY: 0.74, srcW: 0.25, srcH: 0.24, corner: "top_left" } },
-  { id: "br", labelTr: "Sağ Alt Harita", labelEn: "Bottom-Right Map", config: { enabled: true, srcX: 0.74, srcY: 0.74, srcW: 0.24, srcH: 0.24, corner: "top_right" } },
-  { id: "tl", labelTr: "Sol Üst Skor", labelEn: "Top-Left Score", config: { enabled: true, srcX: 0.02, srcY: 0.02, srcW: 0.26, srcH: 0.20, corner: "top_left" } },
-  { id: "tr", labelTr: "Sağ Üst Bilgi", labelEn: "Top-Right Info", config: { enabled: true, srcX: 0.74, srcY: 0.02, srcW: 0.24, srcH: 0.20, corner: "top_right" } }
+  { id: "bl", labelTr: "Sol Alt HUD", labelEn: "Bottom-Left", config: { enabled: true, srcX: 0.02, srcY: 0.74, srcW: 0.25, srcH: 0.24, corner: "top_left" } },
+  { id: "br", labelTr: "Sağ Alt Harita", labelEn: "Bottom-Right", config: { enabled: true, srcX: 0.74, srcY: 0.74, srcW: 0.24, srcH: 0.24, corner: "top_right" } },
+  { id: "tl", labelTr: "Sol Üst Skor", labelEn: "Top-Left", config: { enabled: true, srcX: 0.02, srcY: 0.02, srcW: 0.26, srcH: 0.20, corner: "top_left" } }
 ];
 
 const ZOOM_STYLES: readonly ZoomStyle[] = ["punch", "crash", "dramatic", "smooth_hold", "off"];
 const SFX_LEVELS: readonly SfxLevel[] = ["punchy", "subtle", "off"];
 const CAPTIONS_MODES: readonly CaptionsMode[] = ["important", "always", "off"];
-const FOCUS_GRID = [0.2, 0.5, 0.8] as const;
 
-function mapEditCaptionsToCaptionsMode(value: "off" | "important" | "all" | null): CaptionsMode {
-  if (value === "off") return "off";
-  if (value === "all") return "always";
-  return "important";
-}
-
-function round1(value: number): number {
-  return Math.round(value * 10) / 10;
-}
-
-function round2(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
-function clampVal(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
-  return Math.min(max, Math.max(min, value));
+function round1(v: number): number { return Math.round(v * 10) / 10; }
+function round2(v: number): number { return Math.round(v * 100) / 100; }
+function clampVal(v: number, min: number, max: number): number {
+  return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min;
 }
 
 function StatusPill({ status, label }: { status: ShortDraftStatus; label: string }) {
@@ -231,70 +203,39 @@ export function ShortsStudioPanel({
 }: ShortsStudioPanelProps) {
   const isTr = language === "tr";
   const ss = dict.shortsStudio;
+  const shorts = useMemo(() => project.shorts ?? [], [project.shorts]);
 
-  // ── Simple vs Detailed UI Mode + 2 Tabs ──
-  const [uiMode, setUiMode] = useState<"simple" | "detailed">("simple");
-  const [activeTab, setActiveTab] = useState<"generate" | "manage">("generate");
+  // Default to Drafts tab if drafts already exist, else Generate tab
+  const [activeTab, setActiveTab] = useState<"generate" | "manage">(shorts.length > 0 ? "manage" : "generate");
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerTab, setDrawerTab] = useState<"captions" | "fx">("captions");
 
   const selectableBlueprints = useMemo(() => {
     const shortOnly = blueprints.filter((bp) => bp.kind === "short");
     return shortOnly.length > 0 ? shortOnly : blueprints;
   }, [blueprints]);
 
-  // ── Generator State ──
+  // ── Generator State (AI-First: framing & tracking auto-chosen unless overridden!) ──
   const [shortsPreset, setShortsPreset] = useState<ShortsStylePreset>("auto");
   const [count, setCount] = useState<number>(DEFAULT_SHORTS_COUNT);
-  const [framingMode, setFramingMode] = useState<VerticalFramingMode>("roomy_crop");
-  const [captionTheme, setCaptionTheme] = useState<CaptionTheme>("viral_yellow");
-  const [freezeEffect, setFreezeEffect] = useState<FreezeEffectMode>("off");
-  const [zoomStyle, setZoomStyle] = useState<ZoomStyle>("punch");
-  const [zoomStrength, setZoomStrength] = useState<number>(DEFAULT_ZOOM_STRENGTH);
-  const [sfx, setSfx] = useState<SfxLevel>("punchy");
-  const [captions, setCaptions] = useState<CaptionsMode>("important");
-  const [animatedCaptions, setAnimatedCaptions] = useState<boolean>(true);
-  const [showHookBanner, setShowHookBanner] = useState<boolean>(true);
-  const [customSoundId, setCustomSoundId] = useState<string | null>(null);
-  const [overlayId, setOverlayId] = useState<string | null>(null);
-  const [autoReplay, setAutoReplay] = useState<boolean>(false);
-  const [trackingTarget, setTrackingTarget] = useState<string>("");
   const [goalNote, setGoalNote] = useState<string>("");
+  const [framingOverride, setFramingOverride] = useState<VerticalFramingMode | "auto">("auto");
+  const [captionTheme, setCaptionTheme] = useState<CaptionTheme>("viral_yellow");
+  const [showHookBanner, setShowHookBanner] = useState<boolean>(true);
   const [replaceExisting, setReplaceExisting] = useState<boolean>(false);
   const [startingGen, setStartingGen] = useState<boolean>(false);
 
-  // ── Library Options ──
+  // ── Library Options (loaded lazily for drawer) ──
   const [sounds, setSounds] = useState<SoundItem[]>([]);
   const [overlays, setOverlays] = useState<OverlayItem[]>([]);
-
   useEffect(() => {
     let active = true;
-    void listSounds().then((items) => {
-      if (active && Array.isArray(items)) setSounds(items);
-    }).catch(() => {});
-    void apiRequest<OverlayItem[]>("/api/v2/overlays").then((items) => {
-      if (active && Array.isArray(items)) setOverlays(items);
-    }).catch(() => {});
+    void listSounds().then((items) => { if (active && Array.isArray(items)) setSounds(items); }).catch(() => {});
+    void apiRequest<OverlayItem[]>("/api/v2/overlays").then((items) => { if (active && Array.isArray(items)) setOverlays(items); }).catch(() => {});
     return () => { active = false; };
   }, []);
 
-  const handleBlueprintSelectChange = (nextId: string) => {
-    onSelectBlueprintId(nextId);
-    const bp = blueprints.find((item) => item.id === nextId);
-    if (!bp) return;
-    const prefs = parseEditPreferences(bp.rulesText);
-    setCount(clampShortsCount(prefs.shortsCount));
-    setFramingMode(prefs.framingMode);
-    setZoomStyle(prefs.zoomStyle);
-    setZoomStrength(clampZoomStrength(prefs.zoomStrength));
-    setSfx(prefs.sfx ?? "punchy");
-    setCaptions(mapEditCaptionsToCaptionsMode(prefs.captions));
-    setAnimatedCaptions(Boolean(prefs.animatedCaptions));
-    setCustomSoundId(prefs.customSoundId ?? null);
-    setOverlayId(prefs.overlayId ?? null);
-    setAutoReplay(Boolean(prefs.autoReplay));
-  };
-
   // ── Deck & Editor State ──
-  const shorts = useMemo(() => project.shorts ?? [], [project.shorts]);
   const prevShortsLenRef = useRef<number>(shorts.length);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [activeShortId, setActiveShortId] = useState<string | null>(null);
@@ -305,7 +246,9 @@ export function ShortsStudioPanel({
   const [renderingOne, setRenderingOne] = useState<boolean>(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const [aiReviseInstruction, setAiReviseInstruction] = useState<string>("");
+  // ── AI Director Chat State ──
+  const [chatInput, setChatInput] = useState<string>("");
+  const [chatHistoryByShort, setChatHistoryByShort] = useState<Record<string, ChatEntry[]>>({});
   const [aiRevising, setAiRevising] = useState<boolean>(false);
   const [trackingBusy, setTrackingBusy] = useState<boolean>(false);
   const [previewBusy, setPreviewBusy] = useState<boolean>(false);
@@ -317,9 +260,7 @@ export function ShortsStudioPanel({
   const lastLayoutSeqRef = useRef<number>(-1);
 
   useEffect(() => {
-    if (shorts.length > prevShortsLenRef.current) {
-      setActiveTab("manage");
-    }
+    if (shorts.length > prevShortsLenRef.current) setActiveTab("manage");
     prevShortsLenRef.current = shorts.length;
   }, [shorts.length]);
 
@@ -327,9 +268,9 @@ export function ShortsStudioPanel({
     const validIds = new Set(shorts.map((s) => s.id));
     setSelectedIds((prev) => prev.filter((id) => validIds.has(id)));
     if (activeShortId && !validIds.has(activeShortId)) {
-      const fallback = shorts[0] ?? null;
-      setActiveShortId(fallback?.id ?? null);
-      setDraft(fallback);
+      const fb = shorts[0] ?? null;
+      setActiveShortId(fb?.id ?? null);
+      setDraft(fb);
       setDraftDirty(false);
     } else if (!activeShortId && shorts.length > 0) {
       setActiveShortId(shorts[0]!.id);
@@ -351,11 +292,7 @@ export function ShortsStudioPanel({
     if (!draft || draft.id !== externalFocusPoint.shortId) return;
     setDraft((prev) =>
       prev
-        ? {
-            ...prev,
-            zoomFocusX: round2(clampVal(externalFocusPoint.x, 0.05, 0.95)),
-            zoomFocusY: round2(clampVal(externalFocusPoint.y, 0.05, 0.95))
-          }
+        ? { ...prev, zoomFocusX: round2(clampVal(externalFocusPoint.x, 0.05, 0.95)), zoomFocusY: round2(clampVal(externalFocusPoint.y, 0.05, 0.95)) }
         : prev
     );
     setDraftDirty(true);
@@ -365,21 +302,29 @@ export function ShortsStudioPanel({
     if (!externalLayoutPatch || externalLayoutPatch.seq === lastLayoutSeqRef.current) return;
     lastLayoutSeqRef.current = externalLayoutPatch.seq;
     if (!draft || draft.id !== externalLayoutPatch.shortId) return;
-    setDraft((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        ...(externalLayoutPatch.captionY !== undefined ? { captionY: round2(clampVal(externalLayoutPatch.captionY, 0.4, 0.88)) } : {}),
-        ...(externalLayoutPatch.hookY !== undefined ? { hookY: round2(clampVal(externalLayoutPatch.hookY, 0.08, 0.4)) } : {})
-      };
-    });
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(externalLayoutPatch.captionY !== undefined ? { captionY: round2(clampVal(externalLayoutPatch.captionY, 0.4, 0.88)) } : {}),
+            ...(externalLayoutPatch.hookY !== undefined ? { hookY: round2(clampVal(externalLayoutPatch.hookY, 0.08, 0.4)) } : {})
+          }
+        : prev
+    );
     setDraftDirty(true);
   }, [externalLayoutPatch, draft]);
 
+  const handleBlueprintChange = (nextId: string) => {
+    onSelectBlueprintId(nextId);
+    const bp = blueprints.find((b) => b.id === nextId);
+    if (!bp) return;
+    const prefs = parseEditPreferences(bp.rulesText);
+    setCount(clampShortsCount(prefs.shortsCount));
+  };
+
   const allSelected = shorts.length > 0 && selectedIds.length === shorts.length;
   const toggleSelectAll = () => setSelectedIds(allSelected ? [] : shorts.map((s) => s.id));
-  const toggleSelectOne = (id: string) =>
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const toggleSelectOne = (id: string) => setSelectedIds((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
   const handlePickShort = (short: ShortDraft) => {
     setActiveShortId(short.id);
@@ -394,6 +339,13 @@ export function ShortsStudioPanel({
   const patchDraft = (patch: Partial<ShortDraft>) => {
     setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
     setDraftDirty(true);
+  };
+
+  const appendChat = (shortId: string, role: "user" | "ai", text: string) => {
+    setChatHistoryByShort((prev) => ({
+      ...prev,
+      [shortId]: [...(prev[shortId] ?? []).slice(-7), { id: `${Date.now()}-${Math.random()}`, role, text }]
+    }));
   };
 
   // ── Actions ──
@@ -411,25 +363,18 @@ export function ShortsStudioPanel({
         sourceMediaId,
         blueprintId: bpId,
         shortsPreset,
-        trackingTarget: trackingTarget.trim() || null,
+        ...(framingOverride !== "auto" ? { framingMode: framingOverride } : {}),
         showHookBanner,
         captionY: 0.76,
         hookY: 0.20,
         captionTheme,
-        freezeEffect,
-        framingMode,
-        zoomStyle,
-        zoomStrength: clampZoomStrength(zoomStrength),
-        sfx,
-        captions,
-        animatedCaptions,
-        customSoundId,
-        overlayId,
-        autoReplay,
+        captions: "important",
+        animatedCaptions: true,
+        sfx: "punchy",
         ...(goalNote.trim() ? { goalNote: goalNote.trim() } : {}),
         replaceExisting
       });
-      onNotify("info", isTr ? `${clampShortsCount(count)} Short üretimi başlatıldı...` : `Generating ${clampShortsCount(count)} Shorts...`);
+      onNotify("info", isTr ? `AI Yönetmen ${clampShortsCount(count)} Short hazırlıyor...` : `AI Director preparing ${clampShortsCount(count)} Shorts...`);
       if (onJobsRefresh) await onJobsRefresh();
       await onProjectRefresh();
     } catch (err) {
@@ -474,7 +419,7 @@ export function ShortsStudioPanel({
       });
       setDraft(updated);
       setDraftDirty(false);
-      onNotify("success", isTr ? "Short değişiklikleri kaydedildi." : "Short changes saved.");
+      onNotify("success", isTr ? "Değişiklikler kaydedildi." : "Changes saved.");
       await onProjectRefresh();
       return updated;
     } catch (err) {
@@ -492,25 +437,12 @@ export function ShortsStudioPanel({
       let targetId = draft.id;
       if (draftDirty) {
         const saved = await handleSaveDraft();
-        if (!saved) {
-          setPreviewBusy(false);
-          return;
-        }
+        if (!saved) { setPreviewBusy(false); return; }
         targetId = saved.id;
       }
       const res = await previewShortDraft(project.id, targetId);
-      onPreviewVideoUrl?.({
-        shortId: targetId,
-        url: res.previewUrl,
-        startSec: res.startSec,
-        endSec: res.endSec
-      });
-      onNotify(
-        "success",
-        isTr
-          ? `${res.durationSec.toFixed(1)} sn gerçek efekt önizlemesi hazır!`
-          : `${res.durationSec.toFixed(1)}s real effect preview ready!`
-      );
+      onPreviewVideoUrl?.({ shortId: targetId, url: res.previewUrl, startSec: res.startSec, endSec: res.endSec });
+      onNotify("success", isTr ? `${res.durationSec.toFixed(1)} sn 60fps önizleme hazır!` : `${res.durationSec.toFixed(1)}s 60fps preview ready!`);
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
@@ -525,14 +457,11 @@ export function ShortsStudioPanel({
       let targetId = draft.id;
       if (draftDirty) {
         const saved = await handleSaveDraft();
-        if (!saved) {
-          setRenderingOne(false);
-          return;
-        }
+        if (!saved) { setRenderingOne(false); return; }
         targetId = saved.id;
       }
       await batchRenderShorts(project.id, [targetId]);
-      onNotify("info", isTr ? "Short render kuyruğuna eklendi." : "Short queued for rendering.");
+      onNotify("info", isTr ? "Tek-geçişli 60fps GPU render başladı!" : "Single-pass 60fps GPU render started!");
       if (onJobsRefresh) await onJobsRefresh();
       await onProjectRefresh();
     } catch (err) {
@@ -548,13 +477,10 @@ export function ShortsStudioPanel({
     try {
       if (draftDirty && draft) {
         const saved = await handleSaveDraft();
-        if (!saved) {
-          setBatchRendering(false);
-          return;
-        }
+        if (!saved) { setBatchRendering(false); return; }
       }
       await batchRenderShorts(project.id, selectedIds);
-      onNotify("info", isTr ? `${selectedIds.length} Short toplu render kuyruğuna eklendi.` : `Queued ${selectedIds.length} Shorts.`);
+      onNotify("info", isTr ? `${selectedIds.length} Short 60fps GPU kuyruğuna eklendi.` : `Queued ${selectedIds.length} Shorts.`);
       if (onJobsRefresh) await onJobsRefresh();
       await onProjectRefresh();
     } catch (err) {
@@ -570,7 +496,7 @@ export function ShortsStudioPanel({
     try {
       await deleteShortDraft(project.id, shortId);
       setSelectedIds((prev) => prev.filter((id) => id !== shortId));
-      onNotify("success", isTr ? "Short taslağı silindi." : "Short draft deleted.");
+      onNotify("success", isTr ? "Short silindi." : "Short deleted.");
       await onProjectRefresh();
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
@@ -579,26 +505,45 @@ export function ShortsStudioPanel({
     }
   };
 
-  const handleAiRevise = async (overrideInstruction?: string) => {
-    const instruction = (overrideInstruction ?? aiReviseInstruction).trim();
+  const summarizeDiff = (before: ShortDraft, after: ShortDraft): string => {
+    const parts: string[] = [];
+    if (after.framingMode !== before.framingMode) parts.push(`${ss.framing[after.framingMode]}`);
+    if (after.trackingTarget && after.trackingTarget !== before.trackingTarget) {
+      parts.push(isTr ? `"${after.trackingTarget}" takip edildi (${after.trackWaypoints?.length ?? 0} nokta)` : `Tracked "${after.trackingTarget}"`);
+    }
+    if (after.startSec !== before.startSec || after.endSec !== before.endSec) {
+      parts.push(`${formatDuration(after.startSec)}–${formatDuration(after.endSec)}`);
+    }
+    if (after.hookText !== before.hookText) parts.push(isTr ? `Kanca: "${after.hookText}"` : `Hook: "${after.hookText}"`);
+    if (after.captionTheme !== before.captionTheme) parts.push(isTr ? `Tema güncellendi` : `Theme updated`);
+    if (after.freezeEffect !== before.freezeEffect) parts.push(isTr ? `Freeze: ${after.freezeEffect}` : `Freeze: ${after.freezeEffect}`);
+    if ((after.captionWords?.length ?? 0) !== (before.captionWords?.length ?? 0)) {
+      parts.push(isTr ? `${after.captionWords?.length ?? 0} kelime AI ile düzeltildi` : `${after.captionWords?.length ?? 0} words proofread`);
+    }
+    return parts.length > 0 ? parts.join(" · ") : (isTr ? "Short güncellendi." : "Short updated.");
+  };
+
+  const handleChatSend = async (overrideInstruction?: string) => {
+    const instruction = (overrideInstruction ?? chatInput).trim();
     if (!draft || !instruction || aiRevising) return;
+    const before = draft;
+    appendChat(draft.id, "user", instruction);
+    if (!overrideInstruction) setChatInput("");
     setAiRevising(true);
     try {
       if (draftDirty) {
         const saved = await handleSaveDraft();
-        if (!saved) {
-          setAiRevising(false);
-          return;
-        }
+        if (!saved) { setAiRevising(false); return; }
       }
       const updated = await reviseShortDraft(project.id, draft.id, instruction);
       setDraft(updated);
       setDraftDirty(false);
-      if (!overrideInstruction) setAiReviseInstruction("");
-      onNotify("success", isTr ? "AI düzenlemesi Short'a uygulandı." : "AI revision applied.");
+      appendChat(draft.id, "ai", summarizeDiff(before, updated));
       await onProjectRefresh();
     } catch (err) {
-      onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
+      const msg = err instanceof Error ? err.message : dict.errors.generic;
+      appendChat(draft.id, "ai", msg);
+      onNotify("error", msg);
     } finally {
       setAiRevising(false);
     }
@@ -608,7 +553,7 @@ export function ShortsStudioPanel({
     if (!draft || trackingBusy) return;
     const target = (draft.trackingTarget ?? "").trim();
     if (!target) {
-      onNotify("error", isTr ? "Takip edilecek karakteri veya nesneyi yaz." : "Enter a target to track.");
+      onNotify("error", isTr ? "Takip edilecek karakteri yaz." : "Enter target to track.");
       return;
     }
     setTrackingBusy(true);
@@ -616,7 +561,7 @@ export function ShortsStudioPanel({
       const updated = await trackShortCharacter(project.id, draft.id, target);
       setDraft(updated);
       setDraftDirty(false);
-      onNotify("success", isTr ? `${updated.trackWaypoints?.length ?? 0} takip noktası oluşturuldu.` : `Created ${updated.trackWaypoints?.length ?? 0} tracking waypoints.`);
+      appendChat(draft.id, "ai", isTr ? `"${target}" için ${updated.trackWaypoints?.length ?? 0} takip noktası oluşturuldu.` : `Tracked "${target}".`);
       await onProjectRefresh();
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
@@ -633,7 +578,7 @@ export function ShortsStudioPanel({
       const updated = await transcribeShortDraft(project.id, draft.id);
       setDraft(updated);
       setDraftDirty(false);
-      onNotify("success", isTr ? `${updated.captionWords?.length ?? 0} kelime çıkarıldı.` : `Extracted ${updated.captionWords?.length ?? 0} words.`);
+      appendChat(draft.id, "ai", isTr ? `İzole Mic/Discord + AI düzeltme tamamlandı (${updated.captionWords?.length ?? 0} kelime).` : `Isolated STT + AI proofread complete (${updated.captionWords?.length ?? 0} words).`);
       await onProjectRefresh();
     } catch (err) {
       onNotify("error", err instanceof Error ? err.message : dict.errors.generic);
@@ -650,7 +595,7 @@ export function ShortsStudioPanel({
     patchDraft({ captionWords: list });
   };
 
-  const buildAutoStoryArcForDraft = () => {
+  const buildAutoStoryArc = () => {
     if (!draft) return;
     const span = Math.max(2, draft.endSec - draft.startSec);
     const peak = draft.zoomAtSec ?? (draft.startSec + span * 0.65);
@@ -662,78 +607,44 @@ export function ShortsStudioPanel({
       { startSec: hookStart, endSec: round1(Math.min(draft.endSec, hookStart + hookDur)), role: "hook_preview", speed: 1 },
       { startSec: round1(draft.startSec), endSec: setupEnd, role: "setup", speed: 1 }
     ];
-    if (payoffStart - setupEnd >= 1.2) {
-      clips.push({ startSec: setupEnd, endSec: payoffStart, role: "escalation", speed: 3 });
-    }
+    if (payoffStart - setupEnd >= 1.2) clips.push({ startSec: setupEnd, endSec: payoffStart, role: "escalation", speed: 3 });
     clips.push({ startSec: payoffStart, endSec: round1(draft.endSec), role: "payoff", speed: 1 });
     patchDraft({ storyClips: clips });
   };
 
   const busyGen = startingGen || isGeneratingShorts;
   const activeDuration = draft ? Math.max(0, draft.endSec - draft.startSec) : 0;
+  const activeChat = draft ? (chatHistoryByShort[draft.id] ?? []) : [];
 
-  const quickAiChips = isTr
+  const quickDirectorCommands = isTr
     ? [
-        { label: "Yan Kırp", prompt: "Kadrajı yanlardan kırp + bulanık (4:3) yap" },
-        { label: "Zirvede Dondur", prompt: "Zirve anında siyah beyaz dondur + boom ekle" },
-        { label: "Neon Stil", prompt: "Altyazı temasını neon siber yap" },
-        { label: "Altyazıyı Aşağı Al", prompt: "Altyazıyı alt banda aşağı al" }
+        { label: "Altyazıyı AI ile Düzelt", cmd: "Altyazıyı yeniden çıkar ve Türkçe bağlama göre düzelt" },
+        { label: "Son 3 sn Kes", cmd: "Son 3 saniyeyi kes" },
+        { label: "Zirvede Dondur", cmd: "Zirve anında siyah beyaz dondur + boom ekle" },
+        { label: "9:10 / 4:3 Değiştir", cmd: draft?.framingMode === "action_crop" ? "Yanlardan kırp + bulanık (4:3) yap" : "Dikey kutu + bulanık (9:10) yap" }
       ]
     : [
-        { label: "Side Crop", prompt: "Switch framing to side crop + blur (4:3)" },
-        { label: "Freeze Peak", prompt: "Add black and white freeze frame boom at peak" },
-        { label: "Neon Theme", prompt: "Switch caption theme to neon cyber" },
-        { label: "Lower Captions", prompt: "Move captions lower to bottom shelf" }
+        { label: "AI Fix Subtitles", cmd: "Fix subtitles and retranscribe" },
+        { label: "Trim Last 3s", cmd: "Shorten by 3 seconds" },
+        { label: "Freeze Peak", cmd: "Add black and white freeze boom at peak" },
+        { label: "Toggle 9:10 / 4:3", cmd: draft?.framingMode === "action_crop" ? "Switch to roomy_crop 4:3" : "Switch to action_crop 9:10" }
       ];
-
-  const goalChips = isTr
-    ? ["Komik panik anları", "Arkadaş atışmaları", "En yüksek tepkiler", "Mini hikâye"]
-    : ["Funny panic", "Friend banter", "Biggest reactions", "Mini story"];
-
-  const storyRoleLabel = (role: ShortStoryClip["role"]) => {
-    if (role === "hook_preview") return isTr ? "Ön Kanca" : "Hook Preview";
-    if (role === "setup") return isTr ? "Giriş" : "Setup";
-    if (role === "escalation") return isTr ? "Geçiş" : "Bridge";
-    return isTr ? "Final" : "Payoff";
-  };
 
   return (
     <div className="space-y-3">
-      {/* ── Top Bar: 2 Clean Tabs + Basit / Detaylı Mode Switch ── */}
+      {/* ── Clean AI Director Header & 2 Tabs ── */}
       <div className="studio-island shrink-0 space-y-2 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
             <Clapperboard className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-              {isTr ? "Shorts Stüdyosu" : "Shorts Studio"}
+            <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+              {isTr ? "AI Shorts Yönetmeni" : "AI Shorts Director"}
             </span>
           </div>
-          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
-            <button
-              type="button"
-              aria-pressed={uiMode === "simple"}
-              onClick={() => setUiMode("simple")}
-              className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                uiMode === "simple"
-                  ? "bg-[var(--accent)] text-white shadow-sm"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {isTr ? "Basit" : "Simple"}
-            </button>
-            <button
-              type="button"
-              aria-pressed={uiMode === "detailed"}
-              onClick={() => setUiMode("detailed")}
-              className={`rounded-md px-2 py-0.5 text-[10px] font-semibold transition-colors ${
-                uiMode === "detailed"
-                  ? "bg-[var(--accent)] text-white shadow-sm"
-                  : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              {isTr ? "Detaylı" : "Detailed"}
-            </button>
-          </div>
+          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-600 dark:text-emerald-300">
+            <Zap className="h-2.5 w-2.5" />
+            60fps GPU
+          </span>
         </div>
 
         <div className="grid grid-cols-2 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
@@ -747,7 +658,7 @@ export function ShortsStudioPanel({
             }`}
           >
             <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>{ss.tabGenerate}</span>
+            <span>{isTr ? "Keşfet & Üret" : "Discover"}</span>
           </button>
           <button
             type="button"
@@ -758,315 +669,153 @@ export function ShortsStudioPanel({
                 : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
             }`}
           >
-            <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
+            <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)]" />
             <span>{`${isTr ? "Taslaklar" : "Drafts"} (${shorts.length})`}</span>
           </button>
         </div>
       </div>
 
-      {/* ── TAB 1: Shorts Generator (Simple = 4 clean blocks; Detailed = full power) ── */}
+      {/* ── TAB 1: Zero-Clutter AI Director Generator ── */}
       {activeTab === "generate" && (
         <div className="studio-island shrink-0 space-y-3.5 p-3.5">
-          {/* Detailed-only: Blueprint Selector */}
-          {uiMode === "detailed" && (
-            <div className="space-y-1">
-              <span className="flex items-center gap-1 text-[10.5px] font-medium text-[var(--text-secondary)]">
-                <Layers className="h-3 w-3 text-[var(--text-muted)]" />
-                {dict.studio.step2.blueprintLabel}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <select
-                  aria-label={dict.studio.step2.blueprintLabel}
-                  value={selectedBlueprintId}
-                  onChange={(e) => handleBlueprintSelectChange(e.target.value)}
-                  className="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                >
-                  <option value="">{dict.studio.step2.blueprintDefault}</option>
-                  {selectableBlueprints.map((bp) => (
-                    <option key={bp.id} value={bp.id}>{bp.name}</option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={onOpenNewBlueprint}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-[10.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>{isTr ? "Yeni" : "New"}</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* 1. Tarz & Adet */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                {isTr ? "Tarz & Adet" : "Style & Count"}
-              </span>
-              <span className="font-mono text-[10.5px] font-bold tabular-nums text-[var(--accent)]">
-                {count} Shorts
-              </span>
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {SHORTS_PRESETS.map((preset) => {
-                const active = shortsPreset === preset;
-                return (
-                  <button
-                    key={preset}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setShortsPreset(preset)}
-                    className={`rounded-lg border px-2 py-1 text-[10.5px] font-semibold transition-colors ${
-                      active
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {ss.presets[preset]}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <div className="flex flex-1 items-center gap-1 rounded-xl bg-[var(--bg-elevated)] p-1">
-                {(uiMode === "simple" ? SIMPLE_COUNTS : ALL_COUNTS).map((n) => (
-                  <button
-                    key={n}
-                    type="button"
-                    aria-pressed={count === n}
-                    onClick={() => setCount(n)}
-                    className={`flex-1 rounded-lg py-1 font-mono text-[11px] font-semibold tabular-nums transition-colors ${
-                      count === n
-                        ? "bg-[var(--accent)] text-white shadow-sm"
-                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {n}
-                  </button>
-                ))}
-              </div>
-              {uiMode === "detailed" && (
-                <input
-                  type="number"
-                  min={MIN_SHORTS_COUNT}
-                  max={MAX_SHORTS_COUNT}
-                  value={count}
-                  onChange={(e) => setCount(clampShortsCount(Number(e.target.value)))}
-                  aria-label={ss.countLabel}
-                  className="w-14 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-center font-mono text-[11px] font-semibold tabular-nums text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              )}
-            </div>
-          </div>
-
-          {/* 2. Kadraj & Altyazı Stili */}
-          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-2.5">
-            <span className="text-[10.5px] font-semibold text-[var(--text-secondary)]">
-              {isTr ? "Kadraj" : "Framing"}
-            </span>
-            <div className="flex flex-wrap gap-1">
-              {(uiMode === "simple" ? SIMPLE_FRAMING_MODES : ALL_FRAMING_MODES).map((mode) => {
-                const active = framingMode === mode;
-                return (
-                  <button
-                    key={mode}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => setFramingMode(mode)}
-                    className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
-                      active
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {ss.framing[mode]}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="space-y-1 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1 text-[10.5px] font-semibold text-[var(--text-secondary)]">
-                  <Type className="h-3 w-3 text-[var(--accent)]" />
-                  {isTr ? "Altyazı Teması" : "Caption Theme"}
-                </span>
-                <div className="flex items-center gap-2.5 text-[10px] font-semibold text-[var(--text-primary)]">
-                  <label className="flex cursor-pointer items-center gap-1">
-                    <input
-                      type="checkbox"
-                      checked={animatedCaptions}
-                      onChange={(e) => setAnimatedCaptions(e.target.checked)}
-                      className="h-3 w-3 rounded accent-[var(--accent)]"
-                    />
-                    <span>Karaoke</span>
-                  </label>
-                  <label className="flex cursor-pointer items-center gap-1">
-                    <input
-                      type="checkbox"
-                      checked={showHookBanner}
-                      onChange={(e) => setShowHookBanner(e.target.checked)}
-                      className="h-3 w-3 rounded accent-[var(--accent)]"
-                    />
-                    <span>{isTr ? "Üst Kanca" : "Hook"}</span>
-                  </label>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-1">
-                {CAPTION_THEMES.map((t) => {
-                  const active = captionTheme === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setCaptionTheme(t.id)}
-                      className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
-                        active
-                          ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <span className={`h-2 w-2 shrink-0 rounded-full ${t.swatch}`} />
-                      <span className="truncate">{isTr ? t.labelTr : t.labelEn}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {uiMode === "detailed" && (
-              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
-                {/* Zoom Style */}
-                <div className="space-y-1">
-                  <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--text-secondary)]">
-                    <ZoomIn className="h-3 w-3 text-[var(--accent)]" />
-                    {ss.zoomStyleLabel}
-                  </span>
-                  <div className="flex flex-wrap gap-1">
-                    {ZOOM_STYLES.map((style) => (
-                      <button
-                        key={style}
-                        type="button"
-                        aria-pressed={zoomStyle === style}
-                        onClick={() => setZoomStyle(style)}
-                        className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
-                          zoomStyle === style
-                            ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                        }`}
-                      >
-                        {ss.zoomStyles[style]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Freeze Effect & SFX */}
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="space-y-1">
-                    <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--text-secondary)]">
-                      <Snowflake className="h-3 w-3 text-[var(--accent)]" />
-                      {isTr ? "Zirve Dondurma" : "Peak Freeze"}
-                    </span>
-                    <select
-                      value={freezeEffect}
-                      onChange={(e) => setFreezeEffect(e.target.value as FreezeEffectMode)}
-                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    >
-                      {FREEZE_MODES.map((fm) => (
-                        <option key={fm.id} value={fm.id}>{isTr ? fm.labelTr : fm.labelEn}</option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="space-y-1">
-                    <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--text-secondary)]">
-                      <Volume2 className="h-3 w-3 text-[var(--accent)]" />
-                      {ss.sfxLabel}
-                    </span>
-                    <select
-                      value={sfx}
-                      onChange={(e) => setSfx(e.target.value as SfxLevel)}
-                      className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                    >
-                      {SFX_LEVELS.map((lv) => (
-                        <option key={lv} value={lv}>{ss.sfxLevels[lv]}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Character Tracking Target */}
-                <div className="space-y-1">
-                  <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--text-secondary)]">
-                    <Crosshair className="h-3 w-3 text-[var(--accent)]" />
-                    {ss.trackingTargetLabel}
-                  </span>
-                  <input
-                    type="text"
-                    value={trackingTarget}
-                    onChange={(e) => setTrackingTarget(e.target.value)}
-                    placeholder={ss.trackingTargetPlaceholder}
-                    className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* 3. AI Yönlendirme */}
           <div className="space-y-1.5">
-            <span className="flex items-center gap-1 text-[11px] font-semibold text-[var(--text-secondary)]">
-              <Wand2 className="h-3 w-3 text-[var(--accent)]" />
-              {isTr ? "AI'a Ne İstediğini Yaz" : "Tell AI What to Find"}
+            <span className="flex items-center gap-1.5 text-[11.5px] font-semibold text-[var(--text-primary)]">
+              <Wand2 className="h-3.5 w-3.5 text-[var(--accent)]" />
+              {isTr ? "AI Yönetmene Ne İstediğini Yaz" : "Tell AI Director What to Cut"}
             </span>
             <textarea
-              rows={2}
+              rows={3}
               maxLength={1000}
               value={goalNote}
               onChange={(e) => setGoalNote(e.target.value)}
               placeholder={
                 isTr
-                  ? "Örn: Komik panik anlarını bul, pembe karakteri ekranda tut..."
-                  : ss.goalPlaceholder
+                  ? "Örn: En komik panik anlarını bul, pembe karakteri ekranda tut, son menü ekranlarını kes..."
+                  : "e.g. Find the funniest panic moments, keep the main character centered, trim end menus..."
               }
-              className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2 text-[11.5px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full resize-none rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-2 text-[11.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
             />
             <div className="flex flex-wrap gap-1">
-              {goalChips.map((chip) => (
+              {DIRECTOR_STYLES.map((st) => (
                 <button
-                  key={chip}
+                  key={st.id}
                   type="button"
-                  onClick={() =>
-                    setGoalNote((prev) => {
-                      const trimmed = prev.trim();
-                      if (!trimmed) return chip;
-                      if (trimmed.toLowerCase().includes(chip.toLowerCase())) return prev;
-                      return `${trimmed}, ${chip}`.slice(0, 1000);
-                    })
-                  }
-                  className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  aria-pressed={shortsPreset === st.id}
+                  onClick={() => setShortsPreset(st.id)}
+                  className={`rounded-lg border px-2 py-1 text-[10px] font-semibold transition-colors ${
+                    shortsPreset === st.id
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
                 >
-                  + {chip}
+                  {isTr ? st.labelTr : st.labelEn}
                 </button>
               ))}
             </div>
           </div>
 
-          {uiMode === "detailed" && (
-            <label className="flex cursor-pointer items-center gap-2 text-[10.5px] text-[var(--text-secondary)]">
-              <input
-                type="checkbox"
-                checked={replaceExisting}
-                onChange={(e) => setReplaceExisting(e.target.checked)}
-                className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-              />
-              <span>{ss.replaceExisting}</span>
-            </label>
-          )}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-[var(--text-secondary)]">{isTr ? "Kaç Short Hazırlansın?" : "How Many Shorts?"}</span>
+              <span className="font-mono font-bold text-[var(--accent)]">{count} Shorts</span>
+            </div>
+            <div className="flex items-center gap-1 rounded-xl bg-[var(--bg-elevated)] p-1">
+              {COUNT_CHOICES.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => setCount(n)}
+                  className={`flex-1 rounded-lg py-1 font-mono text-[11px] font-semibold transition-colors ${
+                    count === n ? "bg-[var(--accent)] text-white shadow-sm" : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+          </div>
 
-          {/* 4. Primary Generate CTA */}
+          <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-[10.5px] leading-snug text-[var(--text-secondary)]">
+            {isTr
+              ? "AI otomatik olarak en uygun kadrajı (9:10 veya 4:3) seçer, karakteri takip eder, izole Mic/Discord kanallarından Türkçe düzeltmeli renkli altyazı üretir ve tek geçişte 60fps GPU ile render alır."
+              : "AI automatically selects framing (9:10 or 4:3), tracks subjects, extracts isolated voice subtitles with AI proofreading, and renders in a single 60fps GPU pass."}
+          </p>
+
+          {/* Optional Startup Preferences (Hidden by default!) */}
+          <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/30">
+            <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[10.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+              <span className="flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3 w-3 text-[var(--accent)]" />
+                {isTr ? "Başlangıç Tercihleri (Opsiyonel)" : "Optional Overrides"}
+              </span>
+              <span className="text-[9.5px] text-[var(--text-muted)]">▼</span>
+            </summary>
+            <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-2.5">
+              {/* Blueprint */}
+              <div className="flex items-center gap-1.5">
+                <Layers className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                <select
+                  value={selectedBlueprintId}
+                  onChange={(e) => handleBlueprintChange(e.target.value)}
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                >
+                  <option value="">{dict.studio.step2.blueprintDefault}</option>
+                  {selectableBlueprints.map((bp) => <option key={bp.id} value={bp.id}>{bp.name}</option>)}
+                </select>
+                <button
+                  type="button"
+                  onClick={onOpenNewBlueprint}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)]"
+                >
+                  <Plus className="h-3 w-3" />
+                </button>
+              </div>
+
+              {/* Framing Override */}
+              <div className="space-y-1">
+                <span className="text-[10px] text-[var(--text-secondary)]">{isTr ? "Kadraj Tercihi" : "Framing"}</span>
+                <select
+                  value={framingOverride}
+                  onChange={(e) => setFramingOverride(e.target.value as VerticalFramingMode | "auto")}
+                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                >
+                  <option value="auto">{isTr ? "AI Otomatik (Önerilen: 9:10 / 4:3)" : "AI Auto (Recommended)"}</option>
+                  {ALL_FRAMING_MODES.map((m) => <option key={m} value={m}>{ss.framing[m]}</option>)}
+                </select>
+              </div>
+
+              {/* Caption Theme */}
+              <div className="grid grid-cols-2 gap-1">
+                {CAPTION_THEMES.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setCaptionTheme(t.id)}
+                    className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] font-semibold ${
+                      captionTheme === t.id
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    <span className={`h-2 w-2 rounded-full ${t.swatch}`} />
+                    <span>{isTr ? t.labelTr : t.labelEn}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input type="checkbox" checked={showHookBanner} onChange={(e) => setShowHookBanner(e.target.checked)} className="h-3 w-3 rounded accent-[var(--accent)]" />
+                  <span>{isTr ? "Üst Kanca Başlığı" : "Top Hook Banner"}</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input type="checkbox" checked={replaceExisting} onChange={(e) => setReplaceExisting(e.target.checked)} className="h-3 w-3 rounded accent-[var(--accent)]" />
+                  <span>{isTr ? "Eskileri Temizle" : "Replace Old"}</span>
+                </label>
+              </div>
+            </div>
+          </details>
+
           <button
             type="button"
             disabled={busyGen || !sourceMediaId}
@@ -1074,21 +823,21 @@ export function ShortsStudioPanel({
             className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[12.5px] font-semibold disabled:opacity-50"
           >
             {busyGen ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-            {busyGen ? ss.generating : `${count} ${ss.generateButton}`}
+            {busyGen ? (isTr ? "AI Yönetmen Hazırlıyor..." : "AI Preparing...") : (isTr ? `AI ile ${count} Short Hazırla` : `Prepare ${count} Shorts with AI`)}
           </button>
         </div>
       )}
 
-      {/* ── TAB 2: Drafts Deck + Simple / Detailed Editor ── */}
+      {/* ── TAB 2: Drafts + AI Director Chat + Single Clean Fine-Tuning Drawer ── */}
       {activeTab === "manage" && (
         <div className="space-y-3">
-          {/* Compact Deck */}
+          {/* Compact Short Deck */}
           <div className="studio-island shrink-0 space-y-2 p-3">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
                 <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
-                  {isTr ? "Shorts Taslakları" : "Shorts Deck"}
+                  {isTr ? "Hazır Taslaklar" : "Prepared Drafts"}
                 </span>
                 <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--accent)]">
                   {shorts.length}
@@ -1098,7 +847,7 @@ export function ShortsStudioPanel({
                 <button
                   type="button"
                   onClick={toggleSelectAll}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent)]"
                 >
                   <Check className="h-3 w-3" />
                   {ss.selectAll}
@@ -1106,15 +855,15 @@ export function ShortsStudioPanel({
               )}
             </div>
 
-            {shorts.length > 0 && selectedIds.length > 0 && (
+            {selectedIds.length > 0 && (
               <button
                 type="button"
                 disabled={batchRendering}
                 onClick={() => void handleBatchRender()}
                 className="btn-crimson flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold disabled:opacity-45"
               >
-                {batchRendering ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
-                {isTr ? `Seçilileri Toplu Render Al (${selectedIds.length})` : `${ss.batchRender} (${selectedIds.length})`}
+                {batchRendering ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                {isTr ? `Seçilileri 60fps GPU Render Al (${selectedIds.length})` : `Batch Render (${selectedIds.length})`}
               </button>
             )}
 
@@ -1127,11 +876,11 @@ export function ShortsStudioPanel({
                   className="inline-flex items-center gap-1 rounded-lg border border-[var(--accent)]/40 bg-[var(--accent-soft)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--accent)]"
                 >
                   <Sparkles className="h-3 w-3" />
-                  {ss.tabGenerate}
+                  {isTr ? "AI ile Short Hazırla" : "Prepare with AI"}
                 </button>
               </div>
             ) : (
-              <div className="max-h-[180px] space-y-1.5 overflow-y-auto pr-0.5">
+              <div className="max-h-[160px] space-y-1.5 overflow-y-auto pr-0.5">
                 {shorts.map((s) => {
                   const isSelected = activeShortId === s.id;
                   const isChecked = selectedIds.includes(s.id);
@@ -1140,7 +889,7 @@ export function ShortsStudioPanel({
                     <div
                       key={s.id}
                       onClick={() => handlePickShort(s)}
-                      className={`group cursor-pointer rounded-xl border p-2 transition-colors ${
+                      className={`cursor-pointer rounded-xl border p-2 transition-colors ${
                         isSelected
                           ? "border-[var(--accent)] bg-[var(--accent-soft)]/50"
                           : "border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 hover:border-[var(--border-strong)]"
@@ -1157,9 +906,7 @@ export function ShortsStudioPanel({
                         />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-1">
-                            <span className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">
-                              {s.title}
-                            </span>
+                            <span className="truncate text-[11.5px] font-semibold text-[var(--text-primary)]">{s.title}</span>
                             <StatusPill status={s.status} label={ss.status[s.status]} />
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1 text-[9.5px] text-[var(--text-muted)]">
@@ -1168,22 +915,13 @@ export function ShortsStudioPanel({
                             <span className="font-mono tabular-nums">{formatDuration(s.startSec)}–{formatDuration(s.endSec)} ({dur}s)</span>
                             <span>·</span>
                             <span>{ss.framing[s.framingMode]}</span>
-                            {s.storyClips && s.storyClips.length > 0 && (
-                              <span className="rounded bg-violet-500/15 px-1 text-violet-500 dark:text-violet-300">
-                                {s.storyClips.length} {isTr ? "klip" : "clips"}
-                              </span>
-                            )}
                           </div>
                         </div>
                         <button
                           type="button"
                           disabled={deletingId === s.id}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleDeleteShort(s.id);
-                          }}
-                          title={ss.deleteShort}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:border-rose-500/40 hover:text-rose-500"
+                          onClick={(e) => { e.stopPropagation(); void handleDeleteShort(s.id); }}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:text-rose-500"
                         >
                           {deletingId === s.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
                         </button>
@@ -1195,55 +933,23 @@ export function ShortsStudioPanel({
             )}
           </div>
 
-          {/* Selected Short Editor */}
+          {/* Active Short: Primary Actions + AI Director Chat + Single Clean Drawer */}
           {draft && (
             <div className="studio-island shrink-0 space-y-3 p-3.5">
-              {/* Title + Hook + 3 Action Buttons */}
+              {/* Top Action Row */}
               <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
-                    {isTr ? "Seçili Short" : "Selected Short"}
-                    {draftDirty && <span className="ml-1.5 text-amber-500">•</span>}
-                  </span>
-                  <span className="font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
-                    {formatDuration(draft.startSec)} – {formatDuration(draft.endSec)} ({activeDuration.toFixed(1)}s)
+                  <span className="truncate text-[12px] font-bold text-[var(--text-primary)]">{draft.title}</span>
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--text-muted)]">
+                    {activeDuration.toFixed(1)}s
                   </span>
                 </div>
-
-                <input
-                  type="text"
-                  value={draft.title}
-                  onChange={(e) => patchDraft({ title: e.target.value })}
-                  aria-label={isTr ? "Başlık" : "Title"}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-3 py-1.5 text-[12px] font-semibold text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                />
-
                 <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={draft.hookText}
-                    onChange={(e) => patchDraft({ hookText: e.target.value })}
-                    placeholder={isTr ? "Üst kanca yazısı (örn: YİNE YETİŞMİYOR!)" : "Top hook headline"}
-                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
-                  />
-                  <label className="flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/70 px-2 py-1 text-[10px] font-semibold text-[var(--text-secondary)]">
-                    <input
-                      type="checkbox"
-                      checked={draft.showHookBanner !== false}
-                      onChange={(e) => patchDraft({ showHookBanner: e.target.checked })}
-                      className="h-3 w-3 rounded accent-[var(--accent)]"
-                    />
-                    <span>{isTr ? "Kanca" : "Hook"}</span>
-                  </label>
-                </div>
-
-                {/* Primary Actions: 5s Fast Preview + Render + Save */}
-                <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
                     disabled={previewBusy}
                     onClick={() => void handleFastPreview()}
-                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-2 text-[10.5px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
+                    className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2.5 py-2 text-[11px] font-semibold text-[var(--accent)] transition-colors hover:bg-[var(--accent)] hover:text-white disabled:opacity-50"
                   >
                     {previewBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
                     <span>{isTr ? "5sn Önizle" : "5s Preview"}</span>
@@ -1252,139 +958,181 @@ export function ShortsStudioPanel({
                     type="button"
                     disabled={renderingOne}
                     onClick={() => void handleRenderOne()}
-                    className="btn-crimson flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[10.5px] font-semibold disabled:opacity-50"
+                    className="btn-crimson flex flex-1 items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-semibold disabled:opacity-50"
                   >
-                    {renderingOne ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Scissors className="h-3.5 w-3.5" />}
+                    {renderingOne ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
                     <span>{isTr ? "Render Al" : "Render"}</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={!draftDirty || savingDraft}
-                    onClick={() => void handleSaveDraft()}
-                    className="flex items-center justify-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-2 text-[10.5px] font-semibold text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-45"
-                  >
-                    {savingDraft ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-                    <span>{isTr ? "Kaydet" : "Save"}</span>
-                  </button>
+                  {draftDirty && (
+                    <button
+                      type="button"
+                      disabled={savingDraft}
+                      onClick={() => void handleSaveDraft()}
+                      title={isTr ? "Kaydet" : "Save"}
+                      className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-500/45 bg-amber-500/15 text-amber-500 hover:bg-amber-500 hover:text-white"
+                    >
+                      {savingDraft ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {/* AI Direct Command Box (Always visible in both Simple & Detailed!) */}
-              <div className="space-y-2 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/30 p-2.5">
-                <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
-                  <Wand2 className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  {isTr ? "AI ile Tek Komutta Düzelt" : "AI Quick Edit"}
-                </span>
-                <textarea
-                  rows={2}
-                  value={aiReviseInstruction}
-                  onChange={(e) => setAiReviseInstruction(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey && aiReviseInstruction.trim() && !aiRevising) {
-                      e.preventDefault();
-                      void handleAiRevise();
+              {/* AI Director Chat Box */}
+              <div className="space-y-2 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)]/25 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]">
+                    <MessageSquare className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    {isTr ? "AI Yönetmen Sohbeti" : "AI Director Chat"}
+                  </span>
+                  {draft.trackingTarget && (
+                    <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[9.5px] font-semibold text-emerald-500">
+                      🎯 {draft.trackingTarget}
+                    </span>
+                  )}
+                </div>
+
+                {activeChat.length > 0 && (
+                  <div className="max-h-[110px] space-y-1.5 overflow-y-auto pr-0.5">
+                    {activeChat.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className={`rounded-lg px-2.5 py-1.5 text-[10.5px] leading-snug ${
+                          entry.role === "user"
+                            ? "ml-6 bg-[var(--accent)] text-white"
+                            : "mr-4 border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {entry.text}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-end gap-1.5">
+                  <textarea
+                    rows={2}
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey && chatInput.trim() && !aiRevising) {
+                        e.preventDefault();
+                        void handleChatSend();
+                      }
+                    }}
+                    placeholder={
+                      isTr
+                        ? "pembe karakteri takip et, son 3 sn kes, 'yemin' yerine 'yemeği' yaz, zirvede dondur..."
+                        : "track pink character, trim last 3s, fix subtitles, freeze at peak..."
                     }
-                  }}
-                  placeholder={
-                    isTr
-                      ? "kırmızı karakteri takip et, zirvede dondur, altyazıyı aşağı al, neon tema yap..."
-                      : "track red character, freeze at peak, move captions lower, neon theme..."
-                  }
-                  className="w-full resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
-                />
+                    className="min-w-0 flex-1 resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] leading-snug text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!chatInput.trim() || aiRevising}
+                    onClick={() => void handleChatSend()}
+                    aria-label={isTr ? "Gönder" : "Send"}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white hover:opacity-90 disabled:opacity-45"
+                  >
+                    {aiRevising ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+
                 <div className="flex flex-wrap gap-1">
-                  {quickAiChips.map((chip) => (
+                  {quickDirectorCommands.map((q) => (
                     <button
-                      key={chip.label}
+                      key={q.label}
                       type="button"
                       disabled={aiRevising}
-                      onClick={() => void handleAiRevise(chip.prompt)}
+                      onClick={() => void handleChatSend(q.cmd)}
                       className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
                     >
-                      + {chip.label}
+                      + {q.label}
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  disabled={!aiReviseInstruction.trim() || aiRevising}
-                  onClick={() => void handleAiRevise()}
-                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 py-1.5 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-45"
-                >
-                  {aiRevising ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                  {isTr ? "AI ile Uygula" : "Apply with AI"}
-                </button>
               </div>
 
-              {/* Simple Mode Footer Prompt -> Switch to Detailed */}
-              {uiMode === "simple" && (
+              {/* Single Clean Collapsible Manual & Subtitle Drawer */}
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
                 <button
                   type="button"
-                  onClick={() => setUiMode("detailed")}
-                  className="flex w-full items-center justify-between rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  onClick={() => setDrawerOpen((prev) => !prev)}
+                  className="flex w-full items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 >
                   <span className="flex items-center gap-1.5">
                     <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    {isTr ? "Metin düzenle, HUD PiP, Hikâye klipleri, Zoom/SFX..." : "Edit words, HUD PiP, Story clips, Zoom/SFX..."}
+                    {isTr ? "Altyazı & Manuel İnce Ayar" : "Subtitles & Manual Fine-Tuning"}
                   </span>
-                  <span className="font-semibold text-[var(--accent)]">{isTr ? "Detaylı →" : "Detailed →"}</span>
+                  <span className="text-[10px] text-[var(--text-muted)]">{drawerOpen ? "▲" : "▼"}</span>
                 </button>
-              )}
 
-              {/* ── DETAILED MODE MODULES (Neatly Grouped Accordions) ── */}
-              {uiMode === "detailed" && (
-                <div className="space-y-2">
-                  {/* Module 1: Kadraj, Altyazı Konumu & Tema */}
-                  <details open className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
-                    <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-                      <span className="flex items-center gap-1.5">
-                        <Type className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        {isTr ? "Kadraj, Altyazı Konumu & Tema" : "Framing, Caption Y & Theme"}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-muted)] group-open:rotate-180">▼</span>
-                    </summary>
-                    <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-2.5">
-                      <div className="flex flex-wrap gap-1">
-                        {ALL_FRAMING_MODES.map((mode) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            onClick={() => patchDraft({ framingMode: mode })}
-                            className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
-                              draft.framingMode === mode
-                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                            }`}
-                          >
-                            {ss.framing[mode]}
-                          </button>
-                        ))}
-                      </div>
+                {drawerOpen && (
+                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-2.5">
+                    <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--bg-surface)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab("captions")}
+                        className={`rounded-md py-1 text-[10px] font-semibold ${
+                          drawerTab === "captions" ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <Type className="mr-1 inline h-3 w-3" />
+                        {isTr ? "Altyazı & Kanca" : "Captions & Hook"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab("fx")}
+                        className={`rounded-md py-1 text-[10px] font-semibold ${
+                          drawerTab === "fx" ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <Monitor className="mr-1 inline h-3 w-3" />
+                        {isTr ? "Kadraj & Efekt" : "Framing & FX"}
+                      </button>
+                    </div>
 
-                      <div className="grid grid-cols-2 gap-1">
-                        {CAPTION_THEMES.map((t) => (
-                          <button
-                            key={t.id}
-                            type="button"
-                            onClick={() => patchDraft({ captionTheme: t.id })}
-                            className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold ${
-                              (draft.captionTheme ?? "viral_yellow") === t.id
-                                ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                            }`}
-                          >
-                            <span className={`h-2 w-2 rounded-full ${t.swatch}`} />
-                            <span>{isTr ? t.labelTr : t.labelEn}</span>
-                          </button>
-                        ))}
-                      </div>
-
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
-                          <span>{isTr ? "Altyazı Yüksekliği (veya sahnede sürükle)" : "Caption Height (or drag on stage)"}</span>
-                          <span className="font-mono font-bold text-[var(--accent)]">{Math.round((draft.captionY ?? 0.76) * 100)}%</span>
+                    {drawerTab === "captions" && (
+                      <div className="space-y-2.5">
+                        {/* Hook Text + Toggle */}
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={draft.hookText}
+                            onChange={(e) => patchDraft({ hookText: e.target.value })}
+                            placeholder={isTr ? "Üst kanca yazısı..." : "Top hook text..."}
+                            className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                          />
+                          <label className="flex shrink-0 cursor-pointer items-center gap-1 text-[10px] font-semibold text-[var(--text-secondary)]">
+                            <input
+                              type="checkbox"
+                              checked={draft.showHookBanner !== false}
+                              onChange={(e) => patchDraft({ showHookBanner: e.target.checked })}
+                              className="h-3 w-3 rounded accent-[var(--accent)]"
+                            />
+                            <span>{isTr ? "Kanca" : "Hook"}</span>
+                          </label>
                         </div>
-                        <div className="flex gap-1">
+
+                        {/* Themes + Height */}
+                        <div className="grid grid-cols-2 gap-1">
+                          {CAPTION_THEMES.map((t) => (
+                            <button
+                              key={t.id}
+                              type="button"
+                              onClick={() => patchDraft({ captionTheme: t.id })}
+                              className={`flex items-center gap-1.5 rounded-md border px-2 py-1 text-[10px] font-semibold ${
+                                (draft.captionTheme ?? "viral_yellow") === t.id
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                              }`}
+                            >
+                              <span className={`h-2 w-2 rounded-full ${t.swatch}`} />
+                              <span>{isTr ? t.labelTr : t.labelEn}</span>
+                            </button>
+                          ))}
+                        </div>
+
+                        <div className="flex items-center gap-1">
                           {CAPTION_Y_PRESETS.map((p) => (
                             <button
                               key={p.value}
@@ -1400,178 +1148,91 @@ export function ShortsStudioPanel({
                             </button>
                           ))}
                         </div>
-                      </div>
-                    </div>
-                  </details>
 
-                  {/* Module 2: Metin & Kelime Düzenleyici (Transcript Editor) */}
-                  <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
-                    <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-                      <span className="flex items-center gap-1.5">
-                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        {isTr ? `Metin & Kelime Vurgusu (${draft.captionWords?.length ?? 0})` : `Transcript & Highlights (${draft.captionWords?.length ?? 0})`}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-muted)] group-open:rotate-180">▼</span>
-                    </summary>
-                    <div className="space-y-2 border-t border-[var(--border-subtle)] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-[10px] text-[var(--text-muted)]">
-                          {isTr ? "Tıkla = Kırmızı vurgu · Çift tıkla = Kelimeyi düzelt" : "Click = Red highlight · Double-click = Edit word"}
-                        </p>
-                        <button
-                          type="button"
-                          disabled={transcribeBusy}
-                          onClick={() => void handleTranscribeShort()}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-1 text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-45"
-                        >
-                          {transcribeBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
-                          {isTr ? "Metni Çıkar" : "Extract"}
-                        </button>
-                      </div>
-
-                      {(draft.captionWords ?? []).length > 0 ? (
-                        <div className="flex max-h-[140px] flex-wrap gap-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
-                          {(draft.captionWords ?? []).map((w, idx) => (
-                            editingWordIdx === idx ? (
-                              <input
-                                key={idx}
-                                autoFocus
-                                value={editingWordText}
-                                onChange={(e) => setEditingWordText(e.target.value)}
-                                onBlur={() => {
-                                  if (editingWordText.trim()) updateWordAt(idx, { text: editingWordText.trim() });
-                                  setEditingWordIdx(null);
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    if (editingWordText.trim()) updateWordAt(idx, { text: editingWordText.trim() });
-                                    setEditingWordIdx(null);
-                                  } else if (e.key === "Escape") {
-                                    setEditingWordIdx(null);
-                                  }
-                                }}
-                                className="w-24 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--text-primary)] focus:outline-none"
-                              />
-                            ) : (
-                              <span
-                                key={idx}
-                                onClick={() => updateWordAt(idx, { emphasize: !w.emphasize })}
-                                onDoubleClick={() => {
-                                  setEditingWordIdx(idx);
-                                  setEditingWordText(w.text);
-                                }}
-                                className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
-                                  w.muted
-                                    ? "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-muted)] line-through opacity-50"
-                                    : w.emphasize
-                                      ? "border-rose-500/60 bg-rose-500/20 text-rose-500 dark:text-rose-300"
-                                      : w.speaker === "discord"
-                                        ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-600 dark:text-cyan-300"
-                                        : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:border-[var(--accent)]"
-                                }`}
-                              >
-                                <span>{w.text}</span>
-                                <button
-                                  type="button"
-                                  title={isTr ? "Gizle/Göster" : "Mute/Unmute"}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    updateWordAt(idx, { muted: !w.muted });
-                                  }}
-                                  className="text-[9px] opacity-60 hover:opacity-100"
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            )
-                          ))}
-                        </div>
-                      ) : (
-                        <p className="rounded-lg border border-dashed border-[var(--border-subtle)] px-2.5 py-2 text-center text-[10px] text-[var(--text-muted)]">
-                          {isTr ? "Kelime bazlı düzeltme ve kırmızı vurgu için 'Metni Çıkar'a tıkla." : "Click 'Extract' to edit words and toggle red emphasis."}
-                        </p>
-                      )}
-                    </div>
-                  </details>
-
-                  {/* Module 3: Mini Hikâye Klipleri (Olay Arkı) */}
-                  <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
-                    <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-                      <span className="flex items-center gap-1.5">
-                        <Film className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        {isTr ? `Mini Hikâye / Olay Arkı (${draft.storyClips?.length ?? 0})` : `Story Arc Clips (${draft.storyClips?.length ?? 0})`}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-muted)] group-open:rotate-180">▼</span>
-                    </summary>
-                    <div className="space-y-2 border-t border-[var(--border-subtle)] p-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[10px] text-[var(--text-muted)]">
-                          {isTr ? "0-3sn Ön Kanca + 3x Hızlandırma + Final" : "Flash-Forward Hook + 3x Bridge + Payoff"}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={buildAutoStoryArcForDraft}
-                          className="shrink-0 rounded-lg border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
-                        >
-                          {isTr ? "Otomatik Kur" : "Auto Build"}
-                        </button>
-                      </div>
-                      {(draft.storyClips ?? []).length > 0 && (
-                        <div className="space-y-1">
-                          {(draft.storyClips ?? []).map((clip, idx) => (
-                            <div key={idx} className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px]">
-                              <span className="font-semibold text-[var(--accent)]">{storyRoleLabel(clip.role)}</span>
-                              <span className="font-mono tabular-nums text-[var(--text-secondary)]">
-                                {formatDuration(clip.startSec)}–{formatDuration(clip.endSec)}
-                              </span>
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const nextSpeed = (clip.speed ?? 1) >= 3 ? 1 : (clip.speed ?? 1) === 1 ? 2 : 3;
-                                    const next = [...(draft.storyClips ?? [])];
-                                    next[idx] = { ...clip, speed: nextSpeed };
-                                    patchDraft({ storyClips: next });
-                                  }}
-                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-[var(--text-primary)]"
-                                >
-                                  {clip.speed ?? 1}x
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => patchDraft({ storyClips: (draft.storyClips ?? []).filter((_, i) => i !== idx) })}
-                                  className="text-[var(--text-muted)] hover:text-rose-500"
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  </details>
-
-                  {/* Module 4: Karakter Takibi & HUD PiP */}
-                  <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
-                    <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-                      <span className="flex items-center gap-1.5">
-                        <Monitor className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        {isTr ? "Karakter Takibi & HUD Mini-Kutu (PiP)" : "Character Track & HUD PiP"}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-muted)] group-open:rotate-180">▼</span>
-                    </summary>
-                    <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-2.5">
-                      {/* AI Tracking */}
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[10px] font-semibold text-[var(--text-secondary)]">{ss.trackingTargetLabel}</span>
-                          {draft.trackWaypoints && draft.trackWaypoints.length > 0 && (
-                            <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-500">
-                              {draft.trackWaypoints.length} {ss.trackingActive}
+                        {/* Isolated STT + AI Proofread Word Chips */}
+                        <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[10px] text-[var(--text-muted)]">
+                              {isTr ? "Tıkla=Kırmızı · Çift tıkla=Düzelt" : "Click=Red · Double-click=Edit"}
                             </span>
+                            <button
+                              type="button"
+                              disabled={transcribeBusy}
+                              onClick={() => void handleTranscribeShort()}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] disabled:opacity-45"
+                            >
+                              {transcribeBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                              {isTr ? "Mic/Discord Çıkar + AI Düzelt" : "Extract & AI Fix"}
+                            </button>
+                          </div>
+
+                          {(draft.captionWords ?? []).length > 0 ? (
+                            <div className="flex max-h-[120px] flex-wrap gap-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5">
+                              {(draft.captionWords ?? []).map((w, idx) =>
+                                editingWordIdx === idx ? (
+                                  <input
+                                    key={idx}
+                                    autoFocus
+                                    value={editingWordText}
+                                    onChange={(e) => setEditingWordText(e.target.value)}
+                                    onBlur={() => { if (editingWordText.trim()) updateWordAt(idx, { text: editingWordText.trim() }); setEditingWordIdx(null); }}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") { if (editingWordText.trim()) updateWordAt(idx, { text: editingWordText.trim() }); setEditingWordIdx(null); }
+                                      else if (e.key === "Escape") setEditingWordIdx(null);
+                                    }}
+                                    className="w-24 rounded border border-[var(--accent)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]"
+                                  />
+                                ) : (
+                                  <span
+                                    key={idx}
+                                    onClick={() => updateWordAt(idx, { emphasize: !w.emphasize })}
+                                    onDoubleClick={() => { setEditingWordIdx(idx); setEditingWordText(w.text); }}
+                                    className={`inline-flex cursor-pointer items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                      w.muted
+                                        ? "border-[var(--border-subtle)] text-[var(--text-muted)] line-through opacity-50"
+                                        : w.emphasize
+                                          ? "border-rose-500/60 bg-rose-500/20 text-rose-500 dark:text-rose-300"
+                                          : w.speaker === "discord"
+                                            ? "border-cyan-500/40 bg-cyan-500/15 text-cyan-600 dark:text-cyan-300"
+                                            : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                                    }`}
+                                  >
+                                    <span>{w.text}</span>
+                                    <button type="button" onClick={(e) => { e.stopPropagation(); updateWordAt(idx, { muted: !w.muted }); }} className="text-[9px] opacity-60 hover:opacity-100">×</button>
+                                  </span>
+                                )
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-center text-[10px] text-[var(--text-muted)]">
+                              {isTr ? "Render sırasında izole Mic/Discord altyazıları otomatik hazırlanır; önceden görmek için yukarıdaki düğmeye tıkla." : "Isolated voice subtitles are prepared automatically on render."}
+                            </p>
                           )}
                         </div>
+                      </div>
+                    )}
+
+                    {drawerTab === "fx" && (
+                      <div className="space-y-2.5">
+                        {/* Framing */}
+                        <div className="flex flex-wrap gap-1">
+                          {ALL_FRAMING_MODES.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => patchDraft({ framingMode: m })}
+                              className={`rounded-md border px-2 py-0.5 text-[9.5px] font-semibold ${
+                                draft.framingMode === m
+                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                              }`}
+                            >
+                              {ss.framing[m]}
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* Character Tracking */}
                         <div className="flex gap-1.5">
                           <input
                             type="text"
@@ -1590,255 +1251,159 @@ export function ShortsStudioPanel({
                             {ss.trackNowButton}
                           </button>
                         </div>
-                      </div>
 
-                      {/* HUD PiP */}
-                      <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
-                        <span className="text-[10px] font-semibold text-[var(--text-secondary)]">
-                          {isTr ? "HUD / Can Barı / Harita Büyüteci (PiP)" : "HUD / Minimap Magnifier (PiP)"}
-                        </span>
-                        <div className="flex flex-wrap gap-1">
-                          {HUD_PIP_PRESETS.map((preset) => {
-                            const active = !preset.config
-                              ? !draft.hudPip?.enabled
-                              : Boolean(draft.hudPip?.enabled && Math.abs((draft.hudPip.srcX ?? 0) - preset.config.srcX) < 0.05 && Math.abs((draft.hudPip.srcY ?? 0) - preset.config.srcY) < 0.05);
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => patchDraft({ hudPip: preset.config ? { ...preset.config } : null })}
-                                className={`rounded-md border px-2 py-0.5 text-[9.5px] font-semibold ${
-                                  active
-                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                                }`}
-                              >
-                                {isTr ? preset.labelTr : preset.labelEn}
-                              </button>
-                            );
-                          })}
+                        {/* Trim Start/End */}
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                            <span>{dict.studio.step2.segmentStart} (s)</span>
+                            <input
+                              type="number" step={0.5} min={0} value={round1(draft.startSec)}
+                              onChange={(e) => { const v = Math.max(0, Number(e.target.value) || 0); patchDraft({ startSec: round1(v), endSec: Math.max(round1(v + 1), draft.endSec) }); }}
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10.5px] text-[var(--text-primary)]"
+                            />
+                          </label>
+                          <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                            <span>{dict.studio.step2.segmentEnd} (s)</span>
+                            <input
+                              type="number" step={0.5} min={round1(draft.startSec + 1)} value={round1(draft.endSec)}
+                              onChange={(e) => patchDraft({ endSec: Math.max(round1(draft.startSec + 1), Number(e.target.value) || draft.endSec) })}
+                              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10.5px] text-[var(--text-primary)]"
+                            />
+                          </label>
                         </div>
-                        {draft.hudPip?.enabled && (
-                          <div className="flex items-center gap-1 pt-0.5">
-                            <span className="text-[9.5px] text-[var(--text-muted)]">{isTr ? "Köşe:" : "Corner:"}</span>
-                            {(["top_left", "top_right", "bottom_left", "bottom_right"] as HudPipCorner[]).map((c) => (
-                              <button
-                                key={c}
-                                type="button"
-                                onClick={() => patchDraft({ hudPip: { ...draft.hudPip!, corner: c } })}
-                                className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
-                                  draft.hudPip?.corner === c
-                                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                                }`}
-                              >
-                                {c === "top_left" ? "↖" : c === "top_right" ? "↗" : c === "bottom_left" ? "↙" : "↘"}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </details>
 
-                  {/* Module 5: Freeze-Frame, Zoom, SFX, Altyazı & Zaman Kesimi */}
-                  <details className="group rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/35">
-                    <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)]">
-                      <span className="flex items-center gap-1.5">
-                        <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        {isTr ? "Freeze-Frame, Zoom, SFX & Süre" : "Freeze-Frame, Zoom, SFX & Trim"}
-                      </span>
-                      <span className="text-[10px] text-[var(--text-muted)] group-open:rotate-180">▼</span>
-                    </summary>
-                    <div className="space-y-2.5 border-t border-[var(--border-subtle)] p-2.5">
-                      {/* Trim */}
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
-                          <span>{dict.studio.step2.segmentStart} (s)</span>
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={0}
-                            value={round1(draft.startSec)}
-                            onChange={(e) => {
-                              const next = Math.max(0, Number(e.target.value) || 0);
-                              patchDraft({ startSec: round1(next), endSec: Math.max(round1(next + 1), draft.endSec) });
-                            }}
-                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10.5px] text-[var(--text-primary)]"
-                          />
-                        </label>
-                        <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
-                          <span>{dict.studio.step2.segmentEnd} (s)</span>
-                          <input
-                            type="number"
-                            step={0.5}
-                            min={round1(draft.startSec + 1)}
-                            value={round1(draft.endSec)}
-                            onChange={(e) => patchDraft({ endSec: Math.max(round1(draft.startSec + 1), Number(e.target.value) || draft.endSec) })}
-                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[10.5px] text-[var(--text-primary)]"
-                          />
-                        </label>
-                      </div>
-
-                      {/* Dramatic Freeze-Frame */}
-                      <div className="space-y-1">
-                        <span className="flex items-center gap-1 text-[10px] font-medium text-[var(--text-secondary)]">
-                          <Snowflake className="h-3 w-3 text-[var(--accent)]" />
-                          {isTr ? "Zirve Anında Dramatik Dondurma" : "Peak Dramatic Freeze-Frame"}
-                        </span>
-                        <div className="flex gap-1">
-                          {FREEZE_MODES.map((fm) => (
-                            <button
-                              key={fm.id}
-                              type="button"
-                              onClick={() => patchDraft({ freezeEffect: fm.id })}
-                              className={`flex-1 rounded-md border px-1.5 py-0.5 text-[9.5px] font-semibold ${
-                                (draft.freezeEffect ?? "off") === fm.id
-                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                              }`}
-                            >
-                              {isTr ? fm.labelTr : fm.labelEn}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Zoom & Focus Grid */}
-                      <div className="space-y-1.5">
-                        <div className="flex flex-wrap gap-1">
-                          {ZOOM_STYLES.map((style) => (
-                            <button
-                              key={style}
-                              type="button"
-                              onClick={() => patchDraft({ zoomStyle: style })}
-                              className={`rounded-md border px-2 py-0.5 text-[9.5px] font-semibold ${
-                                draft.zoomStyle === style
-                                  ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
-                                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
-                              }`}
-                            >
-                              {ss.zoomStyles[style]}
-                            </button>
-                          ))}
-                        </div>
-                        {draft.zoomStyle !== "off" && (
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex-1 space-y-1">
-                              <span className="text-[10px] text-[var(--text-secondary)]">
-                                {ss.zoomStrengthLabel}: {draft.zoomStrength.toFixed(2)}x
-                              </span>
-                              <input
-                                type="range"
-                                min={MIN_ZOOM_STRENGTH}
-                                max={MAX_ZOOM_STRENGTH}
-                                step={0.05}
-                                value={draft.zoomStrength}
-                                onChange={(e) => patchDraft({ zoomStrength: clampZoomStrength(Number(e.target.value)) })}
-                                className="w-full accent-[var(--accent)]"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => patchDraft({ zoomAtSec: round1(clampVal(currentTimeSec, draft.startSec, draft.endSec)) })}
-                                className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--accent)]"
-                              >
-                                {isTr ? "Zoom Anı: Şu Anki Sn" : "Zoom At Playhead"} ({formatDuration(draft.zoomAtSec ?? draft.startSec)})
-                              </button>
-                            </div>
-                            <div className="grid grid-cols-3 gap-0.5">
-                              {FOCUS_GRID.map((fy) =>
-                                FOCUS_GRID.map((fx) => {
-                                  const selected = Math.abs(draft.zoomFocusX - fx) < 0.16 && Math.abs(draft.zoomFocusY - fy) < 0.16;
-                                  return (
-                                    <button
-                                      key={`${fx}-${fy}`}
-                                      type="button"
-                                      onClick={() => patchDraft({ zoomFocusX: fx, zoomFocusY: fy })}
-                                      className={`h-4 w-4 rounded border ${
-                                        selected ? "border-[var(--accent)] bg-[var(--accent)]" : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-                                      }`}
-                                    />
-                                  );
-                                })
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      {/* SFX, Captions, Custom SFX & Overlay */}
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
-                          <span>{ss.sfxLabel}</span>
+                        {/* Freeze + Zoom + SFX */}
+                        <div className="grid grid-cols-3 gap-1.5">
+                          <select
+                            value={draft.freezeEffect ?? "off"}
+                            onChange={(e) => patchDraft({ freezeEffect: e.target.value as FreezeEffectMode })}
+                            aria-label="Freeze"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--text-primary)]"
+                          >
+                            {FREEZE_MODES.map((fm) => <option key={fm.id} value={fm.id}>{isTr ? fm.labelTr : fm.labelEn}</option>)}
+                          </select>
+                          <select
+                            value={draft.zoomStyle}
+                            onChange={(e) => patchDraft({ zoomStyle: e.target.value as ZoomStyle })}
+                            aria-label="Zoom"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--text-primary)]"
+                          >
+                            {ZOOM_STYLES.map((z) => <option key={z} value={z}>{ss.zoomStyles[z]}</option>)}
+                          </select>
                           <select
                             value={draft.sfx}
                             onChange={(e) => patchDraft({ sfx: e.target.value as SfxLevel })}
-                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                            aria-label="SFX"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--text-primary)]"
                           >
                             {SFX_LEVELS.map((lv) => <option key={lv} value={lv}>{ss.sfxLevels[lv]}</option>)}
                           </select>
-                        </label>
-                        <label className="space-y-0.5 text-[10px] text-[var(--text-secondary)]">
-                          <span>{ss.captionsLabel}</span>
+                        </div>
+
+                        {draft.zoomStyle !== "off" && (
+                          <div className="flex items-center gap-2 text-[10px] text-[var(--text-secondary)]">
+                            <span className="shrink-0">Zoom: {draft.zoomStrength.toFixed(2)}x</span>
+                            <input
+                              type="range" min={MIN_ZOOM_STRENGTH} max={MAX_ZOOM_STRENGTH} step={0.05} value={draft.zoomStrength}
+                              onChange={(e) => patchDraft({ zoomStrength: clampZoomStrength(Number(e.target.value)) })}
+                              className="flex-1 accent-[var(--accent)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => patchDraft({ zoomAtSec: round1(clampVal(currentTimeSec, draft.startSec, draft.endSec)) })}
+                              className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            >
+                              {formatDuration(draft.zoomAtSec ?? draft.startSec)}
+                            </button>
+                          </div>
+                        )}
+
+                        {/* HUD PiP & Story Arc */}
+                        <div className="flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)] pt-2">
+                          <Snowflake className="h-3 w-3 text-[var(--accent)]" />
+                          <span className="text-[10px] font-semibold text-[var(--text-secondary)]">HUD PiP:</span>
+                          {HUD_PIP_PRESETS.map((p) => {
+                            const active = !p.config
+                              ? !draft.hudPip?.enabled
+                              : Boolean(draft.hudPip?.enabled && Math.abs((draft.hudPip.srcX ?? 0) - p.config.srcX) < 0.05 && Math.abs((draft.hudPip.srcY ?? 0) - p.config.srcY) < 0.05);
+                            return (
+                              <button
+                                key={p.id}
+                                type="button"
+                                onClick={() => patchDraft({ hudPip: p.config ? { ...p.config } : null })}
+                                className={`rounded border px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                  active ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]" : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]"
+                                }`}
+                              >
+                                {isTr ? p.labelTr : p.labelEn}
+                              </button>
+                            );
+                          })}
+                          {draft.hudPip?.enabled && (
+                            <select
+                              value={draft.hudPip.corner}
+                              onChange={(e) => patchDraft({ hudPip: { ...draft.hudPip!, corner: e.target.value as HudPipCorner } })}
+                              className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 text-[9.5px]"
+                            >
+                              <option value="top_left">↖</option>
+                              <option value="top_right">↗</option>
+                              <option value="bottom_left">↙</option>
+                              <option value="bottom_right">↘</option>
+                            </select>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[10px]">
+                          <span className="text-[var(--text-secondary)]">
+                            {isTr ? `Mini Hikâye Klipleri (${draft.storyClips?.length ?? 0})` : `Story Clips (${draft.storyClips?.length ?? 0})`}
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button type="button" onClick={buildAutoStoryArc} className="rounded border border-[var(--accent)]/45 bg-[var(--accent-soft)] px-2 py-0.5 font-semibold text-[var(--accent)]">
+                              {isTr ? "Olay Arkı Kur" : "Build Arc"}
+                            </button>
+                            {(draft.storyClips?.length ?? 0) > 0 && (
+                              <button type="button" onClick={() => patchDraft({ storyClips: [] })} className="rounded border border-[var(--border-subtle)] px-1.5 py-0.5 text-[var(--text-muted)]">
+                                {isTr ? "Sıfırla" : "Clear"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Captions Mode / Custom SFX / Overlay */}
+                        <div className="grid grid-cols-3 gap-1.5 border-t border-[var(--border-subtle)] pt-2">
                           <select
                             value={draft.captions}
                             onChange={(e) => patchDraft({ captions: e.target.value as CaptionsMode })}
-                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] text-[var(--text-primary)]"
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[9.5px]"
                           >
                             {CAPTIONS_MODES.map((m) => (
-                              <option key={m} value={m}>
-                                {m === "off" ? (isTr ? "Kapalı" : "Off") : m === "important" ? (isTr ? "Önemli" : "Key") : (isTr ? "Tümü" : "All")}
-                              </option>
+                              <option key={m} value={m}>{m === "off" ? (isTr ? "Altyazı: Yok" : "Cap: Off") : m === "important" ? (isTr ? "Altyazı: Önemli" : "Cap: Key") : (isTr ? "Altyazı: Tümü" : "Cap: All")}</option>
                             ))}
                           </select>
-                        </label>
+                          <select
+                            value={draft.customSoundId ?? ""}
+                            onChange={(e) => patchDraft({ customSoundId: e.target.value || null })}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[9.5px]"
+                          >
+                            <option value="">{isTr ? "SFX: Sentez" : "SFX: Synth"}</option>
+                            {sounds.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                          </select>
+                          <select
+                            value={draft.overlayId ?? ""}
+                            onChange={(e) => patchDraft({ overlayId: e.target.value || null })}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-1 text-[9.5px]"
+                          >
+                            <option value="">{isTr ? "Overlay: Yok" : "Overlay: None"}</option>
+                            <option value="wow">WOW!</option>
+                            <option value="oops">OOPS!</option>
+                            {overlays.map((ov) => <option key={ov.id} value={ov.id}>{ov.name}</option>)}
+                          </select>
+                        </div>
                       </div>
-
-                      <div className="grid grid-cols-2 gap-2">
-                        <select
-                          value={draft.customSoundId ?? ""}
-                          onChange={(e) => patchDraft({ customSoundId: e.target.value || null })}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] text-[var(--text-primary)]"
-                        >
-                          <option value="">{isTr ? "SFX: Sentez" : "SFX: Synth"}</option>
-                          {sounds.map((snd) => <option key={snd.id} value={snd.id}>{snd.name}</option>)}
-                        </select>
-                        <select
-                          value={draft.overlayId ?? ""}
-                          onChange={(e) => patchDraft({ overlayId: e.target.value || null })}
-                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] text-[var(--text-primary)]"
-                        >
-                          <option value="">{isTr ? "Overlay: Yok" : "Overlay: None"}</option>
-                          <option value="wow">WOW!</option>
-                          <option value="oops">OOPS!</option>
-                          {overlays.map((ov) => <option key={ov.id} value={ov.id}>{ov.name}</option>)}
-                        </select>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3 text-[10px] text-[var(--text-secondary)]">
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={draft.animatedCaptions}
-                            onChange={(e) => patchDraft({ animatedCaptions: e.target.checked })}
-                            className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                          />
-                          <span>{ss.animatedCaptions}</span>
-                        </label>
-                        <label className="flex cursor-pointer items-center gap-1.5">
-                          <input
-                            type="checkbox"
-                            checked={draft.autoReplay}
-                            onChange={(e) => patchDraft({ autoReplay: e.target.checked })}
-                            className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
-                          />
-                          <span>{ss.autoReplay}</span>
-                        </label>
-                      </div>
-                    </div>
-                  </details>
-                </div>
-              )}
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

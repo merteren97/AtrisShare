@@ -2,7 +2,14 @@ import {transitionFilters} from "./cut-transitions.js";
 import {overlayPath} from "./overlay-library.js";
 import { resolveSound } from "./sound-library.js";
 import { inspectScenes, applyVisualEffects, buildFramingGraph, focusFilter, trackFocus, trackFocusTimeline, type FocusKeyframe, type VerticalFramingMode, type ZoomEffectConfig, type ZoomStyle } from "./visual-edit.js";
-import { finishEdit, parseFinishing, parseWhisperJsonCues, type FinishingOptions, type SpeakerColorSpan } from "./edit-finishing.js";
+import { finishEdit, parseFinishing, type FinishingOptions, type SpeakerColorSpan } from "./edit-finishing.js";
+import {
+  extractIsolatedShortWords,
+  pickDynamicFramingForShort,
+  proofreadShortWordsWithAi,
+  renderShortSinglePass,
+  trimStaticTailFromShort
+} from "./shorts-director.js";
 import { resolveWhisperModelPath } from "./media-analyzer.js";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -4797,7 +4804,6 @@ export class AiEngine {
           const candidates = fullPool.slice(0, Math.min(fullPool.length, targetCount));
 
           const explicitFraming = input.framingMode ?? bpFinishing.framingMode;
-          const framingMode: VerticalFramingMode = explicitFraming ?? "roomy_crop";
           const explicitZoomStyle = input.zoomStyle ?? bpFinishing.zoomStyle;
           const zoomStyle: ZoomStyle = explicitZoomStyle ?? "punch";
 
@@ -4880,22 +4886,45 @@ export class AiEngine {
           const createdIds: string[] = [];
           for (const item of chosen) {
             const safeStart = Math.max(0, Math.min(mediaDur - 0.5, round2(item.startSec)));
-            const safeEnd = Math.max(safeStart + 0.5, Math.min(mediaDur, round2(item.endSec)));
-            const resolvedFraming: VerticalFramingMode = explicitFraming ?? item.framingMode ?? framingMode;
+            let safeEnd = Math.max(safeStart + 0.5, Math.min(mediaDur, round2(item.endSec)));
+
+            // Automatically trim static end-menus / frozen screens (e.g. game-over overlays)
+            if (!this.closed && !ctx.isCancelled()) {
+              const trimmed = await trimStaticTailFromShort({
+                ffmpegBin: this.workspace.getFfmpegBin(),
+                filePath: sourceMedia.filePath,
+                startSec: safeStart,
+                endSec: safeEnd,
+                signal: ctx.signal
+              }).catch(() => ({ endSec: safeEnd, trimmedSec: 0 }));
+              safeEnd = trimmed.endSec;
+            }
+
+            // Content-aware dynamic framing unless user/Blueprint locked a mode (A3)
+            const dynamicFraming = pickDynamicFramingForShort({
+              kind: item.kind,
+              ...(input.goalNote ? { goalNote: input.goalNote } : {}),
+              title: item.title,
+              ...(item.transcriptSnippet ? { transcript: item.transcriptSnippet } : {})
+            });
+            const resolvedFraming: VerticalFramingMode = explicitFraming ?? item.framingMode ?? dynamicFraming;
             const resolvedZoomStyle: ZoomStyle = explicitZoomStyle ?? item.zoomStyle ?? zoomStyle;
+            const safeSpan = Math.max(0.5, safeEnd - safeStart);
+            const zoomMax = safeStart + Math.max(0.2, safeSpan - Math.min(2.2, safeSpan * 0.2));
             const itemZoomAt = resolvedZoomStyle === "off"
               ? null
-              : (item.zoomAtSec != null && item.zoomAtSec >= safeStart + 0.1 && item.zoomAtSec <= safeEnd - 0.1
+              : (item.zoomAtSec != null && item.zoomAtSec >= safeStart + 0.2 && item.zoomAtSec <= zoomMax
                   ? round2(item.zoomAtSec)
-                  : round2(safeStart + (safeEnd - safeStart) * 0.4));
+                  : round2(safeStart + safeSpan * 0.38));
             const storyClips: ShortStoryClip[] = shortsPreset === "olay_arki"
-              ? buildStoryArcClips(safeStart, safeEnd, itemZoomAt ?? (safeStart + (safeEnd - safeStart) * 0.65), mediaDur)
+              ? buildStoryArcClips(safeStart, safeEnd, itemZoomAt ?? (safeStart + safeSpan * 0.65), mediaDur)
               : [];
 
+            // Auto-populate smooth character/subject tracking on EVERY generated Short
             let initialWaypoints: TrackWaypoint[] = [];
             let initialFocusX = 0.5;
             let initialFocusY = 0.5;
-            if (trackingTargetClean && !this.closed && !ctx.isCancelled()) {
+            if (!this.closed && !ctx.isCancelled()) {
               const kfs = await trackFocusTimeline({
                 ffmpegBin: this.workspace.getFfmpegBin(),
                 filePath: sourceMedia.filePath,
@@ -4968,376 +4997,75 @@ export class AiEngine {
     );
   }
 
-  startBatchRenderShorts(projectId: string, shortIds: string[]): V2Job[] {
-    const project = this.store.getProject(projectId);
-    if (!project) throw new WorkspaceError(404, "project_not_found");
+  private nvencProbeCache: boolean | null = null;
 
-    const uniqueIds = [...new Set(shortIds)];
-    const drafts = uniqueIds
-      .map(id => this.store.getShortDraft(projectId, id))
-      .filter((s): s is V2ShortDraft => Boolean(s));
-    if (drafts.length === 0) throw new WorkspaceError(404, "short_not_found");
-
-    const language = this.store.getSettings().language;
-    const jobs: V2Job[] = [];
-
-    for (const short of drafts) {
-      this.store.updateShortDraft(projectId, short.id, { status: "rendering", error: null });
-      const label = `${short.title} (9:16 Short)`.slice(0, 120);
-      const baseSeg: V2Segment = {
-        id: `short-seg-${short.id}`,
-        projectId,
-        mediaId: short.sourceMediaId,
-        label: short.title,
-        startSec: short.startSec,
-        endSec: short.endSec,
-        orderIndex: 0,
-        hookScore: short.score,
-        included: true,
-        aspectRatio: "9:16",
-        zoomAtSec: short.zoomStyle === "off" ? null : short.zoomAtSec,
-        assetPath: null,
-        transition: null,
-        parentMediaId: short.sourceMediaId
-      };
-      const segmentsOverride: V2Segment[] = [];
-      const segmentSpeeds: Record<string, number> = {};
-      if (short.storyClips && short.storyClips.length > 0) {
-        short.storyClips.forEach((clip, idx) => {
-          const segId = `short-story-${short.id}-${idx}`;
-          const clipStart = Math.max(0, round2(clip.startSec));
-          const clipEnd = Math.max(clipStart + 0.3, round2(clip.endSec));
-          const isPayoff = clip.role === "payoff" || clip.role === "hook_preview";
-          segmentsOverride.push({
-            ...baseSeg,
-            id: segId,
-            label: `${short.title} · ${clip.role}`.slice(0, 100),
-            startSec: clipStart,
-            endSec: clipEnd,
-            orderIndex: idx,
-            zoomAtSec: isPayoff && short.zoomStyle !== "off" && short.zoomAtSec != null && short.zoomAtSec >= clipStart && short.zoomAtSec <= clipEnd
-              ? short.zoomAtSec
-              : null
-          });
-          if (clip.speed && Math.abs(clip.speed - 1) > 0.05) {
-            segmentSpeeds[segId] = clampNum(clip.speed, 0.5, 4, 1);
-          }
-        });
-      } else {
-        segmentsOverride.push(baseSeg);
-        if (short.autoReplay && short.endSec - short.startSec >= 8) {
-          const peak = short.zoomAtSec ?? (short.startSec + (short.endSec - short.startSec) * 0.45);
-          const rStart = Math.max(short.startSec, peak - 1.2);
-          const rEnd = Math.min(short.endSec, rStart + 2.1);
-          if (rEnd - rStart >= 0.8) {
-            segmentsOverride.push({
-              ...baseSeg,
-              id: `short-replay-${short.id}`,
-              label: `${language === "tr" ? "↻ Tekrar · " : "↻ Replay · "}${short.title}`.slice(0, 100),
-              startSec: round2(rStart),
-              endSec: round2(rEnd),
-              orderIndex: 1,
-              zoomAtSec: null
-            });
-          }
-        }
-      }
-
-      const finishing: FinishingOptions = {
-        captions: mapCaptionsToFinishing(short.captions),
-        animatedCaptions: short.animatedCaptions,
-        sfx: short.sfx,
-        showHookBanner: short.showHookBanner !== false,
-        captionY: short.captionY ?? 0.76,
-        hookY: short.hookY ?? 0.20,
-        captionTheme: short.captionTheme ?? "viral_yellow",
-        freezeEffect: short.freezeEffect ?? "off",
-        ...(short.customSoundId ? { customSoundId: short.customSoundId } : {}),
-        ...(short.overlayId ? { overlayId: short.overlayId } : {}),
-        framingMode: short.framingMode,
-        zoomStyle: short.zoomStyle,
-        zoomStrength: short.zoomStrength
-      };
-      const renderOptions: RenderJobOptions = {
-        framingMode: short.framingMode,
-        zoomConfig: {
-          style: short.zoomStyle,
-          strength: short.zoomStrength,
-          holdSec: short.zoomHoldSec,
-          focusX: short.zoomFocusX,
-          focusY: short.zoomFocusY
-        },
-        ...(short.trackWaypoints && short.trackWaypoints.length > 0 ? { trackWaypoints: short.trackWaypoints } : {}),
-        ...(short.hudPip?.enabled ? { hudPip: short.hudPip } : {}),
-        ...(short.captionWords && short.captionWords.length > 0 ? { captionWords: short.captionWords } : {}),
-        ...(Object.keys(segmentSpeeds).length > 0 ? { segmentSpeeds } : {}),
-        captionY: short.captionY ?? 0.76,
-        hookY: short.hookY ?? 0.20,
-        captionTheme: short.captionTheme ?? "viral_yellow",
-        freezeEffect: short.freezeEffect ?? "off",
-        hookText: short.hookText,
-        showHookBanner: short.showHookBanner !== false,
-        shortId: short.id,
-        sourceMediaId: short.sourceMediaId,
-        blueprintId: short.blueprintId,
-        segmentsOverride
-      };
-      const segmentIds = segmentsOverride.map(s => s.id);
-      const payload = { segmentIds, aspectRatio: "9:16" as AspectRatio, label, language, finishing, renderOptions };
-      const job = this.queue.enqueue(
-        {
-          projectId,
-          projectTitle: project.title,
-          channelId: project.channelId,
-          kind: "render",
-          resourceClass: "heavy",
-          conflictKey: `project:${projectId}:short:${short.id}`,
-          progress: 5,
-          stage: language === "tr" ? `"${short.title}" render ediliyor` : `Rendering "${short.title}"`,
-          payloadJson: JSON.stringify(payload)
-        },
-        (ctx) => this.runRenderJob(ctx, projectId, segmentIds, "9:16", label, language, finishing, renderOptions)
-      );
-      jobs.push(job);
-    }
-
-    return jobs;
+  private async hasHardwareNvenc(signal?: AbortSignal): Promise<boolean> {
+    if (process.env.ATRIS_SHARE_DISABLE_NVENC === "1") return false;
+    if (this.nvencProbeCache !== null) return this.nvencProbeCache;
+    const ok = await this.runCommandAsync(
+      this.workspace.getFfmpegBin(),
+      ["-v", "error", "-f", "lavfi", "-i", "color=s=640x360:d=0.1", "-c:v", "h264_nvenc", "-preset", "p4", "-f", "null", "-"],
+      8000,
+      signal
+    ).catch(() => -1) === 0;
+    this.nvencProbeCache = ok;
+    return ok;
   }
 
-  getShortPreviewFilePath(projectId: string, shortId: string): string {
-    const safeId = shortId.replace(/[^a-zA-Z0-9_-]/g, "_");
-    return join(this.workspace.getProjectDirs(projectId).exports, `preview-${safeId}.mp4`);
-  }
-
-  async previewShortDraft(projectId: string, shortId: string): Promise<{
-    previewUrl: string;
-    startSec: number;
-    endSec: number;
-    durationSec: number;
-  }> {
-    const project = this.store.getProject(projectId);
-    if (!project) throw new WorkspaceError(404, "project_not_found");
-    const short = this.store.getShortDraft(projectId, shortId);
-    if (!short) throw new WorkspaceError(404, "short_not_found");
-    const sourceMedia = project.media.find(m => m.id === short.sourceMediaId);
-    if (!sourceMedia || !existsSync(sourceMedia.filePath)) {
-      throw new WorkspaceError(404, "media_not_found");
+  private async prepareShortWordsIfNeeded(
+    projectId: string,
+    short: V2ShortDraft,
+    sourceFilePath: string,
+    signal?: AbortSignal
+  ): Promise<V2ShortDraft> {
+    if (short.captions === "off") return short;
+    if (Array.isArray(short.captionWords) && short.captionWords.some(w => !w.muted && w.text.trim().length > 0)) {
+      return short;
     }
-
-    await this.workspace.ensureProjectDirs(projectId);
-    const outPath = this.getShortPreviewFilePath(projectId, shortId);
-    const clipDur = Math.max(0.5, short.endSec - short.startSec);
-    const previewDur = Math.min(4.5, clipDur);
-    const center = short.zoomAtSec != null && short.zoomAtSec >= short.startSec && short.zoomAtSec <= short.endSec
-      ? short.zoomAtSec
-      : short.startSec + clipDur * 0.45;
-    let pStart = Math.max(short.startSec, center - previewDur * 0.45);
-    let pEnd = Math.min(short.endSec, pStart + previewDur);
-    if (pEnd - pStart < Math.min(1.0, clipDur)) {
-      pStart = short.startSec;
-      pEnd = Math.min(short.endSec, pStart + previewDur);
-    }
-    pStart = round2(pStart);
-    pEnd = round2(Math.max(pStart + 0.5, pEnd));
-    const actualDur = round2(pEnd - pStart);
-
-    const previewSeg: V2Segment = {
-      id: `preview-${short.id}`,
-      projectId,
-      mediaId: short.sourceMediaId,
-      label: short.title,
-      startSec: pStart,
-      endSec: pEnd,
-      orderIndex: 0,
-      hookScore: short.score,
-      included: true,
-      aspectRatio: "9:16",
-      zoomAtSec: short.zoomStyle === "off"
-        ? null
-        : round2(clampNum(short.zoomAtSec ?? (pStart + actualDur * 0.42), pStart + 0.15, pEnd - 0.15, pStart + actualDur * 0.42)),
-      assetPath: null,
-      transition: null,
-      parentMediaId: short.sourceMediaId
-    };
-
-    const relativeOffset = Math.max(0, pStart - short.startSec);
-    const shiftedWaypoints: FocusKeyframe[] | undefined = short.trackWaypoints && short.trackWaypoints.length > 0
-      ? short.trackWaypoints
-          .map(w => ({ timeSec: round2(Math.max(0, w.timeSec - relativeOffset)), x: w.x, y: w.y }))
-          .filter(w => w.timeSec <= actualDur + 0.5)
-      : undefined;
-
-    const vGraph = scopeFramingLabels(
-      buildFramingGraph("0:v:0", "vout", {
-        aspect: "9:16",
-        framingMode: short.framingMode,
-        ...(shiftedWaypoints && shiftedWaypoints.length > 0 ? { keyframes: shiftedWaypoints } : {}),
-        focus: { x: short.zoomFocusX, y: short.zoomFocusY },
-        ...(previewSeg.zoomAtSec != null
-          ? {
-              zoom: {
-                cut: previewSeg,
-                config: {
-                  style: short.zoomStyle,
-                  strength: short.zoomStrength,
-                  holdSec: short.zoomHoldSec,
-                  focusX: short.zoomFocusX,
-                  focusY: short.zoomFocusY
-                }
-              }
-            }
-          : {}),
-        ...(short.hudPip?.enabled ? { hudPip: short.hudPip } : {})
-      }),
-      "vout"
-    );
-
-    const audioCount = await this.probeAudioStreamCount(sourceMedia.filePath);
-    const ffArgs = [
-      "-y", "-hide_banner", "-v", "error",
-      "-ss", String(pStart),
-      "-to", String(pEnd),
-      "-i", sourceMedia.filePath,
-      "-filter_complex", vGraph,
-      "-map", "[vout]",
-      ...(audioCount > 0 ? ["-map", "0:a:0?"] : []),
-      "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p",
-      ...(audioCount > 0 ? ["-c:a", "aac", "-ar", "48000", "-ac", "2"] : []),
-      "-movflags", "+faststart",
-      outPath
-    ];
-    const code = await this.runCommandAsync(this.workspace.getFfmpegBin(), ffArgs, 45_000);
-    if (code !== 0 || !existsSync(outPath)) {
-      throw new WorkspaceError(500, "short_preview_render_failed");
-    }
-
-    const shiftedWords: ShortCaptionWord[] = (short.captionWords ?? [])
-      .filter(w => !w.muted && w.endSec > relativeOffset && w.startSec < relativeOffset + actualDur)
-      .map(w => ({
-        ...w,
-        startSec: round2(Math.max(0, w.startSec - relativeOffset)),
-        endSec: round2(Math.min(actualDur, Math.max(0.08, w.endSec - relativeOffset)))
-      }));
-    const demoWords: ShortCaptionWord[] = shiftedWords.length > 0
-      ? shiftedWords
-      : short.captions !== "off"
-        ? (short.hookText.trim() || short.title.trim())
-            .split(/\s+/)
-            .filter(Boolean)
-            .slice(0, 4)
-            .map((word, idx, arr) => ({
-              startSec: round2(0.35 + idx * ((actualDur - 0.7) / Math.max(1, arr.length))),
-              endSec: round2(0.35 + (idx + 1) * ((actualDur - 0.7) / Math.max(1, arr.length))),
-              text: word
-            }))
-        : [];
-
-    const language = this.store.getSettings().language;
-    const zoomOffset = previewSeg.zoomAtSec != null ? round2(previewSeg.zoomAtSec - pStart) : round2(actualDur * 0.42);
-    await finishEdit({
-      portrait: true,
-      outputPath: outPath,
-      ffmpeg: this.workspace.getFfmpegBin(),
-      whisper: null,
-      model: null,
-      language,
-      captions: demoWords.length > 0 ? "all" : "off",
-      animatedCaptions: short.animatedCaptions,
-      customWords: demoWords,
-      ...(short.showHookBanner !== false && short.hookText.trim()
-        ? { hookText: short.hookText.trim(), hookDurationSec: Math.min(3.5, actualDur) }
-        : {}),
-      captionY: short.captionY ?? 0.76,
-      hookY: short.hookY ?? 0.20,
-      captionTheme: short.captionTheme ?? "viral_yellow",
-      freezeEffect: short.freezeEffect ?? "off",
-      freezeAtSec: zoomOffset,
-      sfx: short.sfx,
-      ...(short.customSoundId ? { customSoundPath: resolveSound(this.store, short.customSoundId) } : {}),
-      ...(short.overlayId ? { overlayId: short.overlayId } : {}),
-      ...(short.overlayId && !["wow", "oops"].includes(short.overlayId) ? { overlayFile: await overlayPath(this.store, short.overlayId) } : {}),
-      zoomOffsetsSec: [zoomOffset],
-      segments: [previewSeg],
-      signal: new AbortController().signal
-    }).catch(() => undefined);
-
-    return {
-      previewUrl: `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/preview?t=${Date.now()}`,
-      startSec: pStart,
-      endSec: pEnd,
-      durationSec: actualDur
-    };
-  }
-
-  async transcribeShortDraft(projectId: string, shortId: string): Promise<V2ShortDraft> {
-    const project = this.store.getProject(projectId);
-    if (!project) throw new WorkspaceError(404, "project_not_found");
-    const short = this.store.getShortDraft(projectId, shortId);
-    if (!short) throw new WorkspaceError(404, "short_not_found");
-    const sourceMedia = project.media.find(m => m.id === short.sourceMediaId);
-    if (!sourceMedia || !existsSync(sourceMedia.filePath)) {
-      throw new WorkspaceError(404, "media_not_found");
-    }
-
     const settings = this.store.getSettings();
-    const language = settings.language;
-    const clipDur = Math.max(0.5, short.endSec - short.startSec);
-    let words: ShortCaptionWord[] = [];
-
+    const audioCount = await this.probeAudioStreamCount(sourceFilePath);
     const whisperBin = this.workspace.getWhisperBin();
     const modelPath = resolveWhisperModelPath(this.workspace.getDataDirectory(), settings.whisperModel);
-    if (whisperBin && modelPath && existsSync(modelPath)) {
-      const tempDir = await mkdtemp(join(tmpdir(), "atris-short-stt-"));
-      try {
-        const wavPath = join(tempDir, "slice.wav");
-        const outBase = join(tempDir, "out");
-        const extCode = await this.runCommandAsync(
-          this.workspace.getFfmpegBin(),
-          [
-            "-y", "-hide_banner", "-v", "error",
-            "-ss", String(short.startSec),
-            "-to", String(short.endSec),
-            "-i", sourceMedia.filePath,
-            "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
-            wavPath
-          ],
-          30_000
-        ).catch(() => -1);
-        if (extCode === 0 && existsSync(wavPath)) {
-          const wCode = await this.runCommandAsync(
-            whisperBin,
-            ["-m", modelPath, "-f", wavPath, "-l", language, "-ojf", "-of", outBase, "-np"],
-            90_000
-          ).catch(() => -1);
-          const jsonPath = `${outBase}.json`;
-          if (wCode === 0 && existsSync(jsonPath)) {
-            const rawJson = await readFile(jsonPath, "utf8");
-            const cues = parseWhisperJsonCues(rawJson);
-            for (const cue of cues) {
-              for (const w of cue.words) {
-                words.push({
-                  startSec: round2(w.startSec),
-                  endSec: round2(Math.max(w.startSec + 0.08, w.endSec)),
-                  text: w.text,
-                  speaker: "mic"
-                });
-              }
-            }
-          }
-        }
-      } finally {
-        await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-      }
+
+    let words = await extractIsolatedShortWords({
+      ffmpegBin: this.workspace.getFfmpegBin(),
+      whisperBin,
+      whisperModelPath: modelPath,
+      filePath: sourceFilePath,
+      startSec: short.startSec,
+      endSec: short.endSec,
+      audioProfile: settings.audioProfile,
+      audioStreamCount: audioCount,
+      language: settings.language,
+      ...(signal ? { signal } : {})
+    });
+
+    if (words.length > 0) {
+      const cliDisabled = process.env.ATRIS_V2_DISABLE_CLI === "1";
+      const effectiveCli = !cliDisabled && settings.aiProvider !== "local"
+        ? resolveEffectiveCliProvider(settings.aiProvider, await detectLocalAiClis())
+        : null;
+      words = await proofreadShortWordsWithAi({
+        words,
+        provider: effectiveCli,
+        model: settings.aiModel,
+        cwd: settings.workspaceRoot,
+        language: settings.language,
+        contextTitle: short.title,
+        hookText: short.hookText,
+        ...(signal ? { signal } : {})
+      });
     }
 
     if (words.length === 0) {
       const cached = await loadCachedAnalysis(
         this.workspace.getProjectDirs(projectId).root,
-        { id: sourceMedia.id, filePath: sourceMedia.filePath },
+        { id: short.sourceMediaId, filePath: sourceFilePath },
         settings.audioProfile,
-        language,
+        settings.language,
         settings.whisperModel
       ).catch(() => null);
+      const clipDur = Math.max(0.5, short.endSec - short.startSec);
       if (cached?.moments?.length) {
         const turns = cached.moments
           .flatMap(m => m.turns ?? [])
@@ -5361,22 +5089,308 @@ export class AiEngine {
       }
     }
 
-    if (words.length === 0) {
+    if (words.length === 0) return short;
+    const saved = this.store.updateShortDraft(projectId, short.id, { captionWords: words.slice(0, 400) });
+    return saved ?? { ...short, captionWords: words.slice(0, 400) };
+  }
+
+  private async runSinglePassShortRenderJob(
+    ctx: JobExecutionContext,
+    projectId: string,
+    shortId: string,
+    language: Language
+  ): Promise<void> {
+    try {
+      const dirs = await this.workspace.ensureProjectDirs(projectId);
+      const project = this.store.getProject(projectId);
+      if (!project) {
+        this.store.updateShortDraft(projectId, shortId, { status: "failed", error: "project_not_found" });
+        ctx.fail({ error: "project_not_found" });
+        return;
+      }
+      let short = this.store.getShortDraft(projectId, shortId);
+      if (!short) {
+        ctx.fail({ error: "short_not_found" });
+        return;
+      }
+      const sourceMedia = project.media.find(m => m.id === short!.sourceMediaId);
+      if (!sourceMedia || !existsSync(sourceMedia.filePath)) {
+        this.store.updateShortDraft(projectId, shortId, { status: "failed", error: "segment_media_missing" });
+        ctx.fail({ error: "segment_media_missing" });
+        return;
+      }
+
+      if (short.captions !== "off" && (!short.captionWords || short.captionWords.length === 0)) {
+        ctx.update({
+          progress: 20,
+          stage: language === "tr" ? "İzole ses & AI Türkçe altyazı hazırlanıyor" : "Extracting isolated voice & AI subtitles"
+        });
+        short = await this.prepareShortWordsIfNeeded(projectId, short, sourceMedia.filePath, ctx.signal);
+        if (this.closed || ctx.isCancelled()) return;
+      }
+
+      const exportId = randomUUID();
+      const outputPath = join(dirs.exports, `export-${exportId.slice(0, 8)}.mp4`);
+      const label = `${short.title} (9:16 Short)`.slice(0, 120);
+      const settings = this.store.getSettings();
+      const audioCount = await this.probeAudioStreamCount(sourceMedia.filePath);
+      const hardwareNvenc = await this.hasHardwareNvenc(ctx.signal);
+
+      ctx.update({
+        progress: 55,
+        stage: language === "tr"
+          ? `Tek geçişli ${hardwareNvenc ? "GPU NVENC" : "CPU"} 60fps render`
+          : `Single-pass ${hardwareNvenc ? "GPU NVENC" : "CPU"} 60fps render`
+      });
+
+      const customSoundPath = short.customSoundId ? resolveSound(this.store, short.customSoundId) : null;
+      const overlayFilePath = short.overlayId && !["wow", "oops"].includes(short.overlayId)
+        ? await overlayPath(this.store, short.overlayId)
+        : null;
+
+      const { durationSec } = await renderShortSinglePass({
+        short,
+        sourceFilePath: sourceMedia.filePath,
+        outputPath,
+        ffmpegBin: this.workspace.getFfmpegBin(),
+        audioProfile: settings.audioProfile,
+        audioStreamCount: audioCount,
+        hardwareNvenc,
+        language,
+        customSoundPath,
+        overlayFilePath,
+        fps: 60,
+        signal: ctx.signal
+      });
+
+      if (this.closed || ctx.isCancelled()) {
+        await unlink(outputPath).catch(() => undefined);
+        return;
+      }
+
+      const fileInfo = await stat(outputPath);
+      const baseSeg: V2Segment = {
+        id: `short-seg-${short.id}`,
+        projectId,
+        mediaId: short.sourceMediaId,
+        label: short.title,
+        startSec: short.startSec,
+        endSec: short.endSec,
+        orderIndex: 0,
+        hookScore: short.score,
+        included: true,
+        aspectRatio: "9:16",
+        zoomAtSec: short.zoomStyle === "off" ? null : short.zoomAtSec,
+        assetPath: null,
+        transition: null,
+        parentMediaId: short.sourceMediaId
+      };
+      const savedExport = this.store.addExport({
+        id: exportId,
+        projectId,
+        label,
+        filePath: outputPath,
+        aspectRatio: "9:16",
+        bytes: fileInfo.size,
+        durationSec,
+        segmentIds: [baseSeg.id],
+        status: "ready",
+        error: null
+      }, [baseSeg]);
+
+      const renderedMediaId = randomUUID();
+      const probe = await this.workspace.probeMedia(outputPath);
+      const thumbPath = await this.workspace.extractThumbnail(projectId, outputPath, renderedMediaId);
+      const safeOriginalName = label.toLowerCase().endsWith(".mp4") ? label : `${label}.mp4`;
+      const renderedMedia = this.store.addMedia({
+        id: renderedMediaId,
+        projectId,
+        filename: basename(outputPath),
+        originalName: safeOriginalName,
+        filePath: outputPath,
+        mimeType: "video/mp4",
+        bytes: fileInfo.size,
+        durationSec: probe.durationSec || durationSec,
+        width: probe.width || 1080,
+        height: probe.height || 1920,
+        fps: probe.fps || 60,
+        hasAudio: probe.hasAudio,
+        thumbPath,
+        role: "short",
+        parentMediaId: short.sourceMediaId,
+        blueprintId: short.blueprintId ?? null
+      });
+
+      this.store.updateShortDraft(projectId, short.id, {
+        status: "ready",
+        exportId: savedExport.id,
+        mediaId: renderedMedia.id,
+        error: null
+      });
+
+      ctx.complete({
+        stage: language === "tr" ? "Short render tamamlandı" : "Short render completed",
+        message: label,
+        resultJson: JSON.stringify({ exportId: savedExport.id, mediaId: renderedMedia.id, durationSec })
+      });
+    } catch (err) {
+      if (this.closed || ctx.isCancelled()) return;
+      const msg = err instanceof Error ? err.message : "short_render_failed";
+      this.store.updateShortDraft(projectId, shortId, { status: "failed", error: msg });
+      ctx.fail({
+        stage: language === "tr" ? "Short render başarısız" : "Short render failed",
+        error: msg
+      });
+    }
+  }
+
+  startBatchRenderShorts(projectId: string, shortIds: string[]): V2Job[] {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+
+    const uniqueIds = [...new Set(shortIds)];
+    const drafts = uniqueIds
+      .map(id => this.store.getShortDraft(projectId, id))
+      .filter((s): s is V2ShortDraft => Boolean(s));
+    if (drafts.length === 0) throw new WorkspaceError(404, "short_not_found");
+
+    const language = this.store.getSettings().language;
+    const jobs: V2Job[] = [];
+
+    for (const short of drafts) {
+      this.store.updateShortDraft(projectId, short.id, { status: "rendering", error: null });
+      const payload = { shortId: short.id, aspectRatio: "9:16" as AspectRatio, language };
+      const job = this.queue.enqueue(
+        {
+          projectId,
+          projectTitle: project.title,
+          channelId: project.channelId,
+          kind: "render",
+          resourceClass: "heavy",
+          conflictKey: `project:${projectId}:short:${short.id}`,
+          progress: 5,
+          stage: language === "tr" ? `"${short.title}" render ediliyor` : `Rendering "${short.title}"`,
+          payloadJson: JSON.stringify(payload)
+        },
+        (ctx) => this.runSinglePassShortRenderJob(ctx, projectId, short.id, language)
+      );
+      jobs.push(job);
+    }
+
+    return jobs;
+  }
+
+  getShortPreviewFilePath(projectId: string, shortId: string): string {
+    const safeId = shortId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    return join(this.workspace.getProjectDirs(projectId).exports, `preview-${safeId}.mp4`);
+  }
+
+  async previewShortDraft(projectId: string, shortId: string): Promise<{
+    previewUrl: string;
+    startSec: number;
+    endSec: number;
+    durationSec: number;
+  }> {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    let short = this.store.getShortDraft(projectId, shortId);
+    if (!short) throw new WorkspaceError(404, "short_not_found");
+    const sourceMedia = project.media.find(m => m.id === short!.sourceMediaId);
+    if (!sourceMedia || !existsSync(sourceMedia.filePath)) {
+      throw new WorkspaceError(404, "media_not_found");
+    }
+
+    await this.workspace.ensureProjectDirs(projectId);
+    const outPath = this.getShortPreviewFilePath(projectId, shortId);
+    const clipDur = Math.max(0.5, short.endSec - short.startSec);
+    const previewDur = Math.min(4.5, clipDur);
+    const center = short.zoomAtSec != null && short.zoomAtSec >= short.startSec && short.zoomAtSec <= short.endSec
+      ? short.zoomAtSec
+      : short.startSec + clipDur * 0.45;
+    let pStart = Math.max(short.startSec, center - previewDur * 0.45);
+    let pEnd = Math.min(short.endSec, pStart + previewDur);
+    if (pEnd - pStart < Math.min(1.0, clipDur)) {
+      pStart = short.startSec;
+      pEnd = Math.min(short.endSec, pStart + previewDur);
+    }
+    pStart = round2(pStart);
+    pEnd = round2(Math.max(pStart + 0.5, pEnd));
+    const actualDur = round2(pEnd - pStart);
+
+    // If captions are on and words haven't been extracted yet, provide quick words for preview
+    const previewShort: V2ShortDraft = short.captions !== "off" && (!short.captionWords || short.captionWords.length === 0)
+      ? {
+          ...short,
+          captionWords: (short.hookText.trim() || short.title.trim())
+            .split(/\s+/)
+            .filter(Boolean)
+            .slice(0, 4)
+            .map((word, idx, arr) => ({
+              startSec: round2((pStart - short!.startSec) + 0.35 + idx * ((actualDur - 0.7) / Math.max(1, arr.length))),
+              endSec: round2((pStart - short!.startSec) + 0.35 + (idx + 1) * ((actualDur - 0.7) / Math.max(1, arr.length))),
+              text: word
+            }))
+        }
+      : short;
+
+    const settings = this.store.getSettings();
+    const audioCount = await this.probeAudioStreamCount(sourceMedia.filePath);
+    const hardwareNvenc = await this.hasHardwareNvenc();
+    const customSoundPath = short.customSoundId ? resolveSound(this.store, short.customSoundId) : null;
+    const overlayFilePath = short.overlayId && !["wow", "oops"].includes(short.overlayId)
+      ? await overlayPath(this.store, short.overlayId)
+      : null;
+
+    await renderShortSinglePass({
+      short: previewShort,
+      sourceFilePath: sourceMedia.filePath,
+      outputPath: outPath,
+      ffmpegBin: this.workspace.getFfmpegBin(),
+      audioProfile: settings.audioProfile,
+      audioStreamCount: audioCount,
+      hardwareNvenc,
+      language: settings.language,
+      customSoundPath,
+      overlayFilePath,
+      fps: 60,
+      fastPreviewWindow: { startSec: pStart, endSec: pEnd },
+      signal: new AbortController().signal
+    });
+
+    return {
+      previewUrl: `/api/v2/projects/${encodeURIComponent(projectId)}/shorts/${encodeURIComponent(shortId)}/preview?t=${Date.now()}`,
+      startSec: pStart,
+      endSec: pEnd,
+      durationSec: actualDur
+    };
+  }
+
+  async transcribeShortDraft(projectId: string, shortId: string): Promise<V2ShortDraft> {
+    const project = this.store.getProject(projectId);
+    if (!project) throw new WorkspaceError(404, "project_not_found");
+    const short = this.store.getShortDraft(projectId, shortId);
+    if (!short) throw new WorkspaceError(404, "short_not_found");
+    const sourceMedia = project.media.find(m => m.id === short.sourceMediaId);
+    if (!sourceMedia || !existsSync(sourceMedia.filePath)) {
+      throw new WorkspaceError(404, "media_not_found");
+    }
+
+    const cleared: V2ShortDraft = { ...short, captionWords: [] };
+    let updated = await this.prepareShortWordsIfNeeded(projectId, cleared, sourceMedia.filePath);
+    if (!updated.captionWords || updated.captionWords.length === 0) {
+      const language = this.store.getSettings().language;
+      const clipDur = Math.max(0.5, short.endSec - short.startSec);
       const fallbackText = (short.hookText.trim() || short.title.trim() || (language === "tr" ? "Bu ana dikkat!" : "Watch this!")).trim();
       const parts = fallbackText.split(/\s+/).filter(Boolean).slice(0, 12);
       const step = Math.max(0.25, Math.min(0.65, (clipDur * 0.7) / Math.max(1, parts.length)));
-      words = parts.map((word, idx) => ({
+      const words: ShortCaptionWord[] = parts.map((word, idx) => ({
         startSec: round2(0.3 + idx * step),
         endSec: round2(Math.min(clipDur, 0.3 + (idx + 1) * step)),
         text: word.slice(0, 80),
         speaker: "mic"
       }));
+      updated = this.store.updateShortDraft(projectId, shortId, { captionWords: words }) ?? updated;
     }
-
-    const updated = this.store.updateShortDraft(projectId, shortId, {
-      captionWords: words.slice(0, 400)
-    });
-    if (!updated) throw new WorkspaceError(404, "short_not_found");
     return updated;
   }
 
@@ -5690,6 +5704,11 @@ export class AiEngine {
       : requestedTrackingTarget;
     if (finalTrackingTarget && sourceMedia && existsSync(sourceMedia.filePath)) {
       updated = await this.trackShortCharacter(projectId, shortId, finalTrackingTarget);
+    }
+
+    const wantsRetranscribe = /altyazı(?:yı|ları)?\s*(?:düzelt|yeniden\s*çıkar|yenile|tara)|fix\s*subtitles|retranscribe/i.test(instruction);
+    if (wantsRetranscribe && sourceMedia && existsSync(sourceMedia.filePath)) {
+      updated = await this.transcribeShortDraft(projectId, shortId);
     }
     return updated;
   }
@@ -6237,10 +6256,34 @@ function parseShortRevisionInstruction(
   let nextEnd = short.endSec;
   const earlierMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:erken|önce)\s*başla/.exec(lower);
   if (earlierMatch) nextStart = Math.max(0, nextStart - Number(earlierMatch[1]));
+  const trimHeadMatch = /baştan\s*(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:kes|kırp|at|kısalt)/.exec(lower);
+  if (trimHeadMatch) nextStart = Math.min(nextEnd - 1, nextStart + Number(trimHeadMatch[1]));
   const extendMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:uzat|sonra\s*bitir)/.exec(lower);
   if (extendMatch) nextEnd = Math.min(maxDur, nextEnd + Number(extendMatch[1]));
-  const shortenMatch = /(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)\s*(?:kısalt|kisalt)/.exec(lower);
-  if (shortenMatch) nextEnd = Math.max(nextStart + 0.5, nextEnd - Number(shortenMatch[1]));
+  const shortenMatch = /(?:son\s*)?(\d+(?:\.\d+)?)\s*(?:sn|saniye|s)(?:yi|yı|ni|nı)?\s*(?:kısalt|kisalt|kes|kırp|at)/.exec(lower);
+  if (shortenMatch && !trimHeadMatch) nextEnd = Math.max(nextStart + 0.5, nextEnd - Number(shortenMatch[1]));
+
+  const hookSetMatch = /(?:kanca|hook)(?:\s*başlığını|\s*yazısını)?\s*["'«]([^"'»]{2,60})["'»]\s*(?:yap|olsun|yaz)/i.exec(instruction);
+  if (hookSetMatch?.[1]) {
+    patch.hookText = hookSetMatch[1].trim();
+    patch.showHookBanner = true;
+  }
+
+  // Direct subtitle word replacement in chat: "'yemin' yerine 'yemeği' yaz"
+  const wordReplaceMatch = /["']([^"']{1,40})["']\s*(?:yerine|kelimesini)\s*["']([^"']{1,40})["']\s*(?:yaz|yap)/i.exec(instruction);
+  if (wordReplaceMatch?.[1] && wordReplaceMatch?.[2] && Array.isArray(short.captionWords) && short.captionWords.length > 0) {
+    const fromLow = wordReplaceMatch[1].trim().toLocaleLowerCase("tr-TR");
+    const toWord = wordReplaceMatch[2].trim();
+    let changed = false;
+    const nextWords = short.captionWords.map((w) => {
+      if (w.text.toLocaleLowerCase("tr-TR").includes(fromLow)) {
+        changed = true;
+        return { ...w, text: w.text.replace(new RegExp(wordReplaceMatch[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), toWord) };
+      }
+      return w;
+    });
+    if (changed) patch.captionWords = nextWords;
+  }
 
   if (nextStart !== short.startSec) patch.startSec = round2(nextStart);
   if (nextEnd !== short.endSec) patch.endSec = round2(nextEnd);

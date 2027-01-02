@@ -230,12 +230,18 @@ export function buildSmoothZoomCropFilter(options: {
   zoomExpr?: string | null;
 }): string {
   const { cropW, cropH, outW, outH, cxExpr, cyExpr, zoomExpr } = options;
-  const crop = `crop=w=${cropW}:h=${cropH}:x='clip((${cxExpr})*iw-ow/2,0,iw-ow)':y='clip((${cyExpr})*ih-oh/2,0,ih-oh)'`;
   const scaleOut = `scale=${outW}:${outH}:flags=lanczos,setsar=1`;
   if (!zoomExpr) {
+    const crop = `crop=w=${cropW}:h=${cropH}:x='clip((${cxExpr})*iw-ow/2,0,iw-ow)':y='clip((${cyExpr})*ih-oh/2,0,ih-oh)'`;
     return `${crop},${scaleOut}`;
   }
-  const scaleZoom = `scale=w='trunc(1920*(1+(${zoomExpr}))/2)*2':h='trunc(1080*(1+(${zoomExpr}))/2)*2':eval=frame:flags=lanczos`;
+  // Use explicit scaled dimensions 1920*(1+z) and 1080*(1+z) inside crop x/y because
+  // FFmpeg's crop filter can cache static iw/ih across scale=eval=frame dimension changes,
+  // which previously shifted the frame right during zoom.
+  const scaledW = `(1920*(1+(${zoomExpr})))`;
+  const scaledH = `(1080*(1+(${zoomExpr})))`;
+  const scaleZoom = `scale=w='trunc(${scaledW}/2)*2':h='trunc(${scaledH}/2)*2':eval=frame:flags=lanczos`;
+  const crop = `crop=w=${cropW}:h=${cropH}:x='clip((${cxExpr})*${scaledW}-${cropW}/2,0,max(0,${scaledW}-${cropW}))':y='clip((${cyExpr})*${scaledH}-${cropH}/2,0,max(0,${scaledH}-${cropH}))'`;
   return `${scaleZoom},${crop},${scaleOut}`;
 }
 
@@ -409,10 +415,12 @@ export function buildFramingFilter(options: {
   keyframes?: FocusKeyframe[];
   focus?: FocusPoint | null;
   zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig };
+  fps?: number;
 }): { filter: string; isComplexGraph: boolean } {
+  const targetFps = options.fps === 60 ? 60 : 30;
   if (options.aspect === "16:9") {
     return {
-      filter: "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p",
+      filter: `scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${targetFps},format=yuv420p`,
       isComplexGraph: false
     };
   }
@@ -444,7 +452,7 @@ export function buildFramingFilter(options: {
     });
     const bgFilter = "[bg_src]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,eq=brightness=-0.12:saturation=1.15,scale=1080:1920:flags=lanczos,setsar=1[bg]";
     return {
-      filter: `scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=30,split=2[bg_src][fg_src];${bgFilter};[fg_src]${fgFilter}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,format=yuv420p`,
+      filter: `scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=${targetFps},split=2[bg_src][fg_src];${bgFilter};[fg_src]${fgFilter}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,setsar=1,format=yuv420p`,
       isComplexGraph: true
     };
   }
@@ -452,25 +460,42 @@ export function buildFramingFilter(options: {
   switch (mode) {
     case "center_crop":
       return {
-        filter: `${CENTER_CROP_9_16},scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p`,
+        filter: `${CENTER_CROP_9_16},scale=1080:1920:flags=lanczos,setsar=1,fps=${targetFps},format=yuv420p`,
         isComplexGraph: false
       };
     case "full_fit":
       return {
-        filter: "scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#09090b,setsar=1,fps=30,format=yuv420p",
+        filter: `scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#09090b,setsar=1,fps=${targetFps},format=yuv420p`,
         isComplexGraph: false
       };
     case "split_zoom":
       return {
-        filter: `split=2[top][bot];[top]crop='min(iw,ih*1080/1056)':'min(ih,iw*1056/1080)':'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1056:flags=lanczos[topf];[bot]scale=1080:864:force_original_aspect_ratio=decrease,pad=1080:864:(ow-iw)/2:(oh-ih)/2:color=#09090b[botf];[topf][botf]vstack=inputs=2,setsar=1,fps=30,format=yuv420p`,
+        filter: `split=2[top][bot];[top]crop='min(iw,ih*1080/1056)':'min(ih,iw*1056/1080)':'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1056:flags=lanczos[topf];[bot]scale=1080:864:force_original_aspect_ratio=decrease,pad=1080:864:(ow-iw)/2:(oh-ih)/2:color=#09090b[botf];[topf][botf]vstack=inputs=2,setsar=1,fps=${targetFps},format=yuv420p`,
         isComplexGraph: true
       };
     case "smart_follow":
-    default:
+    default: {
+      const zoomExpr = buildSmoothZoomExpr(options.zoom);
+      if (zoomExpr) {
+        const fgFilter = buildSmoothZoomCropFilter({
+          cropW: 608,
+          cropH: 1080,
+          outW: 1080,
+          outH: 1920,
+          cxExpr: xExpr,
+          cyExpr: yExpr,
+          zoomExpr
+        });
+        return {
+          filter: `scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,fps=${targetFps},${fgFilter},format=yuv420p`,
+          isComplexGraph: false
+        };
+      }
       return {
-        filter: `${CENTER_CROP_9_16}:'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1920:flags=lanczos,setsar=1,fps=30,format=yuv420p`,
+        filter: `${CENTER_CROP_9_16}:'clip((iw-ow)*(${xExpr}),0,iw-ow)':'clip((ih-oh)*(${yExpr}),0,ih-oh)',scale=1080:1920:flags=lanczos,setsar=1,fps=${targetFps},format=yuv420p`,
         isComplexGraph: false
       };
+    }
   }
 }
 
@@ -484,15 +509,17 @@ export function buildFramingGraph(
     focus?: FocusPoint | null;
     zoom?: { cut: { startSec: number; endSec: number; zoomAtSec?: number | null }; config?: ZoomEffectConfig };
     hudPip?: HudPipSpec | null;
+    fps?: number;
   }
 ): string {
   const mode: VerticalFramingMode = options.framingMode ?? "smart_follow";
+  const targetFps = options.fps === 60 ? 60 : 30;
   const { filter } = buildFramingFilter(options);
   const wantPip = options.aspect === "9:16" && Boolean(options.hudPip?.enabled);
 
   const buildMainGraph = (srcLabel: string, dstLabel: string): string => {
-    if (options.aspect === "9:16" && isBokehMode(mode)) {
-      // Zoom and character tracking are applied ONLY on [fg_src] before overlaying onto [bg].
+    if (options.aspect === "9:16" && (isBokehMode(mode) || mode === "smart_follow")) {
+      // Zoom and character tracking are applied via zero-drift smoothstep scale+crop.
       return `[${srcLabel}]${filter}[${dstLabel}]`;
     }
     const zp = options.zoom ? buildZoompanFilter(options.zoom.cut, options.aspect, options.zoom.config) : null;
@@ -527,7 +554,7 @@ export function buildFramingGraph(
   const mainDone = `${outputLabel}_pip_main`;
   const pipBox = `${outputLabel}_pip_box`;
   const mainChain = buildMainGraph(mainSrc, mainDone);
-  const pipChain = `[${pipSrc}]crop=w='max(16,trunc(iw*${safeSw}/2)*2)':h='max(16,trunc(ih*${safeSh}/2)*2)':x='trunc(iw*${sx})':y='trunc(ih*${sy})',scale=260:-2:flags=lanczos,pad=iw+8:ih+8:4:4:color=#18181b,fps=30,format=yuv420p[${pipBox}]`;
+  const pipChain = `[${pipSrc}]crop=w='max(16,trunc(iw*${safeSw}/2)*2)':h='max(16,trunc(ih*${safeSh}/2)*2)':x='trunc(iw*${sx})':y='trunc(ih*${sy})',scale=260:-2:flags=lanczos,pad=iw+8:ih+8:4:4:color=#18181b,fps=${targetFps},format=yuv420p[${pipBox}]`;
   return `[${inputLabel}]split=2[${mainSrc}][${pipSrc}];${mainChain};${pipChain};[${mainDone}][${pipBox}]overlay=${pos}:shortest=1,format=yuv420p[${outputLabel}]`;
 }
 

@@ -292,6 +292,8 @@ export function StudioView({
   const [activeShortPreview, setActiveShortPreview] = useState<ShortDraft | null>(null);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [focusPickMode, setFocusPickMode] = useState(false);
+  const [focusConfirmVisible, setFocusConfirmVisible] = useState(false);
+  const focusConfirmTimerRef = useRef<number | null>(null);
   const [externalFocusPoint, setExternalFocusPoint] = useState<{ shortId: string; x: number; y: number } | null>(null);
   const [externalLayoutPatch, setExternalLayoutPatch] = useState<{ shortId: string; captionY?: number; hookY?: number; seq: number } | null>(null);
   const [shortPreviewVideo, setShortPreviewVideo] = useState<{ shortId: string; url: string; startSec: number; endSec: number } | null>(null);
@@ -1509,11 +1511,13 @@ export function StudioView({
             exit={{ opacity: 0 }}
             transition={{ duration: 0.14 }}
             className={`workbench-grid flex-1 min-h-0 ${
-              layoutMode === "gallery"
-                ? "workbench-gallery"
-                : layoutMode === "timeline"
-                  ? "workbench-timeline"
-                  : "workbench-balanced"
+              frameRatio === "9:16"
+                ? "workbench-shorts"
+                : layoutMode === "gallery"
+                  ? "workbench-gallery"
+                  : layoutMode === "timeline"
+                    ? "workbench-timeline"
+                    : "workbench-balanced"
             }`}
           >
             {/* LEFT RAIL: SHELF ISLAND */}
@@ -1858,9 +1862,13 @@ export function StudioView({
                         type="button"
                         onClick={() => {
                           setFrameRatio(ratio);
-                          if (ratio === "16:9") {
+                          if (ratio === "9:16") {
+                            setAiFormat("shorts");
+                          } else {
+                            setAiFormat("long");
                             setPreviewShortLoop(null);
                             setFocusPickMode(false);
+                            setShortPreviewVideo(null);
                           }
                         }}
                         className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors ${
@@ -1966,6 +1974,14 @@ export function StudioView({
                         : prev
                     );
                     setFocusPickMode(false);
+                    setFocusConfirmVisible(true);
+                    if (focusConfirmTimerRef.current !== null) {
+                      window.clearTimeout(focusConfirmTimerRef.current);
+                    }
+                    focusConfirmTimerRef.current = window.setTimeout(() => {
+                      setFocusConfirmVisible(false);
+                      focusConfirmTimerRef.current = null;
+                    }, 1800);
                   };
 
                   return (
@@ -2025,10 +2041,13 @@ export function StudioView({
                           className={videoClassName}
                         />
 
-                        {/* Click-to-Track Crosshair Pin */}
-                        {frameRatio === "9:16" && activeShortPreview && (
+                        {/* Click-to-Track Crosshair Pin (only visible while picking focus or briefly confirming) */}
+                        {frameRatio === "9:16" &&
+                          activeShortPreview &&
+                          !isRenderedPreviewActive &&
+                          (focusPickMode || focusConfirmVisible) && (
                           <div
-                            className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
+                            className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2 transition-opacity"
                             style={{ left: `${focusX * 100}%`, top: `${focusY * 100}%` }}
                           >
                             <div className="relative flex h-6 w-6 items-center justify-center rounded-full border border-[var(--accent)] bg-[var(--accent)]/20 shadow-[0_0_12px_rgba(244,63,94,0.6)]">
@@ -2507,8 +2526,8 @@ export function StudioView({
                 </div>
               )}
 
-              {/* ── RAW RECORDING + SHORTS TAB: Shorts Studio 2.0 ── */}
-              {isRawSelected && aiFormat === "shorts" && activeMedia && (
+              {/* ── RAW RECORDING + SHORTS TAB: Shorts Director 3.0 ── */}
+              {isRawSelected && (aiFormat === "shorts" || frameRatio === "9:16") && activeMedia && (
                 <ShortsStudioPanel
                   project={project}
                   sourceMediaId={activeMedia.id}
@@ -2530,8 +2549,8 @@ export function StudioView({
                 />
               )}
 
-              {/* ── Onay & İşlemler (hidden in active Shorts Studio mode so there are no competing render buttons) ── */}
-              {!((isRawSelected && aiFormat === "shorts") || (isProducedSelected && frameRatio === "9:16")) && (!isRawSelected || segmentsDraft.length > 0) && (
+              {/* ── Onay & İşlemler (strictly 16:9 long-video only; never competes with 9:16 Shorts Director) ── */}
+              {frameRatio !== "9:16" && aiFormat !== "shorts" && (!isRawSelected || segmentsDraft.length > 0) && (
                 <div className="studio-island shrink-0 p-4">
                   <div className="flex items-center justify-between gap-2">
                     <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
@@ -3337,7 +3356,8 @@ export function StudioView({
               </div>
             </aside>
 
-            {/* BOTTOM FLOATING TIMELINE ISLAND (VIDEO 1 Filmstrip + AUDIO 1 Waveform + Crimson Playhead) */}
+            {/* BOTTOM FLOATING TIMELINE ISLAND (16:9 only; hidden in 9:16 Shorts Director mode for max vertical stage) */}
+            {frameRatio !== "9:16" && (
             <section
               className={`wb-tracks studio-island flex flex-col overflow-hidden ${
                 layoutMode === "timeline" || pro ? "" : "max-h-[192px]"
@@ -3679,6 +3699,7 @@ export function StudioView({
               </div>
               </>}
             </section>
+            )}
           </motion.div>
         )}
 

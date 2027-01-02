@@ -158,9 +158,10 @@ test("buildFramingFilter & buildFramingGraph support all 7 vertical modes and 16
   zoom:{cut:{startSec:0,endSec:5,zoomAtSec:2},config:{style:"punch",strength:1.35}}
  });
  const overlayIdx=graph.indexOf("[bg][fg]overlay=");
- const fgScaleIdx=graph.indexOf("[fg_src]scale=w='trunc(1920*(1+(");
+ const fgScaleIdx=graph.indexOf("[fg_src]scale=w='trunc((1920*(1+(");
  assert.ok(fgScaleIdx>0,"expected foreground smoothstep scale on [fg_src]");
  assert.ok(overlayIdx>fgScaleIdx,"zoom scale MUST occur before overlay");
+ assert.ok(graph.includes("*(1920*(1+("),"crop x must use explicit scaled width to prevent FFmpeg iw drift during zoom");
  assert.ok(!graph.includes("zoompan="),"bokeh mode must not use jittery 1x zoompan");
  assert.ok(graph.includes("eval=frame:flags=lanczos"));
  assert.ok(graph.includes("between(t,0,3)"));

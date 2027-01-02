@@ -217,6 +217,13 @@
     "tracks tracks tracks";
 }
 
+.workbench-shorts {
+  grid-template-columns: clamp(216px, 19%, 272px) minmax(0, 1fr) clamp(320px, 28%, 392px);
+  grid-template-rows: minmax(0, 1fr);
+  grid-template-areas:
+    "shelf stage tools";
+}
+
 .wb-shelf { grid-area: shelf; min-height: 0; min-width: 0; }
 .wb-stage { grid-area: stage; min-height: 0; min-width: 0; container-type: inline-size; container-name: stage; }
 .wb-tools { grid-area: tools; min-height: 0; min-width: 0; }
@@ -231,6 +238,14 @@
     grid-template-areas:
       "shelf stage"
       "tracks tracks"
+      "tools tools";
+    overflow-y: auto;
+  }
+  .workbench-shorts {
+    grid-template-columns: minmax(180px, 32%) minmax(0, 1fr);
+    grid-template-rows: minmax(320px, 1fr) auto;
+    grid-template-areas:
+      "shelf stage"
       "tools tools";
     overflow-y: auto;
   }
@@ -250,6 +265,15 @@
       "tracks"
       "shelf"
       "tools";
+    overflow-y: auto;
+  }
+  .workbench-shorts {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 340px auto auto;
+    grid-template-areas:
+      "stage"
+      "tools"
+      "shelf";
     overflow-y: auto;
   }
 }
