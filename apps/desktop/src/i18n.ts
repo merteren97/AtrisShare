@@ -638,6 +638,15 @@ export interface Dictionary {
       reconnectChannelButton: string;
       channelExpiredNotice: string;
       channelDisconnectedNotice: string;
+      uploadStarted: string;
+      uploadingProgress: string;
+      openOnYouTube: string;
+      openInStudio: string;
+      jobCompleted: string;
+      jobFailed: string;
+      jobQueued: string;
+      jobRunning: string;
+      uploadWarnings: string;
     };
   };
   settings: {
@@ -1363,7 +1372,16 @@ const tr: Dictionary = {
       checkChannelButton: "Oturumu Yenile",
       reconnectChannelButton: "Yeniden Bağla",
       channelExpiredNotice: "Bu kanalın YouTube oturumu süresi doldu. Önce Oturumu Yenile'yi dene veya Yeniden Bağla ile tekrar giriş yap.",
-      channelDisconnectedNotice: "Canlı yükleme için geçerli bir YouTube bağlantısı gerekli. Kanalı yeniden bağla."
+      channelDisconnectedNotice: "Canlı yükleme için geçerli bir YouTube bağlantısı gerekli. Kanalı yeniden bağla.",
+      uploadStarted: "YouTube yüklemesi başlatıldı...",
+      uploadingProgress: "Yükleniyor",
+      openOnYouTube: "YouTube'da Aç",
+      openInStudio: "YouTube Studio",
+      jobCompleted: "Yüklendi",
+      jobFailed: "Başarısız",
+      jobQueued: "Sırada",
+      jobRunning: "Çalışıyor",
+      uploadWarnings: "Uyarı"
     }
   },
   settings: {
@@ -2089,7 +2107,16 @@ const en: Dictionary = {
       checkChannelButton: "Refresh Session",
       reconnectChannelButton: "Reconnect",
       channelExpiredNotice: "This channel's YouTube session expired. Try Refresh Session or sign in again with Reconnect.",
-      channelDisconnectedNotice: "A valid YouTube connection is required for live upload. Reconnect the channel."
+      channelDisconnectedNotice: "A valid YouTube connection is required for live upload. Reconnect the channel.",
+      uploadStarted: "YouTube upload started...",
+      uploadingProgress: "Uploading",
+      openOnYouTube: "Open on YouTube",
+      openInStudio: "YouTube Studio",
+      jobCompleted: "Uploaded",
+      jobFailed: "Failed",
+      jobQueued: "Queued",
+      jobRunning: "Running",
+      uploadWarnings: "Note"
     }
   },
   settings: {

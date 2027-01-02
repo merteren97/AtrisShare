@@ -21,6 +21,7 @@ import {
   Clock,
   Copy,
   Download,
+  ExternalLink,
   Eye,
   EyeOff,
   Film,
@@ -68,6 +69,7 @@ import {
   getSegmentThumbUrl,
   getTimelineLint,
   listBlueprints,
+  openExternalUrl,
   runMediaQc,
   uploadCustomThumbnail
 } from "../lib/api.ts";
@@ -1169,6 +1171,8 @@ export function StudioView({
   const isReviseRunning = jobs.some(
     (j) => j.type === "revise" && (j.status === "queued" || j.status === "running")
   );
+  const activePublishJob =
+    jobs.find((j) => j.type === "publish" && (j.status === "running" || j.status === "queued")) ?? null;
 
   // Auto-seek player to active segment's updated startSec after revision finishes
   useEffect(() => {
@@ -4506,7 +4510,8 @@ export function StudioView({
                       !approved ||
                       !activeChannel ||
                       selectedExportIds.length === 0 ||
-                      busyAction === "publish"
+                      busyAction === "publish" ||
+                      Boolean(activePublishJob)
                     }
                     onClick={() => {
                       if (!activeChannel) return;
@@ -4518,12 +4523,16 @@ export function StudioView({
                     }}
                     className="btn-crimson flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-[13px] font-semibold"
                   >
-                    {busyAction === "publish" ? (
+                    {busyAction === "publish" || activePublishJob ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <Youtube className="h-4 w-4" />
                     )}
-                    {busyAction === "publish" ? dict.studio.step4.publishing : dict.studio.step4.publishButton}
+                    {activePublishJob
+                      ? `${dict.studio.step4.uploadingProgress} %${activePublishJob.progress}`
+                      : busyAction === "publish"
+                        ? dict.studio.step4.publishing
+                        : dict.studio.step4.publishButton}
                   </button>
                 </div>
 
@@ -4560,20 +4569,136 @@ export function StudioView({
                       {dict.studio.step4.noReceipts}
                     </p>
                   ) : (
-                    <div className="mt-2 space-y-1.5">
-                      {jobs.slice(0, 5).map((j) => (
-                        <div
-                          key={j.id}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px]"
-                        >
-                          <span className="truncate font-medium text-[var(--text-primary)]">
-                            {j.message || j.error || j.type}
-                          </span>
-                          <span className="shrink-0 tabular-nums text-[var(--text-muted)]">
-                            {formatRelativeDate(j.updatedAt, language)}
-                          </span>
-                        </div>
-                      ))}
+                    <div className="mt-2 space-y-2">
+                      {jobs.slice(0, 5).map((j) => {
+                        type PublishResult = {
+                          videoId?: string;
+                          watchUrl?: string;
+                          studioUrl?: string;
+                          thumbnailUploaded?: boolean;
+                          playlistsAdded?: number;
+                          warnings?: string[];
+                        };
+                        let parsedPublish: PublishResult | null = null;
+                        if (j.type === "publish" && j.status === "completed" && j.resultJson) {
+                          try {
+                            const parsed = JSON.parse(j.resultJson) as unknown;
+                            if (parsed && typeof parsed === "object") {
+                              parsedPublish = parsed as PublishResult;
+                            }
+                          } catch {
+                            parsedPublish = null;
+                          }
+                        }
+
+                        const statusLabel =
+                          j.status === "completed"
+                            ? j.type === "publish"
+                              ? dict.studio.step4.jobCompleted
+                              : dict.status.completed
+                            : j.status === "running"
+                              ? `${j.progress}%`
+                              : j.status === "queued"
+                                ? dict.studio.step4.jobQueued
+                                : dict.studio.step4.jobFailed;
+
+                        const statusClass =
+                          j.status === "completed"
+                            ? "border border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            : j.status === "running"
+                              ? "border border-[var(--accent)]/35 bg-[var(--accent)]/12 text-[var(--accent)]"
+                              : j.status === "queued"
+                                ? "border border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                : "border border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300";
+
+                        const secondaryText =
+                          j.status === "failed"
+                            ? j.message || j.error
+                            : j.message && j.message !== j.stage
+                              ? j.message
+                              : null;
+
+                        const warnings =
+                          Array.isArray(parsedPublish?.warnings) && parsedPublish.warnings.length > 0
+                            ? parsedPublish.warnings
+                            : [];
+
+                        return (
+                          <div
+                            key={j.id}
+                            className="space-y-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-2">
+                                <span
+                                  className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${statusClass}`}
+                                >
+                                  {statusLabel}
+                                </span>
+                                <span className="truncate font-medium text-[var(--text-primary)]">
+                                  {j.stage || j.type}
+                                </span>
+                              </div>
+                              <span className="shrink-0 tabular-nums text-[var(--text-muted)]">
+                                {formatRelativeDate(j.updatedAt, language)}
+                              </span>
+                            </div>
+
+                            {secondaryText && (
+                              <p
+                                className={`break-words text-[11px] leading-snug ${
+                                  j.status === "failed"
+                                    ? "text-rose-600 dark:text-rose-400"
+                                    : "text-[var(--text-secondary)]"
+                                }`}
+                              >
+                                {secondaryText}
+                              </p>
+                            )}
+
+                            {j.status === "running" && (
+                              <div className="h-1.5 overflow-hidden rounded-full bg-[var(--border-subtle)]">
+                                <div
+                                  className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                                  style={{ width: `${Math.max(4, Math.min(100, j.progress))}%` }}
+                                />
+                              </div>
+                            )}
+
+                            {parsedPublish && (parsedPublish.watchUrl || parsedPublish.studioUrl) && (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                {parsedPublish.watchUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openExternalUrl(parsedPublish!.watchUrl!)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    {dict.studio.step4.openOnYouTube}
+                                  </button>
+                                )}
+                                {parsedPublish.studioUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openExternalUrl(parsedPublish!.studioUrl!)}
+                                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1 text-[10.5px] font-semibold text-[var(--text-primary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                                  >
+                                    <ExternalLink className="h-3 w-3" />
+                                    {dict.studio.step4.openInStudio}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            {warnings.length > 0 && (
+                              <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10.5px] text-amber-800 dark:text-amber-200">
+                                <span className="font-semibold">{dict.studio.step4.uploadWarnings}:</span>{" "}
+                                {warnings.join(" • ")}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>

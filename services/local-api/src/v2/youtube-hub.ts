@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import { WorkspaceError } from "../../../../packages/storage/src/config.js";
 import type { CredentialVault } from "../../../../packages/storage/src/vault.js";
-import { getQueueForStore, type SmartJobQueue } from "./queue.js";
+import { getQueueForStore, type JobExecutionContext, type SmartJobQueue } from "./queue.js";
 import {
   buildRetentionReportUrl,
   parseRetentionReport,
@@ -297,39 +298,153 @@ export function buildChannelAnalyticsResponse(videos: V2ChannelVideo[]): Channel
   };
 }
 
+const DEFAULT_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const MAX_THUMBNAIL_BYTES = 2 * 1024 * 1024;
+const YOUTUBE_UPLOAD_SESSION_RE = /^https:\/\/(www|youtube)\.googleapis\.com\/upload\/youtube\/v3\/videos\?/;
+const THUMBNAIL_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i;
+const BCP47_LANG_RE = /^[a-zA-Z]{2,3}(-[a-zA-Z0-9]{2,8})?$/;
+
+function sanitizeYouTubeText(value: string | null | undefined, maxLen: number): string {
+  if (!value) return "";
+  return value.replace(/[<>]/g, "").trim().slice(0, maxLen);
+}
+
+function sanitizeYouTubeTags(rawTags: readonly string[] | undefined): string[] {
+  if (!Array.isArray(rawTags) || rawTags.length === 0) return [];
+  const result: string[] = [];
+  let totalLen = 0;
+  for (const raw of rawTags) {
+    if (typeof raw !== "string") continue;
+    const tag = raw.replace(/[<>]/g, "").trim();
+    if (!tag) continue;
+    const addedLen = result.length === 0 ? tag.length : tag.length + 1;
+    if (totalLen + addedLen > 480) break;
+    result.push(tag);
+    totalLen += addedLen;
+  }
+  return result;
+}
+
+function parseRangeEnd(header: string | null): number | null {
+  if (!header) return null;
+  const match = /bytes=\d+-(\d+)/i.exec(header.trim());
+  if (!match?.[1]) return null;
+  const end = Number(match[1]);
+  return Number.isFinite(end) && end >= 0 ? end + 1 : null;
+}
+
+function formatUploadMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return mb.toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2);
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function parseGoogleUploadError(
+  res: Response,
+  language: "tr" | "en"
+): Promise<{ code: string; message: string }> {
+  let reason = "";
+  let apiMessage = "";
+  try {
+    const body = (await res.json()) as {
+      error?: {
+        message?: string;
+        errors?: Array<{ reason?: string; message?: string }>;
+      };
+    };
+    reason = body.error?.errors?.[0]?.reason ?? "";
+    apiMessage = (body.error?.message ?? body.error?.errors?.[0]?.message ?? "").replace(/Bearer\s+\S+/gi, "Bearer [redacted]").trim();
+  } catch {
+    // Non-JSON error body
+  }
+
+  if (reason === "quotaExceeded" || reason === "dailyLimitExceeded") {
+    return {
+      code: "youtube_quota_exceeded",
+      message: language === "tr"
+        ? "YouTube API günlük kotası doldu. Kota sıfırlandığında yeniden deneyin."
+        : "YouTube API daily quota exceeded. Please retry after the quota resets."
+    };
+  }
+  if (reason === "uploadLimitExceeded") {
+    return {
+      code: "youtube_upload_limit_exceeded",
+      message: language === "tr"
+        ? "Kanalın günlük YouTube yükleme limiti aşıldı."
+        : "The channel has reached its daily YouTube upload limit."
+    };
+  }
+  if (reason === "forbidden" || res.status === 403) {
+    return {
+      code: "youtube_upload_forbidden",
+      message: apiMessage
+        ? (language === "tr" ? `YouTube yükleme reddedildi: ${apiMessage}` : `YouTube upload forbidden: ${apiMessage}`)
+        : (language === "tr" ? "YouTube yükleme izni reddedildi." : "YouTube upload permission denied.")
+    };
+  }
+  if (res.status === 404 || res.status === 410) {
+    return {
+      code: "youtube_upload_session_expired",
+      message: language === "tr"
+        ? "YouTube yükleme oturumunun süresi doldu. Lütfen tekrar deneyin."
+        : "The YouTube upload session expired. Please retry."
+    };
+  }
+  return {
+    code: "youtube_upload_failed",
+    message: apiMessage
+      ? (language === "tr" ? `YouTube yükleme hatası (HTTP ${res.status}): ${apiMessage}` : `YouTube upload failed (HTTP ${res.status}): ${apiMessage}`)
+      : (language === "tr" ? `YouTube yükleme hatası (HTTP ${res.status}).` : `YouTube upload failed (HTTP ${res.status}).`)
+  };
+}
+
 export class YouTubeHubService {
   private readonly pendingSessions = new Map<string, PendingOAuthSession>();
   private clientConfiguredCache: boolean | null = null;
   private readonly queue: SmartJobQueue;
+  private readonly uploadChunkBytes: number;
 
   constructor(
     private readonly store: V2Store,
     private readonly vault: CredentialVault,
-    private readonly transport: typeof fetch = fetch
+    private readonly transport: typeof fetch = fetch,
+    options?: { uploadChunkBytes?: number | undefined }
   ) {
     this.queue = getQueueForStore(store);
+    const rawChunk = options?.uploadChunkBytes;
+    this.uploadChunkBytes =
+      typeof rawChunk === "number" && Number.isFinite(rawChunk) && rawChunk > 0
+        ? Math.floor(rawChunk)
+        : DEFAULT_UPLOAD_CHUNK_BYTES;
 
     this.queue.registerRetryFactory("publish", (job) => {
       if (!job.projectId || !job.payloadJson) return null;
-      const payload = JSON.parse(job.payloadJson) as {
-        channelId: string;
-        exportId: string;
-        title: string;
-        privacyStatus: string;
-        isShorts: boolean;
-      };
-      const language = this.store.getSettings().language;
+      let payload: { projectId?: string; channelId?: string; exportId?: string };
+      try {
+        payload = JSON.parse(job.payloadJson) as { projectId?: string; channelId?: string; exportId?: string };
+      } catch {
+        return null;
+      }
+      const projectId = payload.projectId ?? job.projectId;
+      const channelId = payload.channelId ?? job.channelId ?? undefined;
+      const exportId = payload.exportId;
+      if (!projectId || !channelId || !exportId) return null;
       return async (ctx) => {
-        ctx.update({
-          progress: 50,
-          stage: language === "tr" ? "YouTube yükleme hazırlanıyor" : "Preparing YouTube upload",
-          message: payload.title
-        });
-        ctx.complete({
-          stage: language === "tr" ? "Yükleme kuyruğuna alındı" : "Queued for YouTube upload",
-          message: payload.title,
-          resultJson: JSON.stringify(payload)
-        });
+        await this.executeYouTubeUpload(ctx, { projectId, channelId, exportId });
       };
     });
 
@@ -1229,6 +1344,553 @@ export class YouTubeHubService {
     });
   }
 
+  private async queryUploadOffset(
+    sessionUrl: string,
+    accessToken: string,
+    fileBytes: number,
+    signal: AbortSignal
+  ): Promise<{ offset: number | null; videoId: string | null; status: number }> {
+    const res = await this.transport(sessionUrl, {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Length": "0",
+        "Content-Range": `bytes */${fileBytes}`
+      },
+      signal
+    });
+    if (res.status === 200 || res.status === 201) {
+      const data = (await res.json()) as { id?: string };
+      return { offset: fileBytes, videoId: data.id ?? null, status: res.status };
+    }
+    if (res.status === 308) {
+      const next = parseRangeEnd(res.headers.get("range"));
+      return { offset: next ?? 0, videoId: null, status: 308 };
+    }
+    return { offset: null, videoId: null, status: res.status };
+  }
+
+  private async executeYouTubeUpload(
+    ctx: JobExecutionContext,
+    input: { projectId: string; channelId: string; exportId: string }
+  ): Promise<void> {
+    const language = this.store.getSettings().language;
+    if (ctx.isCancelled() || ctx.signal.aborted) return;
+
+    const project = this.store.getProject(input.projectId);
+    if (!project) {
+      ctx.fail({
+        stage: language === "tr" ? "Proje bulunamadı" : "Project not found",
+        error: "project_not_found",
+        message: language === "tr" ? "Proje bulunamadı." : "Project was not found."
+      });
+      return;
+    }
+
+    const channel = this.store.getChannel(input.channelId);
+    if (!channel) {
+      ctx.fail({
+        stage: language === "tr" ? "Kanal bulunamadı" : "Channel not found",
+        error: "channel_not_found",
+        message: language === "tr" ? "YouTube kanalı bulunamadı." : "YouTube channel was not found."
+      });
+      return;
+    }
+
+    if (!channel.permissions.upload) {
+      ctx.fail({
+        stage: language === "tr" ? "Yükleme izni yok" : "Missing upload permission",
+        error: "missing_upload_permission",
+        message: language === "tr"
+          ? "Bu kanal için YouTube yükleme izni verilmemiş."
+          : "This channel does not have YouTube upload permission."
+      });
+      return;
+    }
+
+    const readyExport = project.exports.find(e => e.id === input.exportId && e.status === "ready");
+    if (!readyExport?.filePath || !existsSync(readyExport.filePath)) {
+      ctx.fail({
+        stage: language === "tr" ? "Render dosyası bulunamadı" : "Export file not found",
+        error: "export_file_missing",
+        message: language === "tr"
+          ? "Seçilen MP4 dosyası diskte bulunamadı. Lütfen Timeline adımından yeniden render alın."
+          : "The selected MP4 export file was not found on disk. Please re-render from the Timeline step."
+      });
+      return;
+    }
+
+    const fileStats = await stat(readyExport.filePath);
+    const fileBytes = fileStats.size;
+    if (fileBytes <= 0) {
+      ctx.fail({
+        stage: language === "tr" ? "Render dosyası boş" : "Export file is empty",
+        error: "export_file_empty",
+        message: language === "tr"
+          ? "Seçilen MP4 dosyası boş (0 bayt). Lütfen yeniden render alın."
+          : "The selected MP4 export file is empty (0 bytes). Please re-render."
+      });
+      return;
+    }
+
+    let tokens: StoredChannelTokens;
+    try {
+      tokens = await this.resolveValidTokens(channel);
+    } catch (err) {
+      const code = err instanceof WorkspaceError ? err.code : "missing_oauth_token";
+      ctx.fail({
+        stage: language === "tr" ? "OAuth oturumu yenilenemedi" : "OAuth session refresh failed",
+        error: code,
+        message: language === "tr"
+          ? "Canlı YouTube yüklemesi için geçerli OAuth oturumu gerekli. Lütfen kanalı Yeniden Bağla ile yenileyin."
+          : "A valid YouTube OAuth session is required to upload. Please reconnect the channel."
+      });
+      return;
+    }
+
+    const pkg = project.youtubePackage;
+    const title = sanitizeYouTubeText(pkg.title || project.title, 100) || "Untitled Video";
+    const description = sanitizeYouTubeText(pkg.description || "", 5000);
+    const tags = sanitizeYouTubeTags(pkg.tags);
+    const snippet: Record<string, unknown> = {
+      title,
+      description,
+      ...(tags.length > 0 ? { tags } : {}),
+      categoryId: pkg.categoryId || "22",
+      ...(pkg.defaultLanguage && BCP47_LANG_RE.test(pkg.defaultLanguage)
+        ? { defaultLanguage: pkg.defaultLanguage }
+        : {})
+    };
+
+    const isScheduled =
+      typeof pkg.publishAt === "string" &&
+      pkg.publishAt.length > 0 &&
+      Number.isFinite(Date.parse(pkg.publishAt)) &&
+      Date.parse(pkg.publishAt) > Date.now() + 60_000;
+
+    const status: Record<string, unknown> = isScheduled
+      ? {
+          privacyStatus: "private",
+          publishAt: pkg.publishAt,
+          selfDeclaredMadeForKids: Boolean(pkg.madeForKids),
+          ...(pkg.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
+        }
+      : {
+          privacyStatus: pkg.privacyStatus,
+          selfDeclaredMadeForKids: Boolean(pkg.madeForKids),
+          ...(pkg.containsSyntheticMedia ? { containsSyntheticMedia: true } : {})
+        };
+
+    const payload = {
+      projectId: input.projectId,
+      channelId: channel.id,
+      exportId: readyExport.id,
+      title,
+      privacyStatus: isScheduled ? "private" : pkg.privacyStatus,
+      isShorts: pkg.isShorts
+    };
+
+    // Step 1 — Initiate Resumable Session
+    ctx.update({
+      progress: 5,
+      stage: language === "tr" ? "YouTube yükleme oturumu açılıyor" : "Starting YouTube upload session",
+      message: `${channel.title} • ${title}`
+    });
+
+    const initiateUrl = "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status";
+    const initiateBody = JSON.stringify({ snippet, status });
+    const doInitiate = (accessToken: string) =>
+      this.transport(initiateUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Length": String(fileBytes),
+          "X-Upload-Content-Type": "video/mp4"
+        },
+        body: initiateBody,
+        signal: ctx.signal
+      });
+
+    let initRes: Response;
+    try {
+      initRes = await doInitiate(tokens.accessToken);
+      if (initRes.status === 401) {
+        tokens = await this.resolveValidTokens(channel, { forceRefresh: true });
+        initRes = await doInitiate(tokens.accessToken);
+      }
+    } catch (err) {
+      if (ctx.isCancelled() || ctx.signal.aborted) return;
+      if (err instanceof WorkspaceError) {
+        ctx.fail({
+          stage: language === "tr" ? "OAuth oturumu yenilenemedi" : "OAuth session refresh failed",
+          error: err.code,
+          message: language === "tr"
+            ? "YouTube oturumu yenilenemedi. Lütfen kanalı Yeniden Bağla ile yenileyin."
+            : "Could not refresh the YouTube session. Please reconnect the channel."
+        });
+        return;
+      }
+      ctx.fail({
+        stage: language === "tr" ? "Yükleme oturumu açılamadı" : "Failed to start upload session",
+        error: "youtube_upload_network_error",
+        message: language === "tr"
+          ? "YouTube sunucusuna bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin."
+          : "Could not reach YouTube servers. Check your connection and try again."
+      });
+      return;
+    }
+
+    if (!initRes.ok) {
+      const parsed = await parseGoogleUploadError(initRes, language);
+      ctx.fail({
+        stage: language === "tr" ? "YouTube yükleme oturumu reddedildi" : "YouTube upload session rejected",
+        error: parsed.code,
+        message: parsed.message
+      });
+      return;
+    }
+
+    const sessionUrl = initRes.headers.get("location") ?? "";
+    if (!YOUTUBE_UPLOAD_SESSION_RE.test(sessionUrl)) {
+      ctx.fail({
+        stage: language === "tr" ? "Geçersiz yükleme oturumu" : "Invalid upload session",
+        error: "youtube_invalid_upload_session",
+        message: language === "tr"
+          ? "YouTube geçerli bir resumable yükleme adresi döndürmedi."
+          : "YouTube did not return a valid resumable upload session URL."
+      });
+      return;
+    }
+
+    // Step 2 — Chunked Streaming Upload
+    let videoId: string | null = null;
+    let offset = 0;
+    let chunkRetries = 0;
+    let authRefreshes = 0;
+    const totalMb = formatUploadMb(fileBytes);
+    const chunkBuf = Buffer.allocUnsafe(Math.min(this.uploadChunkBytes, fileBytes));
+    const fh = await open(readyExport.filePath, "r");
+
+    try {
+      while (offset < fileBytes && !videoId) {
+        if (ctx.isCancelled() || ctx.signal.aborted) return;
+
+        const len = Math.min(chunkBuf.length, fileBytes - offset);
+        const { bytesRead } = await fh.read(chunkBuf, 0, len, offset);
+        if (bytesRead <= 0) {
+          ctx.fail({
+            stage: language === "tr" ? "Dosya okunamadı" : "Failed to read export file",
+            error: "export_read_error",
+            message: language === "tr"
+              ? "MP4 dosyası okunurken beklenmedik bir dosya sonu oluştu."
+              : "Unexpected end of file while reading the MP4 export."
+          });
+          return;
+        }
+
+        const bodyBytes = Uint8Array.from(chunkBuf.subarray(0, bytesRead));
+        let chunkRes: Response;
+        try {
+          chunkRes = await this.transport(sessionUrl, {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${tokens.accessToken}`,
+              "Content-Type": "video/mp4",
+              "Content-Length": String(bytesRead),
+              "Content-Range": `bytes ${offset}-${offset + bytesRead - 1}/${fileBytes}`
+            },
+            body: bodyBytes,
+            signal: ctx.signal
+          });
+        } catch {
+          if (ctx.isCancelled() || ctx.signal.aborted) return;
+          if (chunkRetries < 3) {
+            chunkRetries += 1;
+            await sleepAbortable(300 * chunkRetries, ctx.signal);
+            if (ctx.isCancelled() || ctx.signal.aborted) return;
+            try {
+              const probe = await this.queryUploadOffset(sessionUrl, tokens.accessToken, fileBytes, ctx.signal);
+              if (probe.videoId) {
+                videoId = probe.videoId;
+                break;
+              }
+              if (probe.offset !== null) offset = probe.offset;
+            } catch {
+              // Retry loop will attempt again
+            }
+            continue;
+          }
+          ctx.fail({
+            stage: language === "tr" ? "Yükleme bağlantısı koptu" : "Upload connection lost",
+            error: "youtube_upload_network_error",
+            message: language === "tr"
+              ? "Yükleme sırasında ağ bağlantısı koptu. Kuyruktan yeniden deneyebilirsiniz."
+              : "Network connection dropped during upload. You can retry from the queue."
+          });
+          return;
+        }
+
+        if (chunkRes.status === 200 || chunkRes.status === 201) {
+          const data = (await chunkRes.json()) as { id?: string };
+          if (!data.id) {
+            ctx.fail({
+              stage: language === "tr" ? "Video kimliği alınamadı" : "Missing uploaded video ID",
+              error: "youtube_upload_failed",
+              message: language === "tr"
+                ? "YouTube yüklemeyi tamamladı ancak video kimliği döndürmedi."
+                : "YouTube finished the upload but did not return a video ID."
+            });
+            return;
+          }
+          videoId = data.id;
+          ctx.update({
+            progress: 85,
+            stage: language === "tr" ? "Video yüklendi, son işlemler yapılıyor" : "Video uploaded, finalizing",
+            message: `${channel.title} • ${title}`
+          });
+          break;
+        }
+
+        if (chunkRes.status === 308) {
+          const nextOffset = parseRangeEnd(chunkRes.headers.get("range"));
+          offset = nextOffset !== null ? nextOffset : offset + bytesRead;
+          chunkRetries = 0;
+          const pct = Math.min(100, Math.round((offset / fileBytes) * 100));
+          const progress = Math.min(85, 10 + Math.round((offset / fileBytes) * 75));
+          const uploadedMb = formatUploadMb(offset);
+          ctx.update({
+            progress,
+            stage: language === "tr"
+              ? `YouTube'a yükleniyor (${uploadedMb} / ${totalMb} MB • %${pct})`
+              : `Uploading to YouTube (${uploadedMb} / ${totalMb} MB • ${pct}%)`,
+            message: `${channel.title} • ${title}`
+          });
+          continue;
+        }
+
+        if (chunkRes.status === 401) {
+          if (authRefreshes >= 3) {
+            ctx.fail({
+              stage: language === "tr" ? "OAuth oturumu yenilenemedi" : "OAuth session refresh failed",
+              error: "oauth_token_refresh_failed",
+              message: language === "tr"
+                ? "Yükleme sırasında OAuth oturumu yenilenemedi. Lütfen kanalı Yeniden Bağla ile yenileyin."
+                : "Could not refresh the OAuth session during upload. Please reconnect the channel."
+            });
+            return;
+          }
+          authRefreshes += 1;
+          try {
+            tokens = await this.resolveValidTokens(channel, { forceRefresh: true });
+            const probe = await this.queryUploadOffset(sessionUrl, tokens.accessToken, fileBytes, ctx.signal);
+            if (probe.videoId) {
+              videoId = probe.videoId;
+              break;
+            }
+            if (probe.offset !== null) offset = probe.offset;
+          } catch (err) {
+            if (ctx.isCancelled() || ctx.signal.aborted) return;
+            const code = err instanceof WorkspaceError ? err.code : "oauth_token_refresh_failed";
+            ctx.fail({
+              stage: language === "tr" ? "OAuth oturumu yenilenemedi" : "OAuth session refresh failed",
+              error: code,
+              message: language === "tr"
+                ? "Yükleme sırasında OAuth oturumu yenilenemedi. Lütfen kanalı Yeniden Bağla ile yenileyin."
+                : "Could not refresh the OAuth session during upload. Please reconnect the channel."
+            });
+            return;
+          }
+          continue;
+        }
+
+        if (chunkRes.status === 408 || chunkRes.status === 429 || chunkRes.status >= 500) {
+          if (chunkRetries < 3) {
+            chunkRetries += 1;
+            await sleepAbortable(300 * chunkRetries, ctx.signal);
+            if (ctx.isCancelled() || ctx.signal.aborted) return;
+            try {
+              const probe = await this.queryUploadOffset(sessionUrl, tokens.accessToken, fileBytes, ctx.signal);
+              if (probe.videoId) {
+                videoId = probe.videoId;
+                break;
+              }
+              if (probe.offset !== null) offset = probe.offset;
+            } catch {
+              // Retry will attempt from current offset
+            }
+            continue;
+          }
+        }
+
+        if (chunkRes.status === 404 || chunkRes.status === 410) {
+          ctx.fail({
+            stage: language === "tr" ? "Yükleme oturumunun süresi doldu" : "Upload session expired",
+            error: "youtube_upload_session_expired",
+            message: language === "tr"
+              ? "YouTube yükleme oturumunun süresi doldu. Lütfen tekrar deneyin."
+              : "The YouTube upload session expired. Please retry."
+          });
+          return;
+        }
+
+        const parsed = await parseGoogleUploadError(chunkRes, language);
+        ctx.fail({
+          stage: language === "tr" ? "YouTube yüklemesi başarısız" : "YouTube upload failed",
+          error: parsed.code,
+          message: parsed.message
+        });
+        return;
+      }
+    } finally {
+      await fh.close();
+    }
+
+    if (ctx.isCancelled() || ctx.signal.aborted) return;
+    if (!videoId) {
+      ctx.fail({
+        stage: language === "tr" ? "Video kimliği alınamadı" : "Missing uploaded video ID",
+        error: "youtube_upload_failed",
+        message: language === "tr"
+          ? "Yükleme tamamlandı ancak YouTube video kimliği alınamadı."
+          : "Upload finished but no YouTube video ID was returned."
+      });
+      return;
+    }
+
+    // Step 3 — Custom Thumbnail Upload (non-fatal)
+    const warnings: string[] = [];
+    let thumbnailUploaded = false;
+    if (channel.permissions.thumbnails && pkg.thumbnailDataUrl) {
+      const match = THUMBNAIL_DATA_URL_RE.exec(pkg.thumbnailDataUrl.trim());
+      if (match?.[1] && match[2]) {
+        const ext = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+        const thumbBuf = Buffer.from(match[2], "base64");
+        if (thumbBuf.length > MAX_THUMBNAIL_BYTES) {
+          warnings.push(
+            language === "tr"
+              ? "Kapak görseli 2 MB sınırını aştığı için atlandı (video başarıyla yüklendi)."
+              : "Thumbnail skipped because it exceeds YouTube's 2 MB limit (video uploaded)."
+          );
+        } else {
+          ctx.update({
+            progress: 88,
+            stage: language === "tr" ? "Kapak görseli yükleniyor" : "Uploading custom thumbnail",
+            message: `${channel.title} • ${title}`
+          });
+          try {
+            const thumbRes = await this.transport(
+              `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}&uploadType=media`,
+              {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${tokens.accessToken}`,
+                  "Content-Type": `image/${ext}`
+                },
+                body: new Uint8Array(thumbBuf),
+                signal: ctx.signal
+              }
+            );
+            if (thumbRes.ok) {
+              thumbnailUploaded = true;
+            } else {
+              warnings.push(
+                language === "tr"
+                  ? `Kapak görseli yüklenemedi (HTTP ${thumbRes.status}). Kanal doğrulanmamış olabilir.`
+                  : `Custom thumbnail could not be uploaded (HTTP ${thumbRes.status}). Channel may need verification.`
+              );
+            }
+          } catch {
+            if (!ctx.signal.aborted) {
+              warnings.push(
+                language === "tr"
+                  ? "Kapak görseli yüklenirken bağlantı hatası oluştu (video başarıyla yüklendi)."
+                  : "Network error while uploading thumbnail (video uploaded)."
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Step 4 — Playlist Assignment (non-fatal)
+    let playlistsAdded = 0;
+    const validPlaylists = (pkg.playlistIds ?? []).filter(
+      (id) => typeof id === "string" && id.trim().length > 0 && !id.startsWith("local:")
+    );
+    if (validPlaylists.length > 0) {
+      ctx.update({
+        progress: 93,
+        stage: language === "tr" ? "Oynatma listelerine ekleniyor" : "Adding to playlists",
+        message: `${channel.title} • ${title}`
+      });
+      for (const playlistId of validPlaylists) {
+        if (ctx.isCancelled() || ctx.signal.aborted) break;
+        try {
+          const plRes = await this.transport(
+            "https://www.googleapis.com/youtube/v3/playlistItems?part=snippet",
+            {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${tokens.accessToken}`,
+                "Content-Type": "application/json; charset=UTF-8"
+              },
+              body: JSON.stringify({
+                snippet: {
+                  playlistId,
+                  resourceId: { kind: "youtube#video", videoId }
+                }
+              }),
+              signal: ctx.signal
+            }
+          );
+          if (plRes.ok) {
+            playlistsAdded += 1;
+          } else {
+            warnings.push(
+              language === "tr"
+                ? `Video "${playlistId}" oynatma listesine eklenemedi (HTTP ${plRes.status}).`
+                : `Could not add video to playlist "${playlistId}" (HTTP ${plRes.status}).`
+            );
+          }
+        } catch {
+          if (!ctx.signal.aborted) {
+            warnings.push(
+              language === "tr"
+                ? `Video "${playlistId}" oynatma listesine eklenirken bağlantı hatası oluştu.`
+                : `Network error while adding video to playlist "${playlistId}".`
+            );
+          }
+        }
+      }
+    }
+
+    // Step 5 — Retention Link & Complete
+    try {
+      this.store.retentionLink(input.projectId, videoId, readyExport.id);
+    } catch {
+      // Non-fatal: retention link may fail if channel video isn't synced yet
+    }
+
+    const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const studioUrl = `https://studio.youtube.com/video/${videoId}/edit`;
+    const finalResult = {
+      ...payload,
+      videoId,
+      watchUrl,
+      studioUrl,
+      thumbnailUploaded,
+      playlistsAdded,
+      warnings
+    };
+
+    ctx.complete({
+      stage: language === "tr" ? "YouTube'a yüklendi" : "Uploaded to YouTube",
+      message: `${channel.title} • ${title}`,
+      resultJson: JSON.stringify(finalResult)
+    });
+  }
+
   async publishProject(projectId: string, input: { approved: boolean; exportId?: string | undefined; channelId?: string | undefined }): Promise<V2Job> {
     const project = this.store.getProject(projectId);
     if (!project) throw new WorkspaceError(404, "project_not_found");
@@ -1321,6 +1983,7 @@ export class YouTubeHubService {
     }
 
     const payload = {
+      projectId,
       channelId: channel.id,
       exportId: readyExport.id,
       title: project.youtubePackage.title,
@@ -1336,22 +1999,17 @@ export class YouTubeHubService {
         kind: "publish",
         resourceClass: "light",
         conflictKey: `project:${projectId}:publish`,
-        progress: 10,
+        progress: 5,
         stage: language === "tr" ? "YouTube yükleme kuyruğunda" : "Queued for YouTube upload",
         message: `${channel.title} • ${project.youtubePackage.title}`,
         resultJson: JSON.stringify(payload),
         payloadJson: JSON.stringify(payload)
       },
       async (ctx) => {
-        ctx.update({
-          progress: 50,
-          stage: language === "tr" ? "YouTube paketi doğrulanıyor" : "Validating YouTube package",
-          message: `${channel.title} • ${project.youtubePackage.title}`
-        });
-        ctx.complete({
-          stage: language === "tr" ? "Yükleme kuyruğuna alındı" : "Queued for YouTube upload",
-          message: `${channel.title} • ${project.youtubePackage.title}`,
-          resultJson: JSON.stringify(payload)
+        await this.executeYouTubeUpload(ctx, {
+          projectId,
+          channelId: channel.id,
+          exportId: readyExport.id
         });
       }
     );

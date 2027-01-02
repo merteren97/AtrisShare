@@ -1190,7 +1190,13 @@ export function App() {
       const res = await publishProjectExports(activeProject.id, payload);
       const [pj] = await Promise.all([getProjectJobs(activeProject.id), refreshQueue()]);
       setProjectJobs(pj);
-      if (res.message) notify("info", res.message);
+      if (res.job?.status === "failed") {
+        notify("error", res.job.message || res.job.error || dict.errors.generic);
+      } else if (res.job) {
+        notify("info", dict.studio.step4.uploadStarted);
+      } else if (res.message) {
+        notify("info", res.message);
+      }
     } catch (err) {
       notify("error", err instanceof Error ? err.message : dict.errors.generic);
     } finally {
